@@ -104,7 +104,7 @@ const WRITABLE_COMPONENT_TYPES: readonly ComponentType[] = [
 ];
 
 /** 简单输入组件：其绑定路径本身就是一个可写字段。 */
-const SIMPLE_INPUT_TYPES: readonly ComponentType[] = [
+export const SIMPLE_INPUT_TYPES: readonly ComponentType[] = [
   'Choice',
   'TextInput',
   'NumberInput',
@@ -562,7 +562,7 @@ export function resolvePointer(data: unknown, pointer: string): { found: boolean
   let current: unknown = data;
   for (const segment of pointer.slice(1).split('/')) {
     if (Array.isArray(current)) {
-      if (!/^(0|[1-9][0-9]*)$/.test(segment)) {
+      if (!isArrayIndex(segment)) {
         return { found: false, value: undefined };
       }
       const index = Number(segment);
@@ -1154,10 +1154,26 @@ function applyComponentTypes(
   return { ok: true, value: { components: kept, dropped: [...dropped] } };
 }
 
-/** 表单字段路径与类型；数组按实际行展开。 */
-interface SchemaField {
+/** 表单内一条具体路径记录的形态。 */
+export type FormFieldKind = 'field' | 'collection' | 'missingCollection';
+
+/** 一张表单按声明顺序展开的具体路径记录。 */
+export interface FormFieldRecord {
+  /** 具体地址；根路径只是遍历起点，不会成为字段地址。 */
   path: string;
+  /** 具体字段、实际空集合，或现值缺失的集合。 */
+  kind: FormFieldKind;
+  /** Schema 声明的类型；只有元数据时为 unknown。 */
   type: DataType;
+  /** 表单自己的字段元数据；与 Schema 同路径时两种证据留在同一条记录里。 */
+  meta?: FieldMeta;
+  /** 集合的行 Schema，用来核对行模板是否确实声明了底层字段。 */
+  itemsSchema?: Record<string, unknown>;
+}
+
+/** 受限指针里的规范十进制下标：0 或非零开头的数字串。 */
+export function isArrayIndex(segment: string): boolean {
+  return /^(0|[1-9][0-9]*)$/.test(segment);
 }
 
 function schemaTypeOf(schema: Record<string, unknown>): DataType {
@@ -1186,44 +1202,84 @@ function schemaTypeOf(schema: Record<string, unknown>): DataType {
   return 'unknown';
 }
 
-function collectSchemaFields(
-  schema: unknown,
-  prefix: string,
-  value: unknown,
-  fields: SchemaField[],
-  limit = Number.MAX_SAFE_INTEGER,
-): void {
-  if (fields.length >= limit || !isPlainObject(schema)) {
-    return;
-  }
-  if (schema.type === 'array' || Array.isArray(value)) {
-    const items = schema.items;
-    if (!isPlainObject(items) || !isPlainObject(items.properties)) {
-      fields.push({ path: prefix, type: 'array' });
-      return;
+/**
+ * 展开一张表单的具体路径记录：Schema 按声明顺序枚举，数组按真实行展开。
+ *
+ * - 实际空数组给出精确集合地址并标记集合；现值缺失或不是数组的集合只保留自身地址，不造行。
+ * - 对象缺键时保留叶子字段的完整地址，类型取 Schema；没有数据时不知道容器形态，数组不留记录。
+ * - 根路径只是遍历起点，不会成为字段地址；记录数达到 limit 即停。
+ */
+export function collectFormFields(
+  component: Component,
+  data: Record<string, unknown> | undefined,
+  limit: number,
+): FormFieldRecord[] {
+  const records: FormFieldRecord[] = [];
+  const bind = typeof component.bind === 'string' ? component.bind : '';
+  const rootValue = data === undefined || bind === '' ? data : resolvePointer(data, bind).value;
+  // 记录一条具体路径；返回是否已达到上限。
+  const push = (record: FormFieldRecord): boolean => {
+    if (record.path !== '') {
+      records.push(record);
     }
-    const rows = Array.isArray(value) ? value : [];
-    for (let index = 0; index < rows.length; index += 1) {
-      collectSchemaFields(items, `${prefix}/${index}`, rows[index], fields, limit);
-      if (fields.length >= limit) {
-        return;
+    return records.length >= limit;
+  };
+  const walk = (schema: unknown, address: string, value: unknown): boolean => {
+    if (!isPlainObject(schema)) {
+      return false;
+    }
+    if (schema.type === 'array' || Array.isArray(value)) {
+      const items = schema.items;
+      if (!isPlainObject(items) || !isPlainObject(items.properties)) {
+        return push({ path: address, kind: 'field', type: 'array' });
+      }
+      if (!Array.isArray(value)) {
+        // 现值缺失、为 null 或不是数组：没有行可遍历，也不造行；没有数据时更不知道容器形态。
+        return data !== undefined && push({ path: address, kind: 'missingCollection', type: 'array', itemsSchema: items });
+      }
+      if (value.length === 0) {
+        return push({ path: address, kind: 'collection', type: 'array', itemsSchema: items });
+      }
+      for (let index = 0; index < value.length; index += 1) {
+        if (walk(items, `${address}/${index}`, value[index])) {
+          return true;
+        }
+      }
+      return false;
+    }
+    const properties = schema.properties;
+    if (!isPlainObject(properties)) {
+      return push({ path: address, kind: 'field', type: schemaTypeOf(schema) });
+    }
+    for (const [key, sub] of Object.entries(properties)) {
+      const childValue = isPlainObject(value) && hasOwn(value, key) ? value[key] : undefined;
+      if (walk(sub, `${address}/${key}`, childValue)) {
+        return true;
       }
     }
-    return;
-  }
-  const properties = schema.properties;
-  if (!isPlainObject(properties)) {
-    fields.push({ path: prefix, type: schemaTypeOf(schema) });
-    return;
-  }
-  for (const [key, sub] of Object.entries(properties)) {
-    const childValue =
-      isPlainObject(value) || Array.isArray(value) ? resolvePointer(value, `/${key}`).value : undefined;
-    collectSchemaFields(sub, `${prefix}/${key}`, childValue, fields, limit);
-    if (fields.length >= limit) {
-      return;
+    return false;
+  };
+  walk(component.schema, bind, rootValue);
+
+  // 只有元数据的字段也是真声明；与 Schema 同路径时并入同一条记录，只计一次。
+  const byPath = new Map(records.map((record) => [record.path, record]));
+  for (const meta of Array.isArray(component.fieldMeta) ? component.fieldMeta : []) {
+    if (records.length >= limit) {
+      break;
     }
+    if (!isPlainObject(meta) || typeof meta.path !== 'string') {
+      continue;
+    }
+    const existing = byPath.get(meta.path);
+    if (existing) {
+      existing.meta ??= meta;
+      continue;
+    }
+    const record: FormFieldRecord = { path: meta.path, kind: 'field', type: 'unknown', meta };
+    records.push(record);
+    byPath.set(meta.path, record);
   }
+  return records;
 }
 
 /** 视图里的字段声明：路径、展示名、写权限与声明类型。 */
@@ -1238,10 +1294,29 @@ export interface FieldDeclaration {
 
 /** 视图的声明解析结果。 */
 export interface ViewDeclarations {
+  /** 可编辑字段：按具体路径合并后首次出现的顺序；写权限冲突的路径不在其中。 */
   fields: FieldDeclaration[];
+  /** 组件 bind 的精确路径，含只读组件与表格。 */
   bindPaths: string[];
+  /** 表格 bind 的精确集合路径。 */
   collectionPaths: string[];
+  /** 每个表格集合已声明的列；相同 bind 的表格合并，与组件顺序无关。 */
   collectionColumns: Map<string, string[]>;
+}
+
+/** 变更路径的查询结果：精确声明，或通过行列门禁的表格派生单元格。 */
+export type ChangePathLookup =
+  | { declared: false }
+  | { declared: true; kind: 'bind' | 'field' | 'cell'; field?: FieldDeclaration };
+
+/** 按具体路径合并后的声明索引：所有权、类型与写权限只在这里收口。 */
+export interface DeclarationIndex extends ViewDeclarations {
+  /** 显式写权限互相冲突的具体路径，按首次出现排序。 */
+  conflicts: string[];
+  /** 精确声明：某个组件的 bind，或表单字段（含实际空集合）。 */
+  exactDeclared(path: string): boolean;
+  /** 变更路径查询：先过表格结构门禁，再判断精确声明或合法派生单元格；前缀不能让路径成为已声明。 */
+  lookupChangePath(path: string): ChangePathLookup;
 }
 
 function componentInputType(type: ComponentType): DataType {
@@ -1254,78 +1329,160 @@ function componentInputType(type: ComponentType): DataType {
   return 'unknown';
 }
 
-/** 统一解析视图的字段声明：校验路径、保护路径与写权限都取自这里。 */
+/** 一条具体路径上合并中的证据。 */
+interface PathEvidence {
+  /** 去重后的显式写权限；为空表示没有任何显式声明。 */
+  explicit: Writable[];
+  /** 去重后的已知声明类型，不含 unknown。 */
+  types: DataType[];
+  declaration: FieldDeclaration;
+}
+
+/** 合并声明类型：integer 与 number 取 integer，其余互斥类型记为冲突并落回 unknown。 */
+function mergeTypes(types: DataType[]): DataType {
+  const [first] = types;
+  if (types.length <= 1) {
+    return first ?? 'unknown';
+  }
+  return types.includes('integer') && types.includes('number') && types.length === 2 ? 'integer' : 'unknown';
+}
+
+/**
+ * 统一解析视图的声明索引：校验路径、保护路径、变更范围与写权限都取自这里。
+ *
+ * 简单输入与表单字段按具体路径合并证据：显式写权限全相同才采用，不同即冲突；
+ * 没有显式声明的可编辑字段回退为 user；只读组件与表格的 bind 只是路径声明，不贡献权限。
+ * formRecords 是限额预检已收集的逐表单记录，传入时不重复收集。
+ */
 export function resolveDeclarations(
   view: InlineView,
   data?: Record<string, unknown>,
-): ViewDeclarations {
-  const fields: FieldDeclaration[] = [];
+  formRecords?: Map<string, FormFieldRecord[]>,
+): DeclarationIndex {
+  const evidence = new Map<string, PathEvidence>();
   const bindPaths: string[] = [];
   const collectionPaths: string[] = [];
   const collectionColumns = new Map<string, string[]>();
+
+  const declare = (
+    path: string,
+    writable: Writable | undefined,
+    type: DataType,
+    label: string,
+    origin: FieldDeclaration['origin'],
+    group: string | undefined,
+  ): void => {
+    let entry = evidence.get(path);
+    if (entry === undefined) {
+      const declaration: FieldDeclaration = { path, label, writable: 'user', type: 'unknown', origin };
+      if (group !== undefined) {
+        declaration.group = group;
+      }
+      entry = { explicit: [], types: [], declaration };
+      evidence.set(path, entry);
+    }
+    if (writable !== undefined && !entry.explicit.includes(writable)) {
+      entry.explicit.push(writable);
+    }
+    if (type !== 'unknown' && !entry.types.includes(type)) {
+      entry.types.push(type);
+    }
+  };
+
   for (const component of view.components) {
-    const bind = typeof component.bind === 'string' ? component.bind : undefined;
-    if (bind !== undefined && isRestrictedPointer(bind)) {
+    const bind = typeof component.bind === 'string' && isRestrictedPointer(component.bind)
+      ? component.bind
+      : undefined;
+    if (bind !== undefined) {
       bindPaths.push(bind);
       if (component.type === 'Table') {
-        collectionPaths.push(bind);
+        if (!collectionPaths.includes(bind)) {
+          collectionPaths.push(bind);
+        }
         const columns = Array.isArray(component.columns)
           ? component.columns.filter((column): column is string => typeof column === 'string')
           : [];
-        collectionColumns.set(bind, columns);
+        const merged = collectionColumns.get(bind);
+        collectionColumns.set(bind, merged ? merged.concat(columns.filter((column) => !merged.includes(column))) : columns);
       }
     }
-    if (SIMPLE_INPUT_TYPES.includes(component.type) && bind !== undefined) {
-      fields.push({
-        path: bind,
-        label: component.label ?? bind,
-        writable: component.writable ?? 'user',
-        type: componentInputType(component.type),
-        origin: 'component',
-      });
+    if (bind !== undefined && SIMPLE_INPUT_TYPES.includes(component.type)) {
+      declare(bind, component.writable, componentInputType(component.type), component.label ?? bind, 'component', undefined);
       continue;
     }
     if (component.type !== 'Form') {
       continue;
     }
-    const prefix = bind ?? '';
-    const rootValue =
-      data === undefined ? undefined : prefix === '' ? data : resolvePointer(data, prefix).value;
-    const schemaFields: SchemaField[] = [];
-    collectSchemaFields(component.schema, prefix, rootValue, schemaFields);
-    const metaByPath = new Map((component.fieldMeta ?? []).map((meta) => [meta.path, meta]));
-    for (const schemaField of schemaFields) {
-      const meta = metaByPath.get(schemaField.path);
-      const declaration: FieldDeclaration = {
-        path: schemaField.path,
-        label: meta?.label ?? schemaField.path,
-        writable: meta?.writable ?? component.writable ?? 'user',
-        type: schemaField.type,
-        origin: 'form',
-      };
-      if (meta?.group !== undefined) {
-        declaration.group = meta.group;
-      }
-      fields.push(declaration);
-    }
-    for (const meta of component.fieldMeta ?? []) {
-      if (fields.some((field) => field.path === meta.path)) {
-        continue;
-      }
-      const declaration: FieldDeclaration = {
-        path: meta.path,
-        label: meta.label,
-        writable: meta.writable,
-        type: 'unknown',
-        origin: 'form',
-      };
-      if (meta.group !== undefined) {
-        declaration.group = meta.group;
-      }
-      fields.push(declaration);
+    const records = formRecords?.get(component.id) ?? collectFormFields(component, data, Number.MAX_SAFE_INTEGER);
+    for (const record of records) {
+      declare(record.path, record.meta?.writable ?? component.writable, record.type, record.meta?.label ?? record.path, 'form', record.meta?.group);
     }
   }
-  return { fields, bindPaths, collectionPaths, collectionColumns };
+
+  const fields: FieldDeclaration[] = [];
+  const conflicts: string[] = [];
+  for (const entry of evidence.values()) {
+    if (entry.explicit.length > 1) {
+      conflicts.push(entry.declaration.path);
+      continue;
+    }
+    const [only] = entry.explicit;
+    entry.declaration.writable = only ?? 'user';
+    entry.declaration.type = mergeTypes(entry.types);
+    fields.push(entry.declaration);
+  }
+
+  // 表格结构门禁：底层值必须是稳定键字典，第一段是存在的对象行，第二段是实际声明的列。
+  const tableGate = (collection: string, path: string): { ok: boolean; depth: number } => {
+    const container = data === undefined ? undefined : resolvePointer(data, collection).value;
+    if (!isPlainObject(container)) {
+      return { ok: false, depth: 0 };
+    }
+    const segments = path.slice(collection.length + 1).split('/');
+    const rowKey = segments[0];
+    const row = rowKey === undefined || !hasOwn(container, rowKey) ? undefined : container[rowKey];
+    const column = segments[1];
+    if (!isPlainObject(row) || column === undefined || !(collectionColumns.get(collection) ?? []).includes(column)) {
+      return { ok: false, depth: segments.length };
+    }
+    return { ok: true, depth: segments.length };
+  };
+
+  const fieldByPath = new Map(fields.map((field) => [field.path, field]));
+  const lookupChangePath = (path: string): ChangePathLookup => {
+    const field = fieldByPath.get(path);
+    const exactHit = field !== undefined || bindPaths.includes(path);
+    let cell = false;
+    for (const collection of collectionPaths) {
+      if (!path.startsWith(`${collection}/`)) {
+        continue;
+      }
+      // 每个真实外层表格的门禁都要通过；列后的多余段只能由完整地址的精确声明接管。
+      const gate = tableGate(collection, path);
+      if (!gate.ok || (gate.depth !== 2 && !exactHit)) {
+        return { declared: false };
+      }
+      cell = gate.depth === 2;
+    }
+    if (field !== undefined) {
+      return { declared: true, kind: 'field', field };
+    }
+    if (exactHit) {
+      return { declared: true, kind: 'bind' };
+    }
+    return cell ? { declared: true, kind: 'cell' } : { declared: false };
+  };
+
+  const exact = new Set<string>([...bindPaths, ...fields.map((field) => field.path)]);
+  return {
+    fields,
+    bindPaths,
+    collectionPaths,
+    collectionColumns,
+    conflicts,
+    exactDeclared: (path: string) => exact.has(path),
+    lookupChangePath,
+  };
 }
 
 /** 校验写权限取值。 */
@@ -1407,51 +1564,41 @@ export function validateComponentRules(component: Component, path: string): IUIE
 interface ViewValidation {
   view: InlineView;
   dropped: string[];
-  declarations: ViewDeclarations;
+  declarations: DeclarationIndex;
+}
+
+/** 原始组件的字段扫描结果：全卡记录数与逐表单记录。 */
+interface RawFieldScan {
+  count: number;
+  records: Map<string, FormFieldRecord[]>;
 }
 
 /**
- * 按原始组件统计表单字段数：边展开边计数，达到上限即停；
- * 只有字段元数据声明的字段也计入同一限额。
+ * 按原始组件收集每张表单的具体路径记录：表单内同路径只计一次，全卡求和，达到上限加一即停。
+ * 只读候选形状：畸形记录在这里既不计数也不当作授权，由后续结构校验拒绝。
  */
-function countRawFields(components: unknown, data: Record<string, unknown>, limit: number): number {
+function collectRawFormFields(components: unknown, data: Record<string, unknown>, limit: number): RawFieldScan {
+  const scan: RawFieldScan = { count: 0, records: new Map() };
   if (!Array.isArray(components)) {
-    return 0;
+    return scan;
   }
-  let count = 0;
   for (const component of components) {
     if (!isPlainObject(component) || component.type !== 'Form') {
       continue;
     }
-    const prefix = typeof component.bind === 'string' ? component.bind : '';
-    const rootValue = prefix === '' ? data : resolvePointer(data, prefix).value;
-    const fields: SchemaField[] = [];
-    collectSchemaFields(component.schema, prefix, rootValue, fields, limit + 1);
-    count += fields.length;
-    const meta = component.fieldMeta;
-    if (Array.isArray(meta)) {
-      for (const entry of meta) {
-        if (!isPlainObject(entry) || typeof entry.path !== 'string') {
-          continue;
-        }
-        if (fields.some((field) => field.path === entry.path)) {
-          continue;
-        }
-        count += 1;
-        if (count > limit) {
-          return count;
-        }
-      }
-    }
-    if (count > limit) {
-      return count;
+    const records = collectFormFields(component as Component, data, limit - scan.count + 1);
+    scan.records.set(typeof component.id === 'string' ? component.id : '', records);
+    scan.count += records.length;
+    if (scan.count > limit) {
+      break;
     }
   }
-  return count;
+  return scan;
 }
 
 /**
  * 原始数量预检：节点、动作、字段与页行在裁剪与深遍历之前按最严格限额拒绝。
+ * 成功时带回逐表单的具体路径记录，供已校验组件建立声明索引时复用。
  */
 function preCheckRawLimits(
   view: unknown,
@@ -1460,34 +1607,46 @@ function preCheckRawLimits(
   limits: Limits,
   viewPath: string,
   actionsPath: string,
-): IUIError | null {
+): { error: IUIError | null; formRecords: Map<string, FormFieldRecord[]> } {
+  const rejected = (error: IUIError): { error: IUIError; formRecords: Map<string, FormFieldRecord[]> } => ({
+    error,
+    formRecords: new Map(),
+  });
   const viewObject = isPlainObject(view) ? view : undefined;
   const components = viewObject?.components;
   if (Array.isArray(components) && components.length > limits.nodes) {
-    return fail('LIMIT_EXCEEDED', `组件数量超过上限 ${limits.nodes}`, {
-      path: `${viewPath}/components`,
-      data: { limit: 'nodes' },
-    });
+    return rejected(
+      fail('LIMIT_EXCEEDED', `组件数量超过上限 ${limits.nodes}`, {
+        path: `${viewPath}/components`,
+        data: { limit: 'nodes' },
+      }),
+    );
   }
   const viewActions = viewObject?.actions;
   if (Array.isArray(viewActions) && viewActions.length > limits.actions) {
-    return fail('LIMIT_EXCEEDED', `动作数超过上限 ${limits.actions}`, {
-      path: `${viewPath}/actions`,
-      data: { limit: 'actions' },
-    });
+    return rejected(
+      fail('LIMIT_EXCEEDED', `动作数超过上限 ${limits.actions}`, {
+        path: `${viewPath}/actions`,
+        data: { limit: 'actions' },
+      }),
+    );
   }
   if (Array.isArray(actions) && actions.length > limits.actions) {
-    return fail('LIMIT_EXCEEDED', `动作数超过上限 ${limits.actions}`, {
-      path: actionsPath,
-      data: { limit: 'actions' },
-    });
+    return rejected(
+      fail('LIMIT_EXCEEDED', `动作数超过上限 ${limits.actions}`, {
+        path: actionsPath,
+        data: { limit: 'actions' },
+      }),
+    );
   }
-  const fieldCount = countRawFields(components, data, limits.fields);
-  if (fieldCount > limits.fields) {
-    return fail('LIMIT_EXCEEDED', `表单字段数超过上限 ${limits.fields}`, {
-      path: `${viewPath}/components`,
-      data: { limit: 'fields' },
-    });
+  const scan = collectRawFormFields(components, data, limits.fields);
+  if (scan.count > limits.fields) {
+    return rejected(
+      fail('LIMIT_EXCEEDED', `表单字段数超过上限 ${limits.fields}`, {
+        path: `${viewPath}/components`,
+        data: { limit: 'fields' },
+      }),
+    );
   }
   if (Array.isArray(components)) {
     for (const component of components) {
@@ -1496,16 +1655,20 @@ function preCheckRawLimits(
       }
       const id = typeof component.id === 'string' ? component.id : '';
       if (typeof component.pageSize === 'number' && component.pageSize > limits.rowsPerPage) {
-        return fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
-          path: `${viewPath}/components/${id}/pageSize`,
-          data: { limit: 'rowsPerPage' },
-        });
+        return rejected(
+          fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
+            path: `${viewPath}/components/${id}/pageSize`,
+            data: { limit: 'rowsPerPage' },
+          }),
+        );
       }
       if (Array.isArray(component.rows) && component.rows.length > limits.rowsPerPage) {
-        return fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
-          path: `${viewPath}/components/${id}/rows`,
-          data: { limit: 'rowsPerPage' },
-        });
+        return rejected(
+          fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
+            path: `${viewPath}/components/${id}/rows`,
+            data: { limit: 'rowsPerPage' },
+          }),
+        );
       }
       const bind = typeof component.bind === 'string' ? component.bind : '';
       if (bind === '') {
@@ -1513,24 +1676,29 @@ function preCheckRawLimits(
       }
       const rows = resolvePointer(data, bind).value;
       if (Array.isArray(rows) && rows.length > limits.rowsPerPage) {
-        return fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
-          path: `${viewPath}/components/${id}/rows`,
-          data: { limit: 'rowsPerPage' },
-        });
+        return rejected(
+          fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
+            path: `${viewPath}/components/${id}/rows`,
+            data: { limit: 'rowsPerPage' },
+          }),
+        );
       }
     }
   }
-  return null;
+  return { error: null, formRecords: scan.records };
 }
 
-/** 校验内联视图：限额预检、组件树、绑定与动作。 */
+/**
+ * 校验内联视图：组件树、绑定与动作，最后建立声明索引。
+ * 数量预检由入口在裁剪与深遍历之前完成，这里只复用它带回的逐表单记录。
+ */
 function validateInlineView(
   raw: unknown,
   data: Record<string, unknown>,
   caps: Capabilities,
   limits: Limits,
   path: string,
-  countLimits = true,
+  formRecords: Map<string, FormFieldRecord[]>,
 ): { ok: true; value: ViewValidation } | { ok: false; error: IUIError } {
   if (!isPlainObject(raw)) {
     return { ok: false, error: fail('INVALID_FIELD', '视图必须是普通对象', { path }) };
@@ -1538,14 +1706,6 @@ function validateInlineView(
   const root = raw.root;
   const declaredComponents = raw.components;
   const declaredActions = raw.actions;
-
-  // 原始数量预检：在裁剪与深遍历之前按最严格限额拒绝；入口已预检时不再重复。
-  if (countLimits) {
-    const limitError = preCheckRawLimits(raw, undefined, data, limits, path, `${path}/actions`);
-    if (limitError) {
-      return { ok: false, error: limitError };
-    }
-  }
 
   const modes = validateModes(raw.modes, caps, `${path}/modes`);
   if (modes.error) {
@@ -1644,14 +1804,16 @@ function validateInlineView(
     components: typed.value.components,
     actions: actionResult.value,
   };
-  return {
-    ok: true,
-    value: {
-      view,
-      dropped: typed.value.dropped,
-      declarations: resolveDeclarations(view, data),
-    },
-  };
+  // 权限冲突只能来自未经签发的内联或宿主视图：同一路径只能有一个写权限。
+  const declarations = resolveDeclarations(view, data, formRecords);
+  const conflict = declarations.conflicts[0];
+  if (conflict !== undefined) {
+    return {
+      ok: false,
+      error: fail('INVALID_FIELD', `同一路径的写权限声明冲突：${conflict}`, { path: conflict }),
+    };
+  }
+  return { ok: true, value: { view, dropped: typed.value.dropped, declarations } };
 }
 
 function validateModes(
@@ -1918,9 +2080,9 @@ export function validateSnapshot(
   }
   // 原始数量预检先于版本判定：超限时一律返回 LIMIT_EXCEEDED。
   const rawData = isPlainObject(raw.data) ? raw.data : {};
-  const limitError = preCheckRawLimits(raw.view, raw.actions, rawData, effective, '/view', '/actions');
-  if (limitError) {
-    return { ok: false, error: limitError };
+  const precheck = preCheckRawLimits(raw.view, raw.actions, rawData, effective, '/view', '/actions');
+  if (precheck.error) {
+    return { ok: false, error: precheck.error };
   }
   if (raw.protocol !== 'iui/1.0' || !caps.protocolMajors.includes('1')) {
     return {
@@ -1976,7 +2138,7 @@ export function validateSnapshot(
       error: fail('INVALID_FIELD', '快照必须使用展开后的内联视图', { path: '/view/template' }),
     };
   }
-  const viewResult = validateInlineView(view, data, caps, effective, '/view', false);
+  const viewResult = validateInlineView(view, data, caps, effective, '/view', precheck.formRecords);
   if (!viewResult.ok) {
     return { ok: false, error: viewResult.error };
   }
@@ -2167,10 +2329,7 @@ export function validateSnapshot(
     }
     const seen = new Set<string>();
     const protectedPaths: string[] = [];
-    const declaredPaths = new Set([
-      ...viewResult.value.declarations.bindPaths,
-      ...viewResult.value.declarations.fields.map((field) => field.path),
-    ]);
+    const { exactDeclared } = viewResult.value.declarations;
     for (let index = 0; index < raw.protected.length; index += 1) {
       const pointer = raw.protected[index];
       if (!isRestrictedPointer(pointer)) {
@@ -2188,7 +2347,7 @@ export function validateSnapshot(
         };
       }
       seen.add(pointer);
-      if (!declaredPaths.has(pointer)) {
+      if (!exactDeclared(pointer)) {
         return {
           ok: false,
           error: fail('INVALID_FIELD', `保护路径未在视图中声明：${pointer}`, {
@@ -2267,9 +2426,9 @@ function validatePresentIntent(
   const effective = resolveLimits(caps, limits);
   // 数量预检与快照入口处在同一相对位置：先于标题、来源引用与数据结构。
   const precheckData = isPlainObject(raw.data) ? raw.data : {};
-  const limitError = preCheckRawLimits(raw.view, undefined, precheckData, effective, '/view', '/view/actions');
-  if (limitError) {
-    return { ok: false, error: limitError };
+  const precheck = preCheckRawLimits(raw.view, undefined, precheckData, effective, '/view', '/view/actions');
+  if (precheck.error) {
+    return { ok: false, error: precheck.error };
   }
   const headerError = validateTitleAndSummary(raw);
   if (headerError) {
@@ -2338,7 +2497,7 @@ function validatePresentIntent(
   if (dataError) {
     return { ok: false, error: dataError };
   }
-  const viewResult = validateInlineView(view, data, caps, effective, '/view', false);
+  const viewResult = validateInlineView(view, data, caps, effective, '/view', precheck.formRecords);
   if (!viewResult.ok) {
     return { ok: false, error: viewResult.error };
   }
@@ -2509,66 +2668,15 @@ export function validateChanges(
   if (view.template !== undefined) {
     return { ok: false, error: fail('INVALID_FIELD', '模板视图不支持直接变更', { path: '/view' }) };
   }
-  const declarations = resolveDeclarations(view, snapshot.data);
-  const fieldByPath = new Map(declarations.fields.map((field) => [field.path, field]));
+  // 索引只做结构与类型校验：writable 不参与这里，表格结构合法也不等于任何一方的授权。
+  const { lookupChangePath } = resolveDeclarations(view, snapshot.data);
   for (const change of shapes.value) {
     if (change.op === 'resetAll') {
       continue;
     }
     const pointer = change.path;
-    for (const collectionPath of declarations.collectionPaths) {
-      if (pointer === collectionPath) {
-        continue;
-      }
-      if (!pointer.startsWith(`${collectionPath}/`)) {
-        continue;
-      }
-      const container = resolvePointer(snapshot.data, collectionPath).value;
-      if (Array.isArray(container)) {
-        return {
-          ok: false,
-          error: fail('INVALID_FIELD', `表格行只能用稳定行键修改：${pointer}`, { path: pointer }),
-        };
-      }
-      if (!isPlainObject(container)) {
-        continue;
-      }
-      const segments = pointer.slice(collectionPath.length + 1).split('/');
-      const rowKey = segments[0];
-      const column = segments[1];
-      if (rowKey === undefined || column === undefined) {
-        return {
-          ok: false,
-          error: fail('INVALID_FIELD', `表格路径必须指定已声明的列：${pointer}`, { path: pointer }),
-        };
-      }
-      if (!hasOwn(container, rowKey)) {
-        return {
-          ok: false,
-          error: fail('INVALID_FIELD', `表格行键未声明：${pointer}`, { path: pointer }),
-        };
-      }
-      const columns = declarations.collectionColumns.get(collectionPath) ?? [];
-      if (!columns.includes(column)) {
-        return {
-          ok: false,
-          error: fail('INVALID_FIELD', `表格列未声明：${pointer}`, { path: pointer }),
-        };
-      }
-      if (segments.length > 2 && !fieldByPath.has(pointer)) {
-        return {
-          ok: false,
-          error: fail('INVALID_FIELD', `表格单元格路径超出已声明范围：${pointer}`, { path: pointer }),
-        };
-      }
-    }
-    const declared =
-      declarations.bindPaths.includes(pointer) ||
-      fieldByPath.has(pointer) ||
-      declarations.collectionPaths.some(
-        (collectionPath) => pointer === collectionPath || pointer.startsWith(`${collectionPath}/`),
-      );
-    if (!declared) {
+    const lookup = lookupChangePath(pointer);
+    if (!lookup.declared) {
       return {
         ok: false,
         error: fail('INVALID_FIELD', `变更路径未在视图中声明：${pointer}`, { path: pointer }),
@@ -2577,10 +2685,10 @@ export function validateChanges(
     if (change.op !== 'set' || change.value === null) {
       continue;
     }
+    // 非空现值的类型优先；现值为 null 或缺失时用合并后的声明类型，unknown 不接受非空值。
     const existing = resolvePointer(snapshot.data, pointer);
-    const existingType =
-      existing.found && existing.value !== null ? dataTypeOf(existing.value) : undefined;
-    const expected = existingType ?? fieldByPath.get(pointer)?.type ?? 'unknown';
+    const expected =
+      existing.found && existing.value !== null ? dataTypeOf(existing.value) : lookup.field?.type ?? 'unknown';
     if (!valueMatchesType(expected, change.value)) {
       return {
         ok: false,

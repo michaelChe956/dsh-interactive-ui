@@ -19,10 +19,13 @@ import {
   type View,
   type Writable,
   COMPONENT_TYPES,
+  SIMPLE_INPUT_TYPES,
+  collectFormFields,
   hasOwn,
+  isArrayIndex,
   isPlainObject,
   isRestrictedPointer,
-  resolvePointer,
+  type FormFieldRecord,
   validateActionDescriptors,
   validateComponentRules,
   validateComponentTree,
@@ -124,57 +127,319 @@ interface RegistryState {
 
 const REGISTRY_STATES = new WeakMap<SourceRegistry, RegistryState>();
 
-/** 简单可绑定组件：其写权限直接来自来源的字段元数据。 */
-const SIMPLE_BINDABLE_TYPES = ['Choice', 'TextInput', 'NumberInput', 'DateInput'] as const;
+/** 行模板遍历停下时剩余的模板段；为空表示已到达具体字段。 */
+interface ConcretedPath {
+  path: string;
+  collection: boolean;
+  rest: string[];
+}
 
-/** 可声明写权限的组件类型：只有这些组件接受 writable。 */
-function isBindableComponent(type: string): boolean {
-  return type === 'Form' || (SIMPLE_BINDABLE_TYPES as readonly string[]).includes(type);
+/** 一张表单在投影前的声明：组件、是否继承来源 Schema，以及按具体地址的记录。 */
+interface FormOwner {
+  component: Component;
+  /** 模板未自带 schema，展开时继承来源 Schema。 */
+  inherited: boolean;
+  bind: string;
+  records: Map<string, FormFieldRecord>;
+}
+
+/** 一条来源元数据落实到的具体地址。 */
+interface SourceTarget extends ConcretedPath {
+  meta: FieldMeta;
+}
+
+/** 一个具体地址上的所有权与合并中的写权限。 */
+interface PathPlan {
+  /** 实际声明该地址的表单。 */
+  forms: FormOwner[];
+  /** 其中确实声明了来源行模板底层字段、应接收展示元数据的表单。 */
+  receivers: FormOwner[];
+  /** 映射到该地址的来源记录，按来源声明顺序。 */
+  source: SourceTarget[];
+  /** 来源独有字段唯一最深的继承表单；没有或归属不明时为空。 */
+  fallback: FormOwner | undefined;
+  /** 合并后的显式写权限；没有任何显式声明时为空。 */
+  writable: Writable | undefined;
+}
+
+/** 来源投影的输入：模板组件与来源数据，SourceSnapshot 直接满足。 */
+interface SourceProjectionInput {
+  components: Component[];
+  schema: Record<string, unknown>;
+  uiSchema: Record<string, unknown>;
+  initial: Record<string, unknown>;
+  fieldMeta: FieldMeta[];
+}
+
+/** 来源投影的产物：改写后的组件与公开字段列表。 */
+interface SourceProjection {
+  components: Component[];
+  fields: { path: string; label: string; group?: string }[];
+}
+
+/** 沿模板段在 Schema 里定位节点：数组取 items，对象取 properties。 */
+function schemaNodeAt(schema: unknown, segments: string[]): unknown {
+  let node = schema;
+  for (const segment of segments) {
+    if (!isPlainObject(node)) {
+      return undefined;
+    }
+    node = isArrayIndex(segment)
+      ? node.items
+      : isPlainObject(node.properties)
+        ? node.properties[segment]
+        : undefined;
+  }
+  return node;
 }
 
 /**
- * 收集同一路径的写权限声明。
+ * 把字段路径模板落实到具体地址；数组分支与表单字段枚举共用同一套判定。
  *
- * 组件声明与来源字段元数据对同一路径必须给出相同权限，否则签发时拒绝。
+ * - 数组处遇到规范下标只选该行，越界即错；遇到其他段按真实行顺序遍历剩余路径。
+ * - 实际空数组给出精确集合地址，不拼不存在的单元格。
+ * - 对象缺键时末段保留为合法缺值；中间段缺值先保留完整地址，再由表单声明核对
+ *   是否落在缺值的集合上（见 buildSourceProjection），不造行。
  */
-function collectWritableDeclarations(
-  components: Component[],
-  fieldMeta: FieldMeta[],
-  declarations: Map<string, Writable>,
-): IUIError | null {
-  const add = (path: string, writable: Writable, source: string): IUIError | null => {
-    const existing = declarations.get(path);
-    if (existing !== undefined && existing !== writable) {
-      return {
-        code: 'INVALID_FIELD',
-        message: `同一路径的写权限声明冲突：${path}`,
-        path: `${source}${path}`,
-      };
+function concretizeFieldPath(data: unknown, path: string): Result<ConcretedPath[]> {
+  const result: ConcretedPath[] = [];
+  // value 是当前容器，address 是它的具体地址。
+  const walk = (value: unknown, address: string, pending: string[]): IUIError | null => {
+    const head = pending[0];
+    if (head === undefined) {
+      result.push({ path: address, collection: false, rest: [] });
+      return null;
     }
-    declarations.set(path, writable);
+    const rest = pending.slice(1);
+    if (Array.isArray(value)) {
+      const index = Number(head);
+      if (isArrayIndex(head)) {
+        if (index >= value.length) {
+          return { code: 'INVALID_FIELD', message: `字段路径指向不存在的行：${address}/${head}` };
+        }
+        return walk(value[index], `${address}/${head}`, rest);
+      }
+      if (value.length === 0) {
+        result.push({ path: address, collection: true, rest: pending });
+        return null;
+      }
+      for (let row = 0; row < value.length; row += 1) {
+        const error = walk(value[row], `${address}/${row}`, pending);
+        if (error) {
+          return error;
+        }
+      }
+      return null;
+    }
+    const childPath = `${address}/${head}`;
+    if (isPlainObject(value) && hasOwn(value, head)) {
+      return walk(value[head], childPath, rest);
+    }
+    result.push(
+      rest.length === 0
+        ? { path: childPath, collection: false, rest: [] }
+        : { path: `${childPath}/${rest.join('/')}`, collection: false, rest: [] },
+    );
     return null;
   };
+  const error = walk(data, '', path.slice(1).split('/'));
+  return error ? { ok: false, error } : { ok: true, value: result };
+}
+
+/** 按路径覆盖表单已有的字段元数据，没有才追加，不产生重复。 */
+function upsertFieldMeta(form: Component, path: string, display: FieldMeta): void {
+  const existing = Array.isArray(form.fieldMeta) ? form.fieldMeta : [];
+  const position = existing.findIndex((entry) => entry.path === path);
+  form.fieldMeta =
+    position >= 0
+      ? existing.map((entry, index) => (index === position ? display : entry))
+      : [...existing, display];
+}
+
+/**
+ * 来源投影的私有构建步骤：继承、具体化、表单归属与权限合并只在这里做一次。
+ *
+ * 签发用它拒绝冲突，展开用它同时产出公开字段与组件；手工拼装的矛盾来源没有合法投影。
+ * 同一具体路径的显式写权限全相同才采用，不同即 INVALID_FIELD 并指向该地址。
+ */
+function buildSourceProjection(input: SourceProjectionInput): Result<SourceProjection> {
+  const components = input.components.map((component) => ({ ...component }));
+  const owners: FormOwner[] = [];
   for (const component of components) {
-    if (component.writable !== undefined && typeof component.bind === 'string') {
-      const error = add(component.bind, component.writable, `/components/${component.id}/writable`);
-      if (error) {
-        return error;
-      }
+    if (component.type !== 'Form') {
+      continue;
     }
-    for (const field of component.fieldMeta ?? []) {
-      const error = add(field.path, field.writable, `/components/${component.id}/fieldMeta`);
-      if (error) {
-        return error;
-      }
+    const inherited = component.schema === undefined;
+    if (inherited) {
+      component.schema = input.schema;
+    }
+    if (component.uiSchema === undefined) {
+      component.uiSchema = input.uiSchema;
+    }
+    const records = collectFormFields(component, input.initial, Number.MAX_SAFE_INTEGER);
+    owners.push({
+      component,
+      inherited,
+      bind: typeof component.bind === 'string' ? component.bind : '',
+      records: new Map(records.map((record) => [record.path, record])),
+    });
+  }
+
+  // 具体化来源元数据；越界的显式行指针在签发时拒绝。
+  const targets: SourceTarget[] = [];
+  for (let index = 0; index < input.fieldMeta.length; index += 1) {
+    const meta = input.fieldMeta[index];
+    if (meta === undefined) {
+      continue;
+    }
+    const concreted = concretizeFieldPath(input.initial, meta.path);
+    if (!concreted.ok) {
+      return {
+        ok: false,
+        error: { code: 'INVALID_FIELD', message: concreted.error.message, path: `/fieldMeta/${index}/path` },
+      };
+    }
+    for (const entry of concreted.value) {
+      targets.push({ ...entry, meta });
     }
   }
-  for (const field of fieldMeta) {
-    const error = add(field.path, field.writable, '/fieldMeta');
-    if (error) {
-      return error;
+
+  // 所有权索引：按投影前每张表单的实际声明路由；bind 前缀只约束继承表单的兜底归属。
+  const plans = new Map<string, PathPlan>();
+  const planAt = (path: string): PathPlan => {
+    let plan = plans.get(path);
+    if (plan === undefined) {
+      plan = { forms: [], receivers: [], source: [], fallback: undefined, writable: undefined };
+      plans.set(path, plan);
+    }
+    return plan;
+  };
+  const inputsAt = (path: string): Component[] =>
+    components.filter((component) => SIMPLE_INPUT_TYPES.includes(component.type) && component.bind === path);
+  for (const component of components) {
+    if (typeof component.bind === 'string' && SIMPLE_INPUT_TYPES.includes(component.type)) {
+      planAt(component.bind);
     }
   }
-  return null;
+  for (const owner of owners) {
+    for (const path of owner.records.keys()) {
+      planAt(path).forms.push(owner);
+    }
+  }
+  for (const target of targets) {
+    const current = plans.get(target.path);
+    if (!target.collection && (current === undefined || current.forms.length === 0) && inputsAt(target.path).length === 0) {
+      // 中间段缺值的地址没有所有者时，核对它是否落在某张表单声明的缺值集合上：
+      // 集合行 Schema 确实声明了剩余字段才改记为集合地址，不造行。
+      const anchors = new Set<string>();
+      let rest: string[] = [];
+      for (const owner of owners) {
+        for (const [recordPath, record] of owner.records) {
+          if (record.kind === 'field' || !target.path.startsWith(`${recordPath}/`)) {
+            continue;
+          }
+          const remaining = target.path.slice(recordPath.length + 1).split('/');
+          if (isPlainObject(schemaNodeAt(record.itemsSchema, remaining))) {
+            anchors.add(recordPath);
+            rest = remaining;
+          }
+        }
+      }
+      const anchor = anchors.values().next().value;
+      if (anchors.size === 1 && anchor !== undefined) {
+        target.path = anchor;
+        target.collection = true;
+        target.rest = rest;
+      }
+    }
+    const plan = planAt(target.path);
+    plan.source.push(target);
+    for (const owner of plan.forms) {
+      const record = owner.records.get(target.path);
+      // 集合地址只投给确实声明了底层字段的表单：空集合下的不同栏目不串投。
+      const declared =
+        record !== undefined &&
+        (!target.collection ||
+          record.kind === 'field' ||
+          isPlainObject(schemaNodeAt(record.itemsSchema, target.rest)));
+      if (declared && !plan.receivers.includes(owner)) {
+        plan.receivers.push(owner);
+      }
+    }
+    if (plan.forms.length === 0 && inputsAt(target.path).length === 0 && plan.fallback === undefined) {
+      // 来源独有字段：只允许归给继承了来源 Schema、处在相应绑定子树中的唯一最深表单。
+      const depth = (bind: string): number => (bind === '' ? 0 : bind.split('/').length - 1);
+      const candidates = owners.filter(
+        (owner) =>
+          owner.inherited &&
+          (owner.bind === '' || target.path === owner.bind || target.path.startsWith(`${owner.bind}/`)),
+      );
+      const deepest = Math.max(0, ...candidates.map((owner) => depth(owner.bind)));
+      const deepestOwners = candidates.filter((owner) => depth(owner.bind) === deepest);
+      plan.fallback = deepestOwners.length === 1 ? deepestOwners[0] : undefined;
+    }
+  }
+
+  // 权限合并：简单输入、实际声明该字段的表单与来源元数据的显式权限都参与。
+  for (const [path, plan] of plans) {
+    const explicit = new Set<Writable>();
+    for (const component of inputsAt(path)) {
+      if (component.writable !== undefined) {
+        explicit.add(component.writable);
+      }
+    }
+    for (const owner of plan.forms) {
+      const writable = owner.records.get(path)?.meta?.writable ?? owner.component.writable;
+      if (writable !== undefined) {
+        explicit.add(writable);
+      }
+    }
+    for (const target of plan.source) {
+      explicit.add(target.meta.writable);
+    }
+    if (explicit.size > 1) {
+      return {
+        ok: false,
+        error: { code: 'INVALID_FIELD', message: `同一路径的写权限声明冲突：${path}`, path },
+      };
+    }
+    plan.writable = [...explicit][0];
+  }
+
+  // 公开字段按来源声明顺序逐条输出，每条按行顺序展开。
+  const fields: SourceProjection['fields'] = targets.map((target) => {
+    const entry: { path: string; label: string; group?: string } = { path: target.path, label: target.meta.label };
+    if (target.meta.group !== undefined) {
+      entry.group = target.meta.group;
+    }
+    return entry;
+  });
+  for (const [path, plan] of plans) {
+    for (const component of inputsAt(path)) {
+      if (plan.writable !== undefined) {
+        component.writable = plan.writable;
+      }
+    }
+    // 展示元数据：同地址有多个来源候选时取精确条目，其他按首个来源声明。
+    const chosen = plan.source.find((target) => target.path === target.meta.path) ?? plan.source[0];
+    const display = chosen === undefined ? undefined : { ...chosen.meta, path };
+    for (const owner of plan.forms) {
+      const record = owner.records.get(path);
+      if (display !== undefined && plan.receivers.includes(owner)) {
+        upsertFieldMeta(owner.component, path, display);
+        continue;
+      }
+      // 没有来源展示信息时，只有显式权限与表单自己的不同才覆盖；默认授权不物化。
+      const own = record?.meta?.writable ?? owner.component.writable;
+      if (display === undefined && plan.writable !== undefined && own !== plan.writable) {
+        upsertFieldMeta(owner.component, path, { ...(record?.meta ?? { path, label: path }), writable: plan.writable });
+      }
+    }
+    if (display !== undefined && plan.fallback !== undefined) {
+      upsertFieldMeta(plan.fallback.component, path, display);
+    }
+  }
+  return { ok: true, value: { components, fields } };
 }
 
 /** 深拷贝：登记表只保存自己的副本，调用方改不动已登记内容。 */
@@ -425,13 +690,16 @@ export function issueSourceRef(
   if (fieldError) {
     return { ok: false, error: fieldError };
   }
-  const conflict = collectWritableDeclarations(
-    template.value.components,
-    input.fieldMeta,
-    new Map<string, Writable>(),
-  );
-  if (conflict) {
-    return { ok: false, error: conflict };
+  // 结构验证之后、写入登记之前：同一具体路径的写权限冲突与越界行指针都在这里拒绝。
+  const projection = buildSourceProjection({
+    components: template.value.components,
+    schema: input.schema,
+    uiSchema: input.uiSchema,
+    initial: input.initial,
+    fieldMeta: input.fieldMeta,
+  });
+  if (!projection.ok) {
+    return { ok: false, error: projection.error };
   }
   const registeredActions = new Map(template.value.actions.map((action) => [action.id, action]));
   const seenActionIds = new Set<string>();
@@ -789,156 +1057,28 @@ export function resolveSource(
  *
  * 视图动作是模型可申请的请求，宿主属性只出现在顶层有效动作清单里；
  * 写权限随视图一起给出，展开后的视图可独立判断 AI 更新是否越权。
+ * 展开是一元纯函数：来源已通过签发，同一条投影结果同时产出公开字段与组件。
  */
 export function expand(source: SourceSnapshot): ExpandedSource {
-  const components = source.components.map((component) => ({ ...component }));
-  for (const component of components) {
-    if (component.type !== 'Form') {
-      continue;
-    }
-    if (component.schema === undefined) {
-      component.schema = source.schema;
-    }
-    if (component.uiSchema === undefined) {
-      component.uiSchema = source.uiSchema;
-    }
+  const projection = buildSourceProjection(source);
+  if (!projection.ok) {
+    // 手工拼装的矛盾来源没有合法投影；正式输入在签发阶段已经以 INVALID_FIELD 拒绝。
+    throw new Error(`来源快照无法投影：${projection.error.message}`);
   }
-  const metaByPath = new Map(source.fieldMeta.map((field) => [field.path, field]));
-  for (const component of components) {
-    if (!isBindableComponent(component.type) || typeof component.bind !== 'string') {
-      continue;
-    }
-    const meta = metaByPath.get(component.bind);
-    if (meta) {
-      component.writable = meta.writable;
-    }
-  }
-  for (const field of source.fieldMeta) {
-    for (const path of resolveFieldPaths(source.initial, field.path)) {
-      for (const form of findFormsForPath(components, path)) {
-        const metadata: FieldMeta = { path, label: field.label, writable: field.writable };
-        if (field.group !== undefined) {
-          metadata.group = field.group;
-        }
-        if (field.origin !== undefined) {
-          metadata.origin = field.origin;
-        }
-        const existing = form.fieldMeta ?? [];
-        const position = existing.findIndex((entry) => entry.path === path);
-        form.fieldMeta =
-          position >= 0
-            ? existing.map((entry, index) => (index === position ? metadata : entry))
-            : [...existing, metadata];
-      }
-    }
-  }
+  const components = projection.value.components;
   const view: InlineView = {
     modes: ['inline', 'fullscreen'],
     root: inferRoot(components) ?? components[0]?.id ?? 'template',
     components,
     actions: source.actions.map((action) => projectActionRequest(action)),
   };
-  const fields = source.fieldMeta.flatMap((field) =>
-    resolveFieldPaths(source.initial, field.path).map((path) => {
-      const expanded: { path: string; label: string; group?: string } = { path, label: field.label };
-      if (field.group !== undefined) {
-        expanded.group = field.group;
-      }
-      return expanded;
-    }),
-  );
   return {
     view,
     data: source.initial,
-    fields,
+    fields: projection.value.fields,
     actions: orderActions(source.actions, source.actionDescriptors),
     fingerprint: source.templateFingerprint,
   };
-}
-
-/**
- * 字段路径的三种形态：已是具体路径、行模板、没有行。
- *
- * 已是具体路径的原样保留；行模板按实际存在的行生成行子路径；没有行时只保留集合路径。
- */
-function resolveFieldPaths(data: unknown, path: string): string[] {
-  if (resolvePointer(data, path).found) {
-    return [path];
-  }
-  const expanded = expandTemplatePaths(data, path.slice(1).split('/'), '');
-  if (expanded.paths.length > 0) {
-    return expanded.paths;
-  }
-  if (expanded.expanded) {
-    return [expanded.collectionPath];
-  }
-  return [path];
-}
-
-interface TemplateExpansion {
-  paths: string[];
-  collectionPath: string;
-  expanded: boolean;
-}
-
-function expandTemplatePaths(
-  data: unknown,
-  segments: string[],
-  prefix: string,
-): TemplateExpansion {
-  if (segments.length === 0) {
-    return { paths: prefix === '' ? [] : [prefix], collectionPath: prefix, expanded: false };
-  }
-  const head = segments[0];
-  const rest = segments.slice(1);
-  if (head === undefined) {
-    return { paths: [], collectionPath: prefix, expanded: false };
-  }
-  if (Array.isArray(data)) {
-    const index = Number(head);
-    if (!Number.isInteger(index) || index < 0 || index >= data.length) {
-      return { paths: [], collectionPath: prefix, expanded: false };
-    }
-    return expandTemplatePaths(data[index], rest, `${prefix}/${head}`);
-  }
-  if (!isPlainObject(data) || !hasOwn(data, head)) {
-    // 该段在数据里缺失：字段可能合法留空，路径原样保留。
-    return { paths: [`${prefix}/${[head, ...rest].join('/')}`], collectionPath: prefix, expanded: false };
-  }
-  const value = data[head];
-  const path = `${prefix}/${head}`;
-  if (Array.isArray(value)) {
-    if (value.length === 0) {
-      return { paths: [], collectionPath: path, expanded: true };
-    }
-    if (rest.length === 0 || !value.every((item) => isPlainObject(item))) {
-      return { paths: [path], collectionPath: path, expanded: true };
-    }
-    const paths: string[] = [];
-    for (let index = 0; index < value.length; index += 1) {
-      const rowPath = `${path}/${index}`;
-      const expanded = expandTemplatePaths(value[index], rest, rowPath);
-      if (expanded.paths.length === 0) {
-        // 该行缺少可选字段：保留这一行的路径，不影响其他行。
-        paths.push(`${rowPath}/${rest.join('/')}`);
-        continue;
-      }
-      paths.push(...expanded.paths);
-    }
-    return { paths, collectionPath: path, expanded: true };
-  }
-  return expandTemplatePaths(value, rest, path);
-}
-
-/** 找到能承载该字段路径的表单组件：绑定子树包含该路径的表单。 */
-function findFormsForPath(components: Component[], path: string): Component[] {
-  return components.filter((component) => {
-    if (component.type !== 'Form') {
-      return false;
-    }
-    const prefix = typeof component.bind === 'string' ? component.bind : '';
-    return prefix === '' || path === prefix || path.startsWith(`${prefix}/`);
-  });
 }
 
 /** 有效动作按来源声明顺序排列。 */

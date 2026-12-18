@@ -42,6 +42,8 @@ import type {
   Component,
   Confirmation,
   DispatchIntent,
+  ExpandedSource,
+  FieldMeta,
   InlineView,
   IUIError,
   IUIErrorCode,
@@ -56,6 +58,7 @@ import type {
   ToolIntent,
   ValidationState,
   View,
+  Writable,
 } from '../src/index.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -2395,7 +2398,7 @@ describe('来源动作一致性与数组行权限', () => {
         initial: { amount: '1.00', items: [{ amount: '2.00' }, { amount: '3.00' }] },
         fieldMeta: [
           { path: '/items/amount', label: '行金额', writable: 'both' },
-          { path: '/items/0/amount', label: '首行金额', writable: 'user' },
+          { path: '/items/0/amount', label: '首行金额', writable: 'both' },
         ],
         issues: [],
         actions: [{ id: 'commit', kind: 'tool' }],
@@ -2407,9 +2410,65 @@ describe('来源动作一致性与数组行权限', () => {
     const view = inlineView(expand(source).view);
     const items = view.components.find((component) => component.id === 'items');
     expect(items?.fieldMeta).toEqual([
-      { path: '/items/0/amount', label: '首行金额', writable: 'user' },
+      { path: '/items/0/amount', label: '首行金额', writable: 'both' },
       { path: '/items/1/amount', label: '行金额', writable: 'both' },
     ]);
+  });
+
+  it('显式行指针只覆盖自己指向的行，不广播到其他行', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(template()).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: template().schema,
+        uiSchema: {},
+        initial: { amount: '1.00', items: [{ amount: '2.00' }, { amount: '3.00' }] },
+        fieldMeta: [{ path: '/items/0/amount', label: '首行金额', writable: 'ai' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: template().actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const view = inlineView(expand(source).view);
+    const items = view.components.find((component) => component.id === 'items');
+    expect(items?.fieldMeta).toEqual([
+      { path: '/items/0/amount', label: '首行金额', writable: 'ai' },
+    ]);
+    expect(aiWritablePaths(view)).toEqual(['/items/0/amount']);
+    // 行 1 没有来源元数据，保持 Schema 字段的默认权限，不会被首行指针广播。
+    expect(userWritablePaths(view)).toEqual(['/amount']);
+  });
+
+  it('显式行指针与行模板对同一具体路径给出不同权限时签发被拒绝', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(template()).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const error = expectCode(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: template().schema,
+        uiSchema: {},
+        initial: { amount: '1.00', items: [{ amount: '2.00' }, { amount: '3.00' }] },
+        fieldMeta: [
+          { path: '/items/amount', label: '行金额', writable: 'both' },
+          { path: '/items/0/amount', label: '首行金额', writable: 'user' },
+        ],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: template().actions,
+        now,
+      }),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toBe('/items/0/amount');
   });
 
   it('空数组只保留集合路径，不产生行子路径', () => {
@@ -3178,5 +3237,816 @@ describe('包入口与同构性', () => {
       expect(content, name).not.toMatch(/from\s+['"]node:/);
       expect(content, name).not.toMatch(/\bBuffer\b/);
     }
+  });
+});
+
+describe('声明索引回归', () => {
+  const NOW = new Date('2026-12-18T08:00:00.000Z');
+  const COMMIT: ActionDescriptor = {
+    id: 'commit',
+    kind: 'tool',
+    prepare: 'required',
+    executable: true,
+    terminal: true,
+  };
+  const ITEMS_SCHEMA = {
+    type: 'array',
+    items: { type: 'object', properties: { amount: { type: 'string' } } },
+  };
+  const ORDERS_SCHEMA = {
+    type: 'array',
+    items: {
+      type: 'object',
+      properties: {
+        items: { type: 'array', items: { type: 'object', properties: { amount: { type: 'string' } } } },
+      },
+    },
+  };
+
+  function field(path: string, writable: Writable, label = path): FieldMeta {
+    return { path, label, writable };
+  }
+
+  function properties(prefix: string, count: number): Record<string, unknown> {
+    const result: Record<string, unknown> = {};
+    for (let index = 0; index < count; index += 1) {
+      result[`${prefix}${index}`] = { type: 'string' };
+    }
+    return result;
+  }
+
+  /** 以 root 容器包裹给定组件的内联视图。 */
+  function stackView(children: Component[]): Record<string, unknown> {
+    const components: Component[] = [
+      { id: 'root', type: 'Stack', children: children.map((component) => component.id) },
+      ...children,
+    ];
+    return { modes: ['inline'], root: 'root', components, actions: [] };
+  }
+
+  function templateOf(children: Component[], schema: Record<string, unknown> = {}): TemplateDefinition {
+    return {
+      id: 'review',
+      version: 3,
+      components: [
+        { id: 'root', type: 'Stack', children: [...children.map((component) => component.id), 'commit'] },
+        ...children,
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+      actions: [COMMIT],
+      schema,
+      uiSchema: {},
+    };
+  }
+
+  /** 登记模板后的签发与展开夹具；展开前必须签发与解析成功。 */
+  function sourceFixture(definition: TemplateDefinition): {
+    issue: (
+      initial: Record<string, unknown>,
+      fieldMeta: FieldMeta[],
+      schema?: Record<string, unknown>,
+    ) => Result<{ ref: string; expiresAt: string }>;
+    expand: (
+      initial: Record<string, unknown>,
+      fieldMeta: FieldMeta[],
+      schema?: Record<string, unknown>,
+    ) => ExpandedSource;
+  } {
+    const registry = createSourceRegistry();
+    expect(registry.register(definition).ok).toBe(true);
+    const issue = (
+      initial: Record<string, unknown>,
+      fieldMeta: FieldMeta[],
+      schema: Record<string, unknown> = definition.schema,
+    ): Result<{ ref: string; expiresAt: string }> =>
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema,
+        uiSchema: definition.uiSchema,
+        initial,
+        fieldMeta,
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: [COMMIT],
+        now: NOW,
+      });
+    const expandSource = (
+      initial: Record<string, unknown>,
+      fieldMeta: FieldMeta[],
+      schema?: Record<string, unknown>,
+    ): ExpandedSource => {
+      const issued = issue(initial, fieldMeta, schema);
+      if (!issued.ok) {
+        throw new Error(`签发失败：${JSON.stringify(issued.error)}`);
+      }
+      const source = resolveSource(registry, { scope: SCOPE, now: NOW }, issued.value.ref);
+      if (!source.ok) {
+        throw new Error(`解析失败：${JSON.stringify(source.error)}`);
+      }
+      return expand(source.value);
+    };
+    return { issue, expand: expandSource };
+  }
+
+  /** 由内联视图与数据组装成宿主快照原文。 */
+  function snapshotRaw(
+    view: unknown,
+    data: Record<string, unknown>,
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return snapshotWith({ view, data, actions: [], ...extra });
+  }
+
+  /** 展开结果直接组装成快照原文，动作取展开后的有效描述符。 */
+  function expandedRaw(expanded: ExpandedSource, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return snapshotRaw(inlineView(expanded.view), expanded.data, { actions: expanded.actions, ...extra });
+  }
+
+  function formComponent(id: string, schema: Record<string, unknown>, fieldMeta?: FieldMeta[]): Component {
+    return {
+      id,
+      type: 'Form',
+      bind: '/form',
+      schema,
+      ...(fieldMeta === undefined ? {} : { fieldMeta }),
+    };
+  }
+
+  function setOk(snapshot: SurfaceSnapshot, path: string, value: unknown): void {
+    expect(expectOk(validateChanges([{ op: 'set', path, value }], snapshot)).length, path).toBe(1);
+  }
+
+  function setRejected(snapshot: SurfaceSnapshot, path: string, value: unknown): void {
+    const error = expectCode(validateChanges([{ op: 'set', path, value }], snapshot), 'INVALID_FIELD');
+    expect(error.path, path).toBe(path);
+  }
+
+  function resetOk(snapshot: SurfaceSnapshot, path: string): void {
+    expect(expectOk(validateChanges([{ op: 'reset', path }], snapshot)).length, path).toBe(1);
+  }
+
+  function resetRejected(snapshot: SurfaceSnapshot, path: string): void {
+    const error = expectCode(validateChanges([{ op: 'reset', path }], snapshot), 'INVALID_FIELD');
+    expect(error.path, path).toBe(path);
+  }
+
+  describe('I02 同一具体路径只有一个写权限', () => {
+    const initial = { items: [{ amount: '1.00' }, { amount: '2.00' }] };
+    const ROWS = ['/items/0/amount', '/items/1/amount'];
+
+    function rowTemplate(
+      order: 'form-first' | 'input-first',
+      input?: Writable,
+      formMeta?: Writable,
+    ): TemplateDefinition {
+      const form: Component = {
+        id: 'items',
+        type: 'Form',
+        bind: '/items',
+        schema: ITEMS_SCHEMA,
+        ...(formMeta === undefined ? {} : { fieldMeta: [field('/items/0/amount', formMeta, '表单金额')] }),
+      };
+      const inputComponent: Component = {
+        id: 'amount',
+        type: 'TextInput',
+        bind: '/items/0/amount',
+        ...(input === undefined ? {} : { writable: input }),
+      };
+      return templateOf(order === 'form-first' ? [form, inputComponent] : [inputComponent, form]);
+    }
+
+    it.each(['form-first', 'input-first'] as const)(
+      '行模板 ai 与具体输入 user 冲突，签发拒绝并指向具体地址（%s）',
+      (order) => {
+        const source = sourceFixture(rowTemplate(order, 'user'));
+        expect(source.issue(initial, []).ok).toBe(true);
+        const error = expectCode(source.issue(initial, [field('/items/amount', 'ai', '金额')]), 'INVALID_FIELD');
+        expect(error.path).toBe('/items/0/amount');
+      },
+    );
+
+    it.each(['form-first', 'input-first'] as const)(
+      '行模板与具体输入同为 ai 时签发、展开与真实快照一致（%s）',
+      (order) => {
+        const expanded = sourceFixture(rowTemplate(order, 'ai')).expand(initial, [field('/items/amount', 'ai', '金额')]);
+        const view = inlineView(expanded.view);
+        expect(view.components.find((component) => component.id === 'amount')?.writable).toBe('ai');
+        expect(view.components.find((component) => component.id === 'items')?.fieldMeta).toEqual([
+          { path: '/items/0/amount', label: '金额', writable: 'ai' },
+          { path: '/items/1/amount', label: '金额', writable: 'ai' },
+        ]);
+        expect(aiWritablePaths(view)).toEqual(ROWS);
+        expect(userWritablePaths(view)).toEqual([]);
+        const snapshot = expectOk(validateSnapshot(expandedRaw(expanded, { protected: ROWS }), CAPS));
+        setOk(snapshot, '/items/0/amount', '9.00');
+        resetOk(snapshot, '/items/1/amount');
+      },
+    );
+
+    it('输入未显式声明时采用来源的显式权限', () => {
+      const expanded = sourceFixture(rowTemplate('input-first')).expand(initial, [field('/items/amount', 'ai', '金额')]);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'amount')?.writable).toBe('ai');
+      expect(userWritablePaths(view)).toEqual([]);
+      expect(aiWritablePaths(view)).toEqual(ROWS);
+    });
+
+    /**
+     * 每种组合在两种组件次序下的期望清单；conflict 给出签发必须指向的具体地址。
+     * 清单由一参数接口从展开视图得出：没有来源元数据的数组行不会物化，只有输入与已物化的表单字段可见。
+     */
+    const PERMISSIONS: {
+      name: string;
+      source?: Writable;
+      input?: Writable;
+      form?: Writable;
+      ai: string[];
+      user: string[];
+      conflict?: string;
+    }[] = [
+      { name: '都未显式声明', ai: [], user: ['/items/0/amount'] },
+      { name: '只有来源显式 ai', source: 'ai', ai: ROWS, user: [] },
+      { name: '只有输入显式 ai', input: 'ai', ai: ['/items/0/amount'], user: [] },
+      { name: '只有表单原元数据显式 ai', form: 'ai', ai: ['/items/0/amount'], user: [] },
+      { name: '来源与输入同为 ai', source: 'ai', input: 'ai', ai: ROWS, user: [] },
+      { name: '来源与表单原元数据同为 ai', source: 'ai', form: 'ai', ai: ROWS, user: [] },
+      { name: '来源与输入同为 both', source: 'both', input: 'both', ai: ROWS, user: ROWS },
+      { name: '来源与输入同为 none', source: 'none', input: 'none', ai: [], user: [] },
+      { name: '来源 ai 与输入 user', source: 'ai', input: 'user', ai: [], user: [], conflict: '/items/0/amount' },
+      { name: '来源 ai 与表单原元数据 user', source: 'ai', form: 'user', ai: [], user: [], conflict: '/items/0/amount' },
+      { name: '输入 user 与表单原元数据 ai', input: 'user', form: 'ai', ai: [], user: [], conflict: '/items/0/amount' },
+      { name: 'none 与 both', source: 'none', input: 'both', ai: [], user: [], conflict: '/items/0/amount' },
+      { name: 'ai 与 both', source: 'ai', input: 'both', ai: [], user: [], conflict: '/items/0/amount' },
+    ];
+
+    it.each(PERMISSIONS)('权限 × 所有者：$name', ({ source, input, form, ai, user, conflict }) => {
+      const meta = source === undefined ? [] : [field('/items/amount', source, '金额')];
+      for (const order of ['form-first', 'input-first'] as const) {
+        const fixture = sourceFixture(rowTemplate(order, input, form));
+        const issued = fixture.issue(initial, meta);
+        if (conflict !== undefined) {
+          const error = expectCode(issued, 'INVALID_FIELD');
+          expect(error.path, `签发 ${order}`).toBe(conflict);
+          continue;
+        }
+        expect(issued.ok, `签发 ${order}`).toBe(true);
+        if (!issued.ok) {
+          continue;
+        }
+        const view = inlineView(fixture.expand(initial, meta).view);
+        const aiPaths = aiWritablePaths(view);
+        const userPaths = userWritablePaths(view);
+        expect(aiPaths, `AI 清单 ${order}`).toEqual(ai);
+        expect(userPaths, `人工清单 ${order}`).toEqual(user);
+        // 清单交集当且仅当最终权限为 both。
+        expect(aiPaths.filter((path) => userPaths.includes(path)), `交集 ${order}`).toEqual(
+          ai.includes('/items/0/amount') && user.includes('/items/0/amount') ? ROWS : [],
+        );
+      }
+    });
+
+    it('只读展示组件共享绑定时得不到 writable，权限以输入为准', () => {
+      const definition = templateOf([
+        { id: 'text', type: 'Text', bind: '/items/0/amount' },
+        { id: 'table', type: 'Table', bind: '/items', columns: ['amount'] },
+        { id: 'amount', type: 'TextInput', bind: '/items/0/amount' },
+      ]);
+      const expanded = sourceFixture(definition).expand(initial, [field('/items/amount', 'ai', '金额')]);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'text')?.writable).toBeUndefined();
+      expect(view.components.find((component) => component.id === 'table')?.writable).toBeUndefined();
+      expect(view.components.find((component) => component.id === 'amount')?.writable).toBe('ai');
+      expect(userWritablePaths(view)).toEqual([]);
+      expect(expectOk(validateSnapshot(expandedRaw(expanded), CAPS)).view.root).toBe('root');
+    });
+
+    it('内联视图对同一路径给出冲突权限时两个入口都拒绝', () => {
+      const view = stackView([
+        { id: 'amount', type: 'TextInput', bind: '/amount', writable: 'ai' },
+        { id: 'form', type: 'Form', schema: { type: 'object', properties: { amount: { type: 'string' } } }, writable: 'user' },
+      ]);
+      const data = { amount: '1.00' };
+      const snapshotError = expectCode(validateSnapshot(snapshotRaw(view, data), CAPS), 'INVALID_FIELD');
+      expect(snapshotError.path).toBe('/amount');
+      const intentError = expectCode(
+        validateIntent({ kind: 'present', title: '标题', summary: '摘要', view, data }, CAPS),
+        'INVALID_FIELD',
+      );
+      expect(intentError.path).toBe('/amount');
+    });
+  });
+
+  describe('R301 嵌套空数组保留精确集合路径', () => {
+    const definition = templateOf(
+      [{ id: 'orders', type: 'Form', bind: '/orders', schema: ORDERS_SCHEMA }],
+      ORDERS_SCHEMA,
+    );
+    const meta = field('/orders/items/amount', 'ai', '金额');
+
+    it.each([
+      {
+        name: '有明细在前、空明细在后',
+        orders: [{ items: [{ amount: '1' }] }, { items: [] }],
+        expected: ['/orders/0/items/0/amount', '/orders/1/items'],
+      },
+      {
+        name: '空明细在前、有明细在后',
+        orders: [{ items: [] }, { items: [{ amount: '1' }] }],
+        expected: ['/orders/0/items', '/orders/1/items/0/amount'],
+      },
+    ])('$name', ({ orders, expected }) => {
+      const expanded = sourceFixture(definition).expand({ orders }, [meta]);
+      expect(expanded.fields.map((entry) => ({ path: entry.path, label: entry.label }))).toEqual(
+        expected.map((path) => ({ path, label: '金额' })),
+      );
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'orders')?.fieldMeta).toEqual(
+        expected.map((path) => ({ path, label: '金额', writable: 'ai' })),
+      );
+      expect(aiWritablePaths(view)).toEqual(expected);
+      expect(userWritablePaths(view)).toEqual([]);
+      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded, { protected: expected }), CAPS));
+      const collection = expected.find((path) => !path.endsWith('/amount')) ?? '';
+      setOk(snapshot, collection, [{ amount: '2.00' }]);
+      resetOk(snapshot, collection);
+      resetRejected(snapshot, `${collection}/amount`);
+      resetRejected(snapshot, '/orders/9/items');
+      resetRejected(snapshot, '/orders/1/items/3/amount');
+    });
+
+    it('有行但缺叶的行保留具体地址，可按 Schema 写回', () => {
+      const orders = [{ items: [{ amount: '1' }] }, { items: [] }, { items: [{}] }];
+      const expanded = sourceFixture(definition).expand({ orders }, [meta]);
+      expect(expanded.fields.map((entry) => entry.path)).toEqual([
+        '/orders/0/items/0/amount',
+        '/orders/1/items',
+        '/orders/2/items/0/amount',
+      ]);
+      const view = inlineView(expanded.view);
+      expect(aiWritablePaths(view)).toEqual([
+        '/orders/0/items/0/amount',
+        '/orders/1/items',
+        '/orders/2/items/0/amount',
+      ]);
+      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded), CAPS));
+      setOk(snapshot, '/orders/2/items/0/amount', '3.00');
+      setRejected(snapshot, '/orders/2/items/0/amount', 3);
+    });
+  });
+
+  describe('R302 来源元数据只投影给实际声明字段的表单', () => {
+    function twoForms(extra: FieldMeta[] = []): TemplateDefinition {
+      return templateOf([
+        formComponent('a', { type: 'object', properties: properties('f', 250) }),
+        formComponent('b', { type: 'object', properties: properties('g', 250) }, extra.length > 0 ? extra : undefined),
+      ]);
+    }
+
+    it('同绑定的两张表单各 250 个不重合字段，来源元数据只进入声明它的表单', () => {
+      const expanded = sourceFixture(twoForms()).expand({ form: {} }, [field('/form/f0', 'ai', '字段 0')]);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'a')?.fieldMeta).toEqual([
+        { path: '/form/f0', label: '字段 0', writable: 'ai' },
+      ]);
+      expect(view.components.find((component) => component.id === 'b')?.fieldMeta).toBeUndefined();
+      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded), CAPS));
+      expect(aiWritablePaths(view)).toEqual(['/form/f0']);
+      setOk(snapshot, '/form/f0', 'x');
+      resetOk(snapshot, '/form/g0');
+    });
+
+    it('任一表单多一个真实声明即超出字段上限', () => {
+      const expanded = sourceFixture(twoForms([field('/form/extra', 'ai')])).expand(
+        { form: {} },
+        [field('/form/f0', 'ai', '字段 0')],
+      );
+      const error = expectCode(
+        validateSnapshot(expandedRaw(expanded), CAPS),
+        'LIMIT_EXCEEDED',
+      );
+      expect(error.data?.limit).toBe('fields');
+    });
+
+    it('同一路径被两张表单真实声明时两张都更新', () => {
+      const amountSchema = { type: 'object', properties: { amount: { type: 'string' } } };
+      const definition = templateOf([
+        formComponent('a', amountSchema, [field('/form/amount', 'ai')]),
+        formComponent('b', amountSchema, [field('/form/amount', 'ai')]),
+      ]);
+      const expanded = sourceFixture(definition).expand(
+        { form: { amount: '1.00' } },
+        [field('/form/amount', 'ai', '金额')],
+      );
+      const view = inlineView(expanded.view);
+      for (const id of ['a', 'b']) {
+        expect(view.components.find((component) => component.id === id)?.fieldMeta).toEqual([
+          { path: '/form/amount', label: '金额', writable: 'ai' },
+        ]);
+      }
+      expect(aiWritablePaths(view)).toEqual(['/form/amount']);
+    });
+
+    it('来源独有字段只归给唯一最深的继承表单', () => {
+      const definition = templateOf([{ id: 'outer', type: 'Form' }, { id: 'inner', type: 'Form', bind: '/form' }], {
+        type: 'object',
+        properties: { amount: { type: 'string' } },
+      });
+      const expanded = sourceFixture(definition).expand({ form: {} }, [field('/form/solo', 'ai', '独有')]);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'inner')?.fieldMeta).toEqual([
+        { path: '/form/solo', label: '独有', writable: 'ai' },
+      ]);
+      expect(view.components.find((component) => component.id === 'outer')?.fieldMeta).toBeUndefined();
+      expect(expanded.fields).toEqual([{ path: '/form/solo', label: '独有' }]);
+      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded), CAPS));
+      resetOk(snapshot, '/form/solo');
+      setRejected(snapshot, '/form/solo', 'x');
+    });
+
+    it('自有 Schema 的表单不被兜底污染，同深继承归属不明时不扇出', () => {
+      const sourceSchema = { type: 'object', properties: { amount: { type: 'string' } } };
+      const own = sourceFixture(
+        templateOf(
+          [
+            { id: 'a', type: 'Form', bind: '/form', schema: { type: 'object', properties: { amount: { type: 'string' } } } },
+            { id: 'b', type: 'Form', bind: '/form', schema: { type: 'object', properties: { note: { type: 'string' } } } },
+          ],
+          sourceSchema,
+        ),
+      );
+      const ambiguous = sourceFixture(
+        templateOf(
+          [{ id: 'a', type: 'Form', bind: '/form' }, { id: 'b', type: 'Form', bind: '/form' }],
+          sourceSchema,
+        ),
+      );
+      for (const fixture of [own, ambiguous]) {
+        const expanded = fixture.expand({ form: { amount: '1.00' } }, [field('/form/solo', 'ai', '独有')]);
+        const view = inlineView(expanded.view);
+        for (const id of ['a', 'b']) {
+          expect(view.components.find((component) => component.id === id)?.fieldMeta, id).toBeUndefined();
+        }
+        expect(expanded.fields).toEqual([{ path: '/form/solo', label: '独有' }]);
+        expect(aiWritablePaths(view)).not.toContain('/form/solo');
+      }
+    });
+
+    it('空集合处同绑定的不同栏目不串投', () => {
+      const ordersSchema = (leaf: string): Record<string, unknown> => ({
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            items: {
+              type: 'array',
+              items: { type: 'object', properties: { [leaf]: { type: 'string' } } },
+            },
+          },
+        },
+      });
+      const definition = templateOf([
+        { id: 'a', type: 'Form', bind: '/orders', schema: ordersSchema('amount') },
+        { id: 'b', type: 'Form', bind: '/orders', schema: ordersSchema('tax') },
+      ]);
+      const expanded = sourceFixture(definition).expand({ orders: [{ items: [] }] }, [field('/orders/items/amount', 'ai', '金额')]);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'a')?.fieldMeta).toEqual([
+        { path: '/orders/0/items', label: '金额', writable: 'ai' },
+      ]);
+      expect(view.components.find((component) => component.id === 'b')?.fieldMeta).toBeUndefined();
+      expect(expanded.fields).toEqual([{ path: '/orders/0/items', label: '金额' }]);
+      expect(aiWritablePaths(view)).toEqual(['/orders/0/items']);
+      expect(userWritablePaths(view)).toEqual([]);
+      const snapshot = expectOk(
+        validateSnapshot(expandedRaw(expanded, { protected: ['/orders/0/items'] }), CAPS),
+      );
+      setOk(snapshot, '/orders/0/items', [{ amount: '1.00' }]);
+    });
+  });
+
+  describe('行模板落实到具体地址', () => {
+    it('对象字段缺值时保留完整地址，可按 Schema 写回', () => {
+      const definition = templateOf([formComponent('form', { type: 'object', properties: { amount: { type: 'string' } } })]);
+      const expanded = sourceFixture(definition).expand({ form: {} }, [field('/form/amount', 'ai', '金额')]);
+      expect(expanded.fields).toEqual([{ path: '/form/amount', label: '金额' }]);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'form')?.fieldMeta).toEqual([
+        { path: '/form/amount', label: '金额', writable: 'ai' },
+      ]);
+      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded), CAPS));
+      setOk(snapshot, '/form/amount', '2.00');
+      resetOk(snapshot, '/form/amount');
+      setRejected(snapshot, '/form/amount', 2);
+    });
+
+    it('显式首行指针与行模板同权限时两条来源记录都保留，表单只取精确条目展示', () => {
+      const definition = templateOf([{ id: 'items', type: 'Form', bind: '/items', schema: ITEMS_SCHEMA }]);
+      const initial = { items: [{ amount: '1.00' }, {}] };
+      const expanded = sourceFixture(definition).expand(initial, [
+        field('/items/amount', 'ai', '行金额'),
+        field('/items/0/amount', 'ai', '首行金额'),
+      ]);
+      expect(expanded.fields).toEqual([
+        { path: '/items/0/amount', label: '行金额' },
+        { path: '/items/1/amount', label: '行金额' },
+        { path: '/items/0/amount', label: '首行金额' },
+      ]);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'items')?.fieldMeta).toEqual([
+        { path: '/items/0/amount', label: '首行金额', writable: 'ai' },
+        { path: '/items/1/amount', label: '行金额', writable: 'ai' },
+      ]);
+      expect(aiWritablePaths(view)).toEqual(['/items/0/amount', '/items/1/amount']);
+    });
+
+    it('越界的显式行指针在签发时被拒绝', () => {
+      const definition = templateOf([{ id: 'items', type: 'Form', bind: '/items', schema: ITEMS_SCHEMA }]);
+      const source = sourceFixture(definition);
+      const error = expectCode(source.issue({ items: [{ amount: '1.00' }] }, [field('/items/5/amount', 'ai')]), 'INVALID_FIELD');
+      expect(error.path).toBe('/fieldMeta/0/path');
+    });
+
+    it('缺失的中间数组停在缺失集合的地址，不造行', () => {
+      const definition = templateOf(
+        [{ id: 'orders', type: 'Form', bind: '/orders', schema: ORDERS_SCHEMA }],
+        ORDERS_SCHEMA,
+      );
+      const expanded = sourceFixture(definition).expand(
+        { orders: [{}, { items: [{ amount: '1.00' }] }] },
+        [field('/orders/items/amount', 'ai', '金额')],
+      );
+      expect(expanded.fields.map((entry) => entry.path)).toEqual(['/orders/0/items', '/orders/1/items/0/amount']);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'orders')?.fieldMeta).toEqual([
+        { path: '/orders/0/items', label: '金额', writable: 'ai' },
+        { path: '/orders/1/items/0/amount', label: '金额', writable: 'ai' },
+      ]);
+      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded), CAPS));
+      setOk(snapshot, '/orders/0/items', [{ amount: '2.00' }]);
+      resetOk(snapshot, '/orders/0/items');
+      resetRejected(snapshot, '/orders/0/items/0/amount');
+    });
+  });
+
+  describe('N02 表格后代必须通过行列门禁', () => {
+    const table = (columns: string[]): Component => ({ id: 'table', type: 'Table', bind: '/rows', columns });
+
+    /** 相同 bind 的两张表格，按给定顺序声明不同的列。 */
+    function tablesView(order: 'amount-first' | 'tax-first'): Record<string, unknown> {
+      const amount: Component = { id: 'amount', type: 'Table', bind: '/rows', columns: ['amount'] };
+      const tax: Component = { id: 'tax', type: 'Table', bind: '/rows', columns: ['tax'] };
+      return stackView(order === 'amount-first' ? [amount, tax] : [tax, amount]);
+    }
+
+    it.each([
+      { name: 'null', rows: null },
+      { name: '标量', rows: 'text' },
+    ])('底层值为$name 时后代一律未声明，集合本身照旧', ({ rows }) => {
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(stackView([table(['amount'])]), { rows }), CAPS));
+      for (const change of [
+        { op: 'reset', path: '/rows/missing/secret' },
+        { op: 'set', path: '/rows/missing/secret', value: null },
+      ] as Change[]) {
+        const error = expectCode(validateChanges([change], snapshot), 'INVALID_FIELD');
+        expect(error.path).toBe('/rows/missing/secret');
+      }
+      resetOk(snapshot, '/rows');
+    });
+
+    it('稳定字典只放行已声明的两段单元格，多段必须有独立声明', () => {
+      const rows = { '12': { amount: { other: 'x' }, secret: 'x' } };
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(stackView([table(['amount'])]), { rows }), CAPS));
+      setOk(snapshot, '/rows/12/amount', { other: 'y' });
+      setOk(snapshot, '/rows/12/amount', null);
+      resetOk(snapshot, '/rows/12/amount');
+      resetRejected(snapshot, '/rows/12/amount/other');
+      setRejected(snapshot, '/rows/12/amount/other', 'y');
+      resetRejected(snapshot, '/rows/12/secret');
+      setRejected(snapshot, '/rows/12', { amount: '2.00' });
+      resetRejected(snapshot, '/rows/ghost/amount');
+      const batchError = expectCode(
+        validateChanges(
+          [
+            { op: 'set', path: '/rows/12/amount', value: { other: 'y' } },
+            { op: 'reset', path: '/rows/12/secret' },
+          ],
+          snapshot,
+        ),
+        'INVALID_FIELD',
+      );
+      expect(batchError.path).toBe('/rows/12/secret');
+
+      const withField = expectOk(
+        validateSnapshot(
+          snapshotRaw(
+            stackView([
+              table(['amount']),
+              { id: 'form', type: 'Form', bind: '/rows', fieldMeta: [field('/rows/12/amount/other', 'both')] },
+            ]),
+            { rows },
+          ),
+          CAPS,
+        ),
+      );
+      resetOk(withField, '/rows/12/amount/other');
+      setOk(withField, '/rows/12/amount/other', 'y');
+    });
+
+    it('已声明列但行内无值时只允许结构操作；非对象行、未知行、未知列与缺列段都拒绝', () => {
+      const rows = { r1: 'text', r2: { other: 'x' } };
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(stackView([table(['amount'])]), { rows }), CAPS));
+      resetOk(snapshot, '/rows/r2/amount');
+      setOk(snapshot, '/rows/r2/amount', null);
+      setRejected(snapshot, '/rows/r2/amount', 'x');
+      resetRejected(snapshot, '/rows/r1/amount');
+      resetRejected(snapshot, '/rows/r1');
+      resetRejected(snapshot, '/rows/r2/other');
+      resetRejected(snapshot, '/rows/r2');
+      resetRejected(snapshot, '/rows/ghost/amount');
+    });
+
+    it('真实数组上的表格，其他组件的具体声明也不能改后代', () => {
+      const snapshot = expectOk(
+        validateSnapshot(
+          snapshotRaw(
+            stackView([
+              table(['amount']),
+              { id: 'amount', type: 'TextInput', bind: '/rows/0/amount' },
+              { id: 'form', type: 'Form', bind: '/rows', schema: ITEMS_SCHEMA },
+            ]),
+            { rows: [{ amount: '1.00' }] },
+          ),
+          CAPS,
+        ),
+      );
+      setRejected(snapshot, '/rows/0/amount', '2.00');
+      resetRejected(snapshot, '/rows/0/amount');
+      setOk(snapshot, '/rows', [{ amount: '2.00' }]);
+      resetOk(snapshot, '/rows');
+    });
+
+    it.each(['amount-first', 'tax-first'] as const)('相同 bind 的多张表格合并声明列，与组件顺序无关（%s）', (order) => {
+      const snapshot = expectOk(
+        validateSnapshot(snapshotRaw(tablesView(order), { rows: { r1: { amount: '1.00', tax: '2.00' } } }), CAPS),
+      );
+      setOk(snapshot, '/rows/r1/amount', '1.50');
+      setOk(snapshot, '/rows/r1/tax', '2.50');
+      resetRejected(snapshot, '/rows/r1/total');
+    });
+
+    it('路径段才是后代关系，/rows2 不是 /rows 的后代', () => {
+      const view = stackView([table(['amount']), { id: 'note', type: 'TextInput', bind: '/rows2' }]);
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(view, { rows: null, rows2: 'note' }), CAPS));
+      resetRejected(snapshot, '/rows/r1/amount');
+      resetOk(snapshot, '/rows2');
+      setOk(snapshot, '/rows2', 'updated');
+    });
+
+    it('表格派生格不进入授权清单，也不能作为保护路径', () => {
+      const rows = { r1: { amount: '1.00' } };
+      const error = expectCode(
+        validateSnapshot(snapshotRaw(stackView([table(['amount'])]), { rows }, { protected: ['/rows/r1/amount'] }), CAPS),
+        'INVALID_FIELD',
+      );
+      expect(error.path).toBe('/protected/0');
+      const snapshot = expectOk(
+        validateSnapshot(snapshotRaw(stackView([table(['amount'])]), { rows }, { protected: ['/rows'] }), CAPS),
+      );
+      expect(aiWritablePaths(snapshot.view)).toEqual([]);
+      expect(userWritablePaths(snapshot.view)).toEqual([]);
+    });
+  });
+
+  describe('类型合并不依赖组件顺序', () => {
+    const orders = ['input-first', 'form-first'] as const;
+    const numberInput: Component = { id: 'count', type: 'NumberInput', bind: '/count' };
+    const integerForm: Component = {
+      id: 'form',
+      type: 'Form',
+      schema: { type: 'object', properties: { count: { type: 'integer' } } },
+    };
+    const textInput: Component = { id: 'value', type: 'TextInput', bind: '/value' };
+    const valueForm: Component = {
+      id: 'form',
+      type: 'Form',
+      schema: { type: 'object', properties: { value: { type: 'integer' } } },
+    };
+    const ordered = (order: 'input-first' | 'form-first', input: Component, form: Component): Record<string, unknown> =>
+      stackView(order === 'input-first' ? [input, form] : [form, input]);
+
+    it.each(orders)('integer 与 number 合并保留 integer（%s）', (order) => {
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(ordered(order, numberInput, integerForm), { count: null }), CAPS));
+      setOk(snapshot, '/count', 3);
+      setOk(snapshot, '/count', 0);
+      setOk(snapshot, '/count', null);
+      resetOk(snapshot, '/count');
+      setRejected(snapshot, '/count', 1.5);
+      setRejected(snapshot, '/count', '3');
+    });
+
+    it.each(orders)('有非空现值时以现值类型为准（%s）', (order) => {
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(ordered(order, numberInput, integerForm), { count: 5 }), CAPS));
+      setOk(snapshot, '/count', 1.5);
+      setRejected(snapshot, '/count', '5');
+    });
+
+    it.each(orders)('互斥的已知类型不按组件顺序猜测，只允许结构操作（%s）', (order) => {
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(ordered(order, textInput, valueForm), { value: null }), CAPS));
+      setRejected(snapshot, '/value', 'a');
+      setRejected(snapshot, '/value', 5);
+      setOk(snapshot, '/value', null);
+      resetOk(snapshot, '/value');
+    });
+
+    it('零值与假值是现值而不是缺值，数组按现值类型判定', () => {
+      const snapshot = expectOk(
+        validateSnapshot(
+          snapshotRaw(
+            stackView([
+              {
+                id: 'form',
+                type: 'Form',
+                schema: {
+                  type: 'object',
+                  properties: { count: { type: 'integer' }, flag: { type: 'boolean' }, tags: { type: 'array' } },
+                },
+              },
+            ]),
+            { count: 0, flag: false, tags: [] },
+          ),
+          CAPS,
+        ),
+      );
+      setOk(snapshot, '/count', 0);
+      setRejected(snapshot, '/count', '0');
+      setOk(snapshot, '/flag', true);
+      setRejected(snapshot, '/flag', 'true');
+      setOk(snapshot, '/tags', ['a']);
+      setRejected(snapshot, '/tags', 'a');
+      const cleared = expectOk(
+        validateSnapshot(
+          snapshotRaw(
+            stackView([{ id: 'form', type: 'Form', schema: { type: 'object', properties: { tags: { type: 'array' } } } }]),
+            { tags: null },
+          ),
+          CAPS,
+        ),
+      );
+      setOk(cleared, '/tags', []);
+      setRejected(cleared, '/tags', 'a');
+    });
+  });
+
+  describe('所有权与限额按每张表单计数', () => {
+    function fieldsOf(prefix: string, count: number): FieldMeta[] {
+      return Array.from({ length: count }, (_, index) => field(`/form/${prefix}${index}`, 'both', `字段 ${index}`));
+    }
+
+    it('两张表单声明同一批字段时各计一次：合计 500 通过、502 拒绝', () => {
+      const schema = { type: 'object', properties: properties('f', 250) };
+      const wide = { type: 'object', properties: properties('f', 251) };
+      expect(validateSnapshot(snapshotRaw(stackView([formComponent('a', schema), formComponent('b', schema)]), { form: {} }), CAPS).ok).toBe(true);
+      const error = expectCode(
+        validateSnapshot(snapshotRaw(stackView([formComponent('a', wide), formComponent('b', wide)]), { form: {} }), CAPS),
+        'LIMIT_EXCEEDED',
+      );
+      expect(error.data?.limit).toBe('fields');
+    });
+
+    it('同一表单的 Schema 与元数据同路径只计一次', () => {
+      const schema = { type: 'object', properties: properties('f', 500) };
+      const meta = fieldsOf('f', 500);
+      expect(validateSnapshot(snapshotRaw(stackView([formComponent('a', schema, meta)]), { form: {} }), CAPS).ok).toBe(true);
+      const error = expectCode(
+        validateSnapshot(snapshotRaw(stackView([formComponent('a', schema, [...meta, field('/form/extra', 'both')])]), { form: {} }), CAPS),
+        'LIMIT_EXCEEDED',
+      );
+      expect(error.data?.limit).toBe('fields');
+    });
+
+    it('两张表单共用同一个大数组时，超限至多访问上限加一的行字段', () => {
+      let accesses = 0;
+      const rows = Array.from({ length: 600 }, (_, index) => ({
+        get amount(): string {
+          accesses += 1;
+          return String(index);
+        },
+      }));
+      const intent = {
+        kind: 'present',
+        title: '标题',
+        summary: '摘要',
+        view: stackView([
+          { id: 'a', type: 'Form', bind: '/items', schema: ITEMS_SCHEMA },
+          { id: 'b', type: 'Form', bind: '/items', schema: ITEMS_SCHEMA },
+        ]),
+        data: { items: rows },
+      };
+      const error = expectCode(validateIntent(intent, CAPS), 'LIMIT_EXCEEDED');
+      expect(error.data?.limit).toBe('fields');
+      expect(accesses).toBeLessThanOrEqual(DEFAULT_LIMITS.fields + 1);
+    });
   });
 });
