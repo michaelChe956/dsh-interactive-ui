@@ -1173,13 +1173,16 @@ function applyComponentTypes(
 }
 
 /** 表单内一条具体路径记录的形态。 */
-export type FormFieldKind = 'field' | 'collection' | 'missingCollection';
+export type FormFieldKind = 'field' | 'collection' | 'missingCollection' | 'filledCollection';
 
 /** 一张表单按声明顺序展开的具体路径记录。 */
 export interface FormFieldRecord {
   /** 具体地址；根路径只是遍历起点，不会成为字段地址。 */
   path: string;
-  /** 具体字段、实际空集合，或现值缺失的集合。 */
+  /**
+   * 具体字段、实际空集合、现值缺失的集合，或当前有行的集合路径。
+   * filledCollection 只是精确地址：可整体改写，但不计字段，也不提供权限与标签。
+   */
   kind: FormFieldKind;
   /** Schema 声明的类型；只有元数据时为 unknown。 */
   type: DataType;
@@ -1225,9 +1228,11 @@ function schemaTypeOf(schema: Record<string, unknown>): DataType {
  *
  * - 实际空数组给出精确集合地址并标记集合；现值缺失或不是数组的集合只保留自身地址，不造行。
  * - 对象缺键时保留叶子字段的完整地址，类型取 Schema；没有数据时不知道容器形态，数组不留记录。
- * - 根路径只是遍历起点，不会成为字段地址；记录数达到 limit 即停。
+ * - 根路径只是遍历起点，不会成为字段地址；计入的字段数达到 limit 即停。
  * - 字段元数据并入同一份记录：带 materialized 的条目是叠加层，有数据时路径必须仍在按 Schema
  *   与当前数据枚举出的记录里；任何条目的行地址都必须对当前数组长度成立。过期条目不计数。
+ * - 集合路径条目指向当前有行的数组时只是精确地址（filledCollection）：不计字段，字段数只算行叶子；
+ *   数组为空时它仍是计 1 的集合字段。
  */
 export function collectFormFields(
   component: Component,
@@ -1235,14 +1240,17 @@ export function collectFormFields(
   limit: number,
 ): FormFieldRecord[] {
   const records: FormFieldRecord[] = [];
+  // 计入字段上限的记录数：filledCollection 只是精确地址，不计字段。
+  let fieldCount = 0;
   const bind = typeof component.bind === 'string' ? component.bind : '';
   const rootValue = data === undefined || bind === '' ? data : resolvePointer(data, bind).value;
-  // 记录一条具体路径；返回是否已达到上限。
+  // 记录一条具体路径；返回字段数是否已达到上限。
   const push = (record: FormFieldRecord): boolean => {
-    if (record.path !== '') {
-      records.push(record);
+    if (record.path === '') {
+      return false;
     }
-    return records.length >= limit;
+    records.push(record);
+    return ++fieldCount >= limit;
   };
   const walk = (schema: unknown, address: string, value: unknown): boolean => {
     if (!isPlainObject(schema)) {
@@ -1283,29 +1291,38 @@ export function collectFormFields(
   walk(component.schema, bind, rootValue);
 
   // 只有元数据的字段也是真声明；与 Schema 同路径时并入同一条记录，只计一次。
-  // 有数据时先按当前形态筛掉过期条目；没有数据时无从核对，照旧保留。
+  // 有数据时先按当前形态处理不在上面枚举结果里的条目；没有数据时无从核对，照旧保留。
   const byPath = new Map(records.map((record) => [record.path, record]));
-  const schemaPaths = new Set(byPath.keys());
   for (const meta of Array.isArray(component.fieldMeta) ? component.fieldMeta : []) {
-    if (records.length >= limit) {
+    if (fieldCount >= limit) {
       break;
     }
     if (!isPlainObject(meta) || typeof meta.path !== 'string') {
       continue;
     }
-    if (
-      data !== undefined &&
-      ((meta.materialized === true && !schemaPaths.has(meta.path)) || isStaleRowAddress(data, meta.path))
-    ) {
-      continue;
+    let existing = byPath.get(meta.path);
+    if (data !== undefined && existing === undefined) {
+      if (isStaleRowAddress(data, meta.path)) {
+        continue;
+      }
+      const current = resolvePointer(data, meta.path);
+      if (current.found && Array.isArray(current.value) && current.value.length > 0) {
+        existing = { path: meta.path, kind: 'filledCollection', type: 'array', meta };
+        records.push(existing);
+        byPath.set(meta.path, existing);
+        continue;
+      }
+      if (meta.materialized === true) {
+        continue;
+      }
     }
-    const existing = byPath.get(meta.path);
     if (existing) {
       existing.meta ??= meta;
       continue;
     }
     const record: FormFieldRecord = { path: meta.path, kind: 'field', type: 'unknown', meta };
     records.push(record);
+    fieldCount += 1;
     byPath.set(meta.path, record);
   }
   return records;
@@ -1447,6 +1464,8 @@ export function resolveDeclarations(
 ): DeclarationIndex {
   const evidence = new Map<string, PathEvidence>();
   const bindPaths: string[] = [];
+  // 当前有行的集合路径：只是精确地址，不计字段，也不提供权限与标签。
+  const filledCollections: string[] = [];
   const collectionPaths: string[] = [];
   const collectionColumns = new Map<string, string[]>();
 
@@ -1511,6 +1530,10 @@ export function resolveDeclarations(
     }
     const records = formRecords?.get(component.id) ?? collectFormFields(component, data, Number.MAX_SAFE_INTEGER);
     for (const record of records) {
+      if (record.kind === 'filledCollection') {
+        filledCollections.push(record.path);
+        continue;
+      }
       declare(
         record.path,
         formRecordWritable(component, record),
@@ -1552,9 +1575,10 @@ export function resolveDeclarations(
   };
 
   const fieldByPath = new Map(fields.map((field) => [field.path, field]));
+  const exact = new Set<string>([...bindPaths, ...filledCollections, ...fields.map((field) => field.path)]);
   const lookupChangePath = (path: string): ChangePathLookup => {
     const field = fieldByPath.get(path);
-    const exactHit = field !== undefined || bindPaths.includes(path);
+    const exactHit = exact.has(path);
     let cell = false;
     for (const collection of collectionPaths) {
       if (!path.startsWith(`${collection}/`)) {
@@ -1576,7 +1600,6 @@ export function resolveDeclarations(
     return cell ? { declared: true, kind: 'cell' } : { declared: false };
   };
 
-  const exact = new Set<string>([...bindPaths, ...fields.map((field) => field.path)]);
   return {
     fields,
     bindPaths,
@@ -1696,7 +1719,7 @@ function collectRawFormFields(components: unknown, data: Record<string, unknown>
     }
     const records = collectFormFields(component as Component, data, limit - scan.count + 1);
     scan.records.set(typeof component.id === 'string' ? component.id : '', records);
-    scan.count += records.length;
+    scan.count += records.reduce((count, record) => count + (record.kind === 'filledCollection' ? 0 : 1), 0);
     if (scan.count > limit) {
       break;
     }
@@ -2478,6 +2501,10 @@ export function validateSnapshot(
         };
       }
       seen.add(pointer);
+      // 指向已不存在行地址的保护条目自然过期：丢弃而不是拒绝，它已经保护不了任何东西。
+      if (isStaleRowAddress(snapshot.data, pointer)) {
+        continue;
+      }
       if (!exactDeclared(pointer)) {
         return {
           ok: false,

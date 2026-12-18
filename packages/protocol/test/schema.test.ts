@@ -3975,11 +3975,12 @@ describe('声明索引回归', () => {
       const initial = expectOk(validateSnapshot(roundTripped(expanded), CAPS));
       const filled = rows(500);
       setOk(initial, '/items', filled);
-      // 变更应用后，宿主用同一份视图配更新后的数据重新校验：过期的集合条目已剔除，
-      // 500 个行字段按 Schema 与当前数据声明，变更校验照常放行。
+      // 变更应用后，宿主用同一份视图配更新后的数据重新校验：物化的集合条目保留为精确地址，
+      // 可整体改写但不再计字段；500 个行字段按 Schema 与当前数据声明。
       const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { data: { items: filled } }), CAPS));
-      expect(metaOf(snapshot.view)).toEqual([]);
-      expect(userWritablePaths(snapshot.view)).toEqual([]);
+      expect(metaOf(snapshot.view)).toEqual([materialized('/items', 'user')]);
+      setOk(snapshot, '/items', rows(1));
+      resetOk(snapshot, '/items');
       setOk(snapshot, '/items/499/amount', '9');
       resetOk(snapshot, '/items/0/amount');
       // 上限没有放宽：501 行仍然拒绝。
@@ -4032,6 +4033,54 @@ describe('声明索引回归', () => {
       resetRejected(emptied, '/items/0/amount');
       // 集合本身的绑定不依赖行：仍可整体写回。
       setOk(emptied, '/items', rows(1));
+    });
+
+    it('R501-5 来源声明的集合路径在有行后不再计字段：500 行通过，501 行拒绝', () => {
+      const definition = templateOf(
+        [{ id: 'orders', type: 'Form', bind: '/orders', schema: ORDERS_SCHEMA }],
+        ORDERS_SCHEMA,
+      );
+      const expanded = sourceFixture(definition).expand(
+        { orders: [] },
+        [field('/orders/items/amount', 'ai', '金额')],
+      );
+      const orders = (count: number): Record<string, unknown>[] =>
+        Array.from({ length: count }, () => ({ items: [] }));
+      const snapshot = expectOk(
+        validateSnapshot(roundTripped(expanded, { data: { orders: orders(500) }, protected: ['/orders'] }), CAPS),
+      );
+      // 集合路径仍是精确声明的地址，可整体改写；行字段按 Schema 与当前数据声明。
+      setOk(snapshot, '/orders', orders(1));
+      resetOk(snapshot, '/orders');
+      setOk(snapshot, '/orders/499/items', [{ amount: '1' }]);
+      const error = expectCode(
+        validateSnapshot(roundTripped(expanded, { data: { orders: orders(501) } }), CAPS),
+        'LIMIT_EXCEEDED',
+      );
+      expect(error.data?.limit).toBe('fields');
+    });
+
+    it('R501-6 指向已不存在行地址的保护路径被丢弃而不是拒绝', () => {
+      const expanded = sourceFixture(itemsForm()).expand({ items: rows(2) }, []);
+      // 删到一行：仍指向被删行的保护条目丢弃，其余保留。
+      const shorter = expectOk(
+        validateSnapshot(
+          roundTripped(expanded, { data: { items: rows(1) }, protected: ['/items/0/amount', '/items/1/amount'] }),
+          CAPS,
+        ),
+      );
+      expect(shorter.protected).toEqual(['/items/0/amount']);
+      // 清空：所有行地址都过期。
+      const emptied = expectOk(
+        validateSnapshot(roundTripped(expanded, { data: { items: [] }, protected: ['/items/0/amount'] }), CAPS),
+      );
+      expect(emptied.protected).toEqual([]);
+      // 指针合法但根本不在任何声明里的路径仍然拒绝。
+      const error = expectCode(
+        validateSnapshot(roundTripped(expanded, { data: { items: rows(1) }, protected: ['/nope'] }), CAPS),
+        'INVALID_FIELD',
+      );
+      expect(error.path).toBe('/protected/0');
     });
   });
 
