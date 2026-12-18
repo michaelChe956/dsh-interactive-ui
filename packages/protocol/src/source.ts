@@ -23,6 +23,7 @@ import {
   isRestrictedPointer,
   resolvePointer,
   validateActionDescriptors,
+  validateComponentRules,
   validateComponentTree,
   validateDataValue,
   validateSchemaSubset,
@@ -290,6 +291,10 @@ function validateTemplateDefinition(def: TemplateDefinition): IUIError | null {
         message: `模板含未知组件类型：${component.type}`,
         path: `/components/${component.id}/type`,
       };
+    }
+    const ruleError = validateComponentRules(component, `/components/${component.id}`);
+    if (ruleError) {
+      return ruleError;
     }
   }
   const descriptors = validateActionDescriptors(def.actions, '/actions');

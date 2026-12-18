@@ -1585,6 +1585,12 @@ describe('变更校验', () => {
     expect(
       validateChanges([{ op: 'set', path: '/rows/row_12/amount', value: '2.00' }], stableSnapshot).ok,
     ).toBe(true);
+
+    const numericKeys = { 12: { amount: '1.00' } };
+    const numericSnapshot = expectOk(validateSnapshot(tableSnapshot({ rows: numericKeys }), CAPS));
+    expect(
+      validateChanges([{ op: 'set', path: '/rows/12/amount', value: '2.00' }], numericSnapshot).ok,
+    ).toBe(true);
   });
 });
 
@@ -2387,6 +2393,248 @@ describe('来源动作一致性与数组行权限', () => {
     expect(
       expectOk(validateChanges([{ op: 'reset', path: '/amount' }], snapshot)).length,
     ).toBe(1);
+  });
+});
+
+describe('校验器限额、表单规则与变更范围', () => {
+  it('模板登记也校验组件内嵌的表单规则', () => {
+    const registry = createSourceRegistry();
+    const broken: TemplateDefinition = {
+      id: 'review',
+      version: 3,
+      components: [
+        { id: 'root', type: 'Stack', children: ['form', 'commit'] },
+        {
+          id: 'form',
+          type: 'Form',
+          schema: { type: 'object', properties: { amount: { $ref: '#/definitions/amount' } } },
+        },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+      actions: [{ id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true }],
+      schema: { type: 'object', properties: { amount: { type: 'string' } } },
+      uiSchema: {},
+    };
+    expectCode(registry.register(broken), 'INVALID_FIELD');
+  });
+
+  it('格式必须是字符串，不做强制转换', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          {
+            id: 'form',
+            type: 'Form',
+            schema: {
+              type: 'object',
+              properties: { code: { type: 'string', format: { toString: () => 'date' } } },
+            },
+          },
+        ],
+        actions: [],
+      },
+      data: {},
+      actions: [],
+    });
+    expectCode(validateSnapshot(raw, CAPS), 'INVALID_FIELD');
+  });
+
+  it('正则语法不完整或超出简单字符类时被拒绝', () => {
+    function withPattern(pattern: string): Record<string, unknown> {
+      return snapshotWith({
+        view: {
+          modes: ['inline'],
+          root: 'main',
+          components: [
+            { id: 'main', type: 'Stack', children: ['form'] },
+            {
+              id: 'form',
+              type: 'Form',
+              schema: { type: 'object', properties: { code: { type: 'string', pattern } } },
+            },
+          ],
+          actions: [],
+        },
+        data: {},
+        actions: [],
+      });
+    }
+    expectCode(validateSnapshot(withPattern('['), CAPS), 'INVALID_FIELD');
+    expectCode(validateSnapshot(withPattern('[a-'), CAPS), 'INVALID_FIELD');
+    expectCode(validateSnapshot(withPattern('(a'), CAPS), 'INVALID_FIELD');
+    expectCode(validateSnapshot(withPattern('a{2,1}'), CAPS), 'INVALID_FIELD');
+    expectCode(validateSnapshot(withPattern(`a${'b'.repeat(220)}`), CAPS), 'INVALID_FIELD');
+    expect(validateSnapshot(withPattern('^[A-Za-z0-9_-]{1,32}$'), CAPS).ok).toBe(true);
+  });
+
+  it('版本错误与超限同时出现时先返回 LIMIT_EXCEEDED', () => {
+    const components: Component[] = [{ id: 'root', type: 'Stack', children: [] }];
+    for (let index = 1; index < 513; index += 1) {
+      components[0]?.children?.push(`c${index}`);
+      components.push({ id: `c${index}`, type: 'Text' });
+    }
+    const raw = snapshotWith({
+      protocol: 'iui/2.0',
+      view: { modes: ['inline'], root: 'root', components, actions: [] },
+      actions: [],
+    });
+    const error = expectCode(validateSnapshot(raw, CAPS), 'LIMIT_EXCEEDED');
+    expect(error.data?.limit).toBe('nodes');
+  });
+
+  it('字段限额按声明集合计数，含只有字段元数据的字段', () => {
+    const fieldMeta = Array.from({ length: 501 }, (_, index) => ({
+      path: `/f${index}`,
+      label: `字段 ${index}`,
+      writable: 'both' as const,
+    }));
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          { id: 'form', type: 'Form', bind: '/form', fieldMeta },
+        ],
+        actions: [],
+      },
+      data: { form: {} },
+      actions: [],
+    });
+    const error = expectCode(validateSnapshot(raw, CAPS), 'LIMIT_EXCEEDED');
+    expect(error.data?.limit).toBe('fields');
+  });
+
+  it('展开数组行时达到字段上限即停止', () => {
+    const rows = Array.from({ length: 600 }, (_, index) => ({ amount: String(index) }));
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          {
+            id: 'form',
+            type: 'Form',
+            bind: '/items',
+            schema: {
+              type: 'array',
+              items: { type: 'object', properties: { amount: { type: 'string' } } },
+            },
+          },
+        ],
+        actions: [],
+      },
+      data: { items: rows },
+      actions: [],
+    });
+    const error = expectCode(validateSnapshot(raw, CAPS), 'LIMIT_EXCEEDED');
+    expect(error.data?.limit).toBe('fields');
+  });
+
+  it('整数字段清空后不能回填小数', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          {
+            id: 'form',
+            type: 'Form',
+            bind: '/form',
+            schema: { type: 'object', properties: { count: { type: 'integer' } } },
+          },
+        ],
+        actions: [],
+      },
+      data: { form: { count: null } },
+      actions: [],
+    });
+    const snapshot = expectOk(validateSnapshot(raw, CAPS));
+    expect(expectOk(validateChanges([{ op: 'set', path: '/form/count', value: 3 }], snapshot)).length).toBe(1);
+    expectCode(
+      validateChanges([{ op: 'set', path: '/form/count', value: 1.5 }], snapshot),
+      'INVALID_FIELD',
+    );
+  });
+
+  it('已声明的绑定整体可以修改与还原', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['files', 'form'] },
+          { id: 'files', type: 'FileUpload', bind: '/files' },
+          { id: 'form', type: 'Form', bind: '/form' },
+        ],
+        actions: [],
+      },
+      data: { files: [{ id: 'f1', name: 'a.png' }], form: { amount: '1.00' } },
+      actions: [],
+    });
+    const snapshot = expectOk(validateSnapshot(raw, CAPS));
+    expect(expectOk(validateChanges([{ op: 'set', path: '/files', value: [] }], snapshot)).length).toBe(1);
+    expect(expectOk(validateChanges([{ op: 'reset', path: '/form' }], snapshot)).length).toBe(1);
+  });
+
+  it('表格稳定行键只允许修改已声明的列', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['table'] },
+          { id: 'table', type: 'Table', bind: '/rows', columns: ['amount'] },
+        ],
+        actions: [],
+      },
+      data: { rows: { row_12: { amount: '1.00', secret: 'x' } } },
+      actions: [],
+    });
+    const snapshot = expectOk(validateSnapshot(raw, CAPS));
+    expect(
+      expectOk(validateChanges([{ op: 'set', path: '/rows/row_12/amount', value: '2.00' }], snapshot))
+        .length,
+    ).toBe(1);
+    expectCode(
+      validateChanges([{ op: 'set', path: '/rows/row_12/secret', value: 'y' }], snapshot),
+      'INVALID_FIELD',
+    );
+    expectCode(
+      validateChanges([{ op: 'reset', path: '/rows/row_12/secret' }], snapshot),
+      'INVALID_FIELD',
+    );
+  });
+
+  it('表格内联行同样受每页行数门禁约束', () => {
+    function tableWithRows(rows: number): Record<string, unknown> {
+      return snapshotWith({
+        view: {
+          modes: ['inline'],
+          root: 'main',
+          components: [
+            { id: 'main', type: 'Stack', children: ['table'] },
+            {
+              id: 'table',
+              type: 'Table',
+              rows: Array.from({ length: rows }, (_, index) => ({ amount: String(index) })),
+            },
+          ],
+          actions: [],
+        },
+        data: {},
+        actions: [],
+      });
+    }
+    expect(validateSnapshot(tableWithRows(100), CAPS).ok).toBe(true);
+    const error = expectCode(validateSnapshot(tableWithRows(101), CAPS), 'LIMIT_EXCEEDED');
+    expect(error.data?.limit).toBe('rowsPerPage');
+    expect(error.path).toBe('/view/components/table/rows');
   });
 });
 

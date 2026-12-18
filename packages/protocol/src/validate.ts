@@ -428,7 +428,15 @@ const ALLOWED_UI_SCHEMA_TYPES = new Set([
 const ALLOWED_UI_SCHEMA_OPTIONS = new Set(['format', 'readonly', 'hidden', 'disabled', 'multi']);
 
 /** 数据值的类型标签，用于变更的类型一致性判断。 */
-export type DataType = 'string' | 'number' | 'boolean' | 'object' | 'array' | 'null' | 'unknown';
+export type DataType =
+  | 'string'
+  | 'number'
+  | 'integer'
+  | 'boolean'
+  | 'object'
+  | 'array'
+  | 'null'
+  | 'unknown';
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -607,53 +615,104 @@ export function validateDataValue(value: unknown, path: string): IUIError | null
   return fail('INVALID_FIELD', `数据值类型不受支持：${path}`, { path });
 }
 
-/** 正则只允许简单字符类：拒绝反向引用、环视、量词修饰的复杂分组与过大的上界。 */
+/**
+ * 正则的有限语法检查：只允许字面量、简单字符类、锚点与单原子量词。
+ *
+ * 分组、择一、通配与未闭合的字符类一律拒绝，避免回溯与高开销匹配。
+ */
 function isSafePattern(pattern: string): boolean {
   if (pattern.length > 200) {
     return false;
   }
-  if (/\\[1-9]/.test(pattern)) {
-    return false;
+  let index = 0;
+  let previousWasAtom = false;
+  while (index < pattern.length) {
+    const char = pattern[index] as string;
+    if (char === '\\') {
+      const next = pattern[index + 1];
+      if (next === undefined) {
+        return false;
+      }
+      if (/[1-9]/.test(next) || next === 'k') {
+        return false;
+      }
+      index += 2;
+      previousWasAtom = true;
+      continue;
+    }
+    if (char === '[') {
+      const close = findClassEnd(pattern, index);
+      if (close < 0) {
+        return false;
+      }
+      const content = pattern.slice(index + 1, close);
+      if (content.includes('[') || content.includes(']')) {
+        return false;
+      }
+      index = close + 1;
+      previousWasAtom = true;
+      continue;
+    }
+    if (char === '(' || char === ')' || char === '|' || char === '.' || char === ']') {
+      return false;
+    }
+    if (char === '^' || char === '$') {
+      index += 1;
+      previousWasAtom = false;
+      continue;
+    }
+    if (char === '*' || char === '+' || char === '?') {
+      if (!previousWasAtom) {
+        return false;
+      }
+      index += 1;
+      previousWasAtom = false;
+      continue;
+    }
+    if (char === '{') {
+      const close = pattern.indexOf('}', index);
+      if (close < 0) {
+        return false;
+      }
+      const body = pattern.slice(index + 1, close);
+      if (!/^\d+(,\d*)?$/.test(body)) {
+        return false;
+      }
+      const [lower, upper] = body.split(',');
+      if (upper !== undefined && upper !== '') {
+        if (Number(upper) > 1000) {
+          return false;
+        }
+        if (Number(lower) > Number(upper)) {
+          return false;
+        }
+      }
+      if (!previousWasAtom) {
+        return false;
+      }
+      index = close + 1;
+      previousWasAtom = false;
+      continue;
+    }
+    index += 1;
+    previousWasAtom = true;
   }
-  if (pattern.includes('(?')) {
-    return false;
-  }
-  let depth = 0;
-  let start = 0;
-  for (let index = 0; index < pattern.length; index += 1) {
+  return true;
+}
+
+/** 找到字符类的结束位置；未闭合时返回 -1。 */
+function findClassEnd(pattern: string, start: number): number {
+  for (let index = start + 1; index < pattern.length; index += 1) {
     const char = pattern[index];
     if (char === '\\') {
       index += 1;
       continue;
     }
-    if (char === '(') {
-      if (depth > 0) {
-        return false;
-      }
-      depth = 1;
-      start = index + 1;
-      continue;
-    }
-    if (char === ')') {
-      if (depth === 0) {
-        return false;
-      }
-      if (/[+*?{|}]/.test(pattern.slice(start, index))) {
-        return false;
-      }
-      depth = 0;
+    if (char === ']') {
+      return index;
     }
   }
-  if (depth !== 0) {
-    return false;
-  }
-  for (const match of pattern.matchAll(/\{(\d+)(?:,(\d*))?\}/g)) {
-    const upper = match[2] === undefined ? Number(match[1]) : match[2] === '' ? Number.POSITIVE_INFINITY : Number(match[2]);
-    if (upper > 1000) {
-      return false;
-    }
-  }
-  return true;
+  return -1;
 }
 
 /** 校验 Schema 是否落在受限子集内，并逐个校验关键字的取值形状。 */
@@ -678,10 +737,13 @@ export function validateSchemaSubset(schema: unknown, path: string): IUIError | 
       return fail('INVALID_FIELD', `Schema 的 type 不合法：${String(type)}`, { path: `${path}/type` });
     }
   }
-  if (schema.format !== undefined && !ALLOWED_FORMATS.has(String(schema.format))) {
-    return fail('INVALID_FIELD', `Schema 格式不受支持：${String(schema.format)}`, {
-      path: `${path}/format`,
-    });
+  if (schema.format !== undefined) {
+    const format = schema.format;
+    if (typeof format !== 'string' || !ALLOWED_FORMATS.has(format)) {
+      return fail('INVALID_FIELD', `Schema 格式不受支持：${String(format)}`, {
+        path: `${path}/format`,
+      });
+    }
   }
   if (schema.pattern !== undefined) {
     if (typeof schema.pattern !== 'string') {
@@ -1030,7 +1092,10 @@ function schemaTypeOf(schema: Record<string, unknown>): DataType {
   if (type === 'string') {
     return 'string';
   }
-  if (type === 'number' || type === 'integer') {
+  if (type === 'integer') {
+    return 'integer';
+  }
+  if (type === 'number') {
     return 'number';
   }
   if (type === 'boolean') {
@@ -1053,18 +1118,23 @@ function collectSchemaFields(
   prefix: string,
   value: unknown,
   fields: SchemaField[],
+  limit = Number.MAX_SAFE_INTEGER,
 ): void {
-  if (!isPlainObject(schema)) {
+  if (fields.length >= limit || !isPlainObject(schema)) {
     return;
   }
   if (schema.type === 'array' || Array.isArray(value)) {
     const items = schema.items;
-    if (!isPlainObject(items)) {
+    if (!isPlainObject(items) || !isPlainObject(items.properties)) {
+      fields.push({ path: prefix, type: 'array' });
       return;
     }
     const rows = Array.isArray(value) ? value : [];
     for (let index = 0; index < rows.length; index += 1) {
-      collectSchemaFields(items, `${prefix}/${index}`, rows[index], fields);
+      collectSchemaFields(items, `${prefix}/${index}`, rows[index], fields, limit);
+      if (fields.length >= limit) {
+        return;
+      }
     }
     return;
   }
@@ -1076,7 +1146,10 @@ function collectSchemaFields(
   for (const [key, sub] of Object.entries(properties)) {
     const childValue =
       isPlainObject(value) || Array.isArray(value) ? resolvePointer(value, `/${key}`).value : undefined;
-    collectSchemaFields(sub, `${prefix}/${key}`, childValue, fields);
+    collectSchemaFields(sub, `${prefix}/${key}`, childValue, fields, limit);
+    if (fields.length >= limit) {
+      return;
+    }
   }
 }
 
@@ -1095,6 +1168,7 @@ export interface ViewDeclarations {
   fields: FieldDeclaration[];
   bindPaths: string[];
   collectionPaths: string[];
+  collectionColumns: Map<string, string[]>;
 }
 
 function componentInputType(type: ComponentType): DataType {
@@ -1115,12 +1189,17 @@ export function resolveDeclarations(
   const fields: FieldDeclaration[] = [];
   const bindPaths: string[] = [];
   const collectionPaths: string[] = [];
+  const collectionColumns = new Map<string, string[]>();
   for (const component of view.components) {
     const bind = typeof component.bind === 'string' ? component.bind : undefined;
     if (bind !== undefined && isRestrictedPointer(bind)) {
       bindPaths.push(bind);
       if (component.type === 'Table') {
         collectionPaths.push(bind);
+        const columns = Array.isArray(component.columns)
+          ? component.columns.filter((column): column is string => typeof column === 'string')
+          : [];
+        collectionColumns.set(bind, columns);
       }
     }
     if (SIMPLE_INPUT_TYPES.includes(component.type) && bind !== undefined) {
@@ -1173,7 +1252,7 @@ export function resolveDeclarations(
       fields.push(declaration);
     }
   }
-  return { fields, bindPaths, collectionPaths };
+  return { fields, bindPaths, collectionPaths, collectionColumns };
 }
 
 /** 校验写权限取值。 */
@@ -1184,8 +1263,8 @@ function validateWritableScope(value: unknown, path: string): IUIError | null {
   return null;
 }
 
-/** 校验组件上的写权限、字段元数据与内嵌规则。 */
-function validateComponentPermissions(component: Component, path: string): IUIError | null {
+/** 校验组件上的写权限、字段元数据与内嵌规则；模板、快照与内联入口共用。 */
+export function validateComponentRules(component: Component, path: string): IUIError | null {
   if (component.writable !== undefined) {
     if (!WRITABLE_COMPONENT_TYPES.includes(component.type)) {
       return fail('INVALID_FIELD', `只有可绑定组件才能声明写权限：${component.type}`, {
@@ -1258,8 +1337,11 @@ interface ViewValidation {
   declarations: ViewDeclarations;
 }
 
-/** 按原始组件统计表单字段数，裁剪之前完成。 */
-function countRawFields(components: unknown, data: Record<string, unknown>): number {
+/**
+ * 按原始组件统计表单字段数：边展开边计数，达到上限即停；
+ * 只有字段元数据声明的字段也计入同一限额。
+ */
+function countRawFields(components: unknown, data: Record<string, unknown>, limit: number): number {
   if (!Array.isArray(components)) {
     return 0;
   }
@@ -1271,10 +1353,101 @@ function countRawFields(components: unknown, data: Record<string, unknown>): num
     const prefix = typeof component.bind === 'string' ? component.bind : '';
     const rootValue = prefix === '' ? data : resolvePointer(data, prefix).value;
     const fields: SchemaField[] = [];
-    collectSchemaFields(component.schema, prefix, rootValue, fields);
+    collectSchemaFields(component.schema, prefix, rootValue, fields, limit + 1);
     count += fields.length;
+    const meta = component.fieldMeta;
+    if (Array.isArray(meta)) {
+      for (const entry of meta) {
+        if (!isPlainObject(entry) || typeof entry.path !== 'string') {
+          continue;
+        }
+        if (fields.some((field) => field.path === entry.path)) {
+          continue;
+        }
+        count += 1;
+        if (count > limit) {
+          return count;
+        }
+      }
+    }
+    if (count > limit) {
+      return count;
+    }
   }
   return count;
+}
+
+/**
+ * 原始数量预检：节点、动作、字段与页行在裁剪与深遍历之前按最严格限额拒绝。
+ */
+function preCheckRawLimits(
+  view: unknown,
+  actions: unknown,
+  data: Record<string, unknown>,
+  limits: Limits,
+  viewPath: string,
+  actionsPath: string,
+): IUIError | null {
+  const viewObject = isPlainObject(view) ? view : undefined;
+  const components = viewObject?.components;
+  if (Array.isArray(components) && components.length > limits.nodes) {
+    return fail('LIMIT_EXCEEDED', `组件数量超过上限 ${limits.nodes}`, {
+      path: `${viewPath}/components`,
+      data: { limit: 'nodes' },
+    });
+  }
+  const viewActions = viewObject?.actions;
+  if (Array.isArray(viewActions) && viewActions.length > limits.actions) {
+    return fail('LIMIT_EXCEEDED', `动作数超过上限 ${limits.actions}`, {
+      path: `${viewPath}/actions`,
+      data: { limit: 'actions' },
+    });
+  }
+  if (Array.isArray(actions) && actions.length > limits.actions) {
+    return fail('LIMIT_EXCEEDED', `动作数超过上限 ${limits.actions}`, {
+      path: actionsPath,
+      data: { limit: 'actions' },
+    });
+  }
+  const fieldCount = countRawFields(components, data, limits.fields);
+  if (fieldCount > limits.fields) {
+    return fail('LIMIT_EXCEEDED', `表单字段数超过上限 ${limits.fields}`, {
+      path: `${viewPath}/components`,
+      data: { limit: 'fields' },
+    });
+  }
+  if (Array.isArray(components)) {
+    for (const component of components) {
+      if (!isPlainObject(component) || component.type !== 'Table') {
+        continue;
+      }
+      const id = typeof component.id === 'string' ? component.id : '';
+      if (typeof component.pageSize === 'number' && component.pageSize > limits.rowsPerPage) {
+        return fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
+          path: `${viewPath}/components/${id}/pageSize`,
+          data: { limit: 'rowsPerPage' },
+        });
+      }
+      if (Array.isArray(component.rows) && component.rows.length > limits.rowsPerPage) {
+        return fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
+          path: `${viewPath}/components/${id}/rows`,
+          data: { limit: 'rowsPerPage' },
+        });
+      }
+      const bind = typeof component.bind === 'string' ? component.bind : '';
+      if (bind === '') {
+        continue;
+      }
+      const rows = resolvePointer(data, bind).value;
+      if (Array.isArray(rows) && rows.length > limits.rowsPerPage) {
+        return fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
+          path: `${viewPath}/components/${id}/rows`,
+          data: { limit: 'rowsPerPage' },
+        });
+      }
+    }
+  }
+  return null;
 }
 
 /** 校验内联视图：限额预检、组件树、绑定与动作。 */
@@ -1293,64 +1466,9 @@ function validateInlineView(
   const declaredActions = raw.actions;
 
   // 原始数量预检：在裁剪与深遍历之前按最严格限额拒绝。
-  if (Array.isArray(declaredComponents) && declaredComponents.length > limits.nodes) {
-    return {
-      ok: false,
-      error: fail('LIMIT_EXCEEDED', `组件数量超过上限 ${limits.nodes}`, {
-        path: `${path}/components`,
-        data: { limit: 'nodes' },
-      }),
-    };
-  }
-  if (Array.isArray(declaredActions) && declaredActions.length > limits.actions) {
-    return {
-      ok: false,
-      error: fail('LIMIT_EXCEEDED', `动作数超过上限 ${limits.actions}`, {
-        path: `${path}/actions`,
-        data: { limit: 'actions' },
-      }),
-    };
-  }
-  const rawFieldCount = countRawFields(declaredComponents, data);
-  if (rawFieldCount > limits.fields) {
-    return {
-      ok: false,
-      error: fail('LIMIT_EXCEEDED', `表单字段数超过上限 ${limits.fields}`, {
-        path: `${path}/components`,
-        data: { limit: 'fields' },
-      }),
-    };
-  }
-  if (Array.isArray(declaredComponents)) {
-    for (const component of declaredComponents) {
-      if (!isPlainObject(component) || component.type !== 'Table') {
-        continue;
-      }
-      const id = typeof component.id === 'string' ? component.id : '';
-      if (typeof component.pageSize === 'number' && component.pageSize > limits.rowsPerPage) {
-        return {
-          ok: false,
-          error: fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
-            path: `${path}/components/${id}/pageSize`,
-            data: { limit: 'rowsPerPage' },
-          }),
-        };
-      }
-      const bind = typeof component.bind === 'string' ? component.bind : '';
-      if (bind === '') {
-        continue;
-      }
-      const rows = resolvePointer(data, bind).value;
-      if (Array.isArray(rows) && rows.length > limits.rowsPerPage) {
-        return {
-          ok: false,
-          error: fail('LIMIT_EXCEEDED', `表格每页行数超过上限 ${limits.rowsPerPage}`, {
-            path: `${path}/components/${id}/rows`,
-            data: { limit: 'rowsPerPage' },
-          }),
-        };
-      }
-    }
+  const limitError = preCheckRawLimits(raw, undefined, data, limits, path, `${path}/actions`);
+  if (limitError) {
+    return { ok: false, error: limitError };
   }
 
   const modes = validateModes(raw.modes, caps, `${path}/modes`);
@@ -1380,7 +1498,7 @@ function validateInlineView(
     return { ok: false, error: typed.error };
   }
   for (const component of typed.value.components) {
-    const permissionError = validateComponentPermissions(component, `${path}/components/${component.id}`);
+    const permissionError = validateComponentRules(component, `${path}/components/${component.id}`);
     if (permissionError) {
       return { ok: false, error: permissionError };
     }
@@ -1705,22 +1823,6 @@ export function validateSnapshot(
   if (!isPlainObject(raw)) {
     return { ok: false, error: fail('INVALID_FIELD', '快照必须是普通对象') };
   }
-  if (raw.protocol !== 'iui/1.0' || !caps.protocolMajors.includes('1')) {
-    return {
-      ok: false,
-      error: fail('UNSUPPORTED_VERSION', `不支持的协议版本：${String(raw.protocol)}`, {
-        safeSummary: buildSafeSummary(raw),
-      }),
-    };
-  }
-  if (raw.catalog !== 'base/1' || !caps.catalogVersions.includes('base/1')) {
-    return {
-      ok: false,
-      error: fail('UNSUPPORTED_VERSION', `不支持的目录版本：${String(raw.catalog)}`, {
-        safeSummary: buildSafeSummary(raw),
-      }),
-    };
-  }
   let expandedBytes = 0;
   try {
     expandedBytes = byteLength(canonicalize(raw));
@@ -1735,6 +1837,28 @@ export function validateSnapshot(
       ok: false,
       error: fail('LIMIT_EXCEEDED', `展开快照超过 ${effective.expandedBytes} 字节`, {
         data: { limit: 'expandedBytes' },
+      }),
+    };
+  }
+  // 原始数量预检先于版本判定：超限时一律返回 LIMIT_EXCEEDED。
+  const rawData = isPlainObject(raw.data) ? raw.data : {};
+  const limitError = preCheckRawLimits(raw.view, raw.actions, rawData, effective, '/view', '/actions');
+  if (limitError) {
+    return { ok: false, error: limitError };
+  }
+  if (raw.protocol !== 'iui/1.0' || !caps.protocolMajors.includes('1')) {
+    return {
+      ok: false,
+      error: fail('UNSUPPORTED_VERSION', `不支持的协议版本：${String(raw.protocol)}`, {
+        safeSummary: buildSafeSummary(raw),
+      }),
+    };
+  }
+  if (raw.catalog !== 'base/1' || !caps.catalogVersions.includes('base/1')) {
+    return {
+      ok: false,
+      error: fail('UNSUPPORTED_VERSION', `不支持的目录版本：${String(raw.catalog)}`, {
+        safeSummary: buildSafeSummary(raw),
       }),
     };
   }
@@ -2263,6 +2387,9 @@ function valueMatchesType(expected: DataType, value: unknown): boolean {
   if (expected === 'number') {
     return typeof value === 'number' && Number.isFinite(value);
   }
+  if (expected === 'integer') {
+    return typeof value === 'number' && Number.isInteger(value);
+  }
   if (expected === 'boolean') {
     return typeof value === 'boolean';
   }
@@ -2304,18 +2431,37 @@ export function validateChanges(
         continue;
       }
       const container = resolvePointer(snapshot.data, collectionPath).value;
-      if (!Array.isArray(container)) {
-        continue;
-      }
-      const segment = pointer.slice(collectionPath.length + 1).split('/')[0];
-      if (segment !== undefined && /^(0|[1-9][0-9]*)$/.test(segment)) {
+      if (Array.isArray(container)) {
         return {
           ok: false,
           error: fail('INVALID_FIELD', `表格行只能用稳定行键修改：${pointer}`, { path: pointer }),
         };
       }
+      if (!isPlainObject(container)) {
+        continue;
+      }
+      const segments = pointer.slice(collectionPath.length + 1).split('/');
+      const rowKey = segments[0];
+      const column = segments[1];
+      if (rowKey === undefined || column === undefined) {
+        continue;
+      }
+      if (!hasOwn(container, rowKey)) {
+        return {
+          ok: false,
+          error: fail('INVALID_FIELD', `表格行键未声明：${pointer}`, { path: pointer }),
+        };
+      }
+      const columns = declarations.collectionColumns.get(collectionPath) ?? [];
+      if (!columns.includes(column)) {
+        return {
+          ok: false,
+          error: fail('INVALID_FIELD', `表格列未声明：${pointer}`, { path: pointer }),
+        };
+      }
     }
     const declared =
+      declarations.bindPaths.includes(pointer) ||
       fieldByPath.has(pointer) ||
       declarations.collectionPaths.some(
         (collectionPath) => pointer === collectionPath || pointer.startsWith(`${collectionPath}/`),
