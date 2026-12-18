@@ -1244,7 +1244,8 @@ export function collectFormFields(
       }
       if (!Array.isArray(value)) {
         // 现值缺失、为 null 或不是数组：没有行可遍历，也不造行；没有数据时更不知道容器形态。
-        return data !== undefined && push({ path: address, kind: 'missingCollection', type: 'array', itemsSchema: items });
+        const missing: FormFieldRecord = { path: address, kind: 'missingCollection', type: 'array', itemsSchema: items };
+        return data !== undefined && push(missing);
       }
       if (value.length === 0) {
         return push({ path: address, kind: 'collection', type: 'array', itemsSchema: items });
@@ -1412,11 +1413,21 @@ export function resolveDeclarations(
           ? component.columns.filter((column): column is string => typeof column === 'string')
           : [];
         const merged = collectionColumns.get(bind);
-        collectionColumns.set(bind, merged ? merged.concat(columns.filter((column) => !merged.includes(column))) : columns);
+        collectionColumns.set(
+          bind,
+          merged ? merged.concat(columns.filter((column) => !merged.includes(column))) : columns,
+        );
       }
     }
     if (bind !== undefined && SIMPLE_INPUT_TYPES.includes(component.type)) {
-      declare(bind, component.writable, componentInputType(component.type), component.label ?? bind, 'component', undefined);
+      declare(
+        bind,
+        component.writable,
+        componentInputType(component.type),
+        component.label ?? bind,
+        'component',
+        undefined,
+      );
       continue;
     }
     if (component.type !== 'Form') {
@@ -1424,7 +1435,14 @@ export function resolveDeclarations(
     }
     const records = formRecords?.get(component.id) ?? collectFormFields(component, data, Number.MAX_SAFE_INTEGER);
     for (const record of records) {
-      declare(record.path, record.meta?.writable ?? component.writable, record.type, record.meta?.label ?? record.path, 'form', record.meta?.group);
+      declare(
+        record.path,
+        record.meta?.writable ?? component.writable,
+        record.type,
+        record.meta?.label ?? record.path,
+        'form',
+        record.meta?.group,
+      );
     }
   }
 

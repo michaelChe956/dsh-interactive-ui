@@ -3536,6 +3536,27 @@ describe('声明索引回归', () => {
       );
       expect(intentError.path).toBe('/amount');
     });
+
+    it('表单的通用 writable 只落在自己的字段上，父地址不继承权限', () => {
+      const view = stackView([
+        {
+          id: 'form',
+          type: 'Form',
+          bind: '/form',
+          writable: 'ai',
+          schema: { type: 'object', properties: { amount: { type: 'string' }, tags: { type: 'array' } } },
+        },
+      ]);
+      const data = { form: { amount: '1.00', tags: [] } };
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(view, data), CAPS));
+      expect(aiWritablePaths(snapshot.view)).toEqual(['/form/amount', '/form/tags']);
+      expect(userWritablePaths(snapshot.view)).toEqual([]);
+      // 绑定本身只是路径声明：结构上可整体改写，也可被保护，但不进入任何一方的授权清单。
+      setOk(snapshot, '/form', { amount: '2.00', tags: [] });
+      expect(
+        validateSnapshot(snapshotRaw(view, data, { protected: ['/form', '/form/amount'] }), CAPS).ok,
+      ).toBe(true);
+    });
   });
 
   describe('R301 嵌套空数组保留精确集合路径', () => {

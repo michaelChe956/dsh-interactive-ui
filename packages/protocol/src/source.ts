@@ -328,7 +328,8 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
   }
   for (const target of targets) {
     const current = plans.get(target.path);
-    if (!target.collection && (current === undefined || current.forms.length === 0) && inputsAt(target.path).length === 0) {
+    const unowned = (current === undefined || current.forms.length === 0) && inputsAt(target.path).length === 0;
+    if (!target.collection && unowned) {
       // 中间段缺值的地址没有所有者时，核对它是否落在某张表单声明的缺值集合上：
       // 集合行 Schema 确实声明了剩余字段才改记为集合地址，不造行。
       const anchors = new Set<string>();
@@ -432,7 +433,10 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
       // 没有来源展示信息时，只有显式权限与表单自己的不同才覆盖；默认授权不物化。
       const own = record?.meta?.writable ?? owner.component.writable;
       if (display === undefined && plan.writable !== undefined && own !== plan.writable) {
-        upsertFieldMeta(owner.component, path, { ...(record?.meta ?? { path, label: path }), writable: plan.writable });
+        upsertFieldMeta(owner.component, path, {
+          ...(record?.meta ?? { path, label: path }),
+          writable: plan.writable,
+        });
       }
     }
     if (display !== undefined && plan.fallback !== undefined) {
