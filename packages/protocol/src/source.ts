@@ -278,7 +278,18 @@ function upsertFieldMeta(form: Component, path: string, display: FieldMeta): voi
 /** 展示元数据：同地址有多个来源候选时取精确条目，其他按首个来源声明。 */
 function displayOf(candidates: SourceTarget[], path: string): FieldMeta | undefined {
   const chosen = candidates.find((target) => target.path === target.meta.path) ?? candidates[0];
-  return chosen === undefined ? undefined : { ...chosen.meta, path };
+  if (chosen === undefined) {
+    return undefined;
+  }
+  // 来源逐条声明的条目只带来源声明的展示字段，不继承读侧的 materialized 标记。
+  const display: FieldMeta = { path, label: chosen.meta.label, writable: chosen.meta.writable };
+  if (chosen.meta.group !== undefined) {
+    display.group = chosen.meta.group;
+  }
+  if (chosen.meta.origin !== undefined) {
+    display.origin = chosen.meta.origin;
+  }
+  return display;
 }
 
 /**
@@ -472,10 +483,13 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
         (plan.source.length === 0 &&
           plan.explicit &&
           formRecordWritable(owner.component, record) !== plan.writable);
-      if (materialize) {
+      // 模板自带元数据的地址是模板自己的声明：它的权限已参与合并，原样保留、不打物化标记。
+      if (materialize && record?.meta === undefined) {
         upsertFieldMeta(owner.component, path, {
-          ...(record?.meta ?? { path, label: path }),
+          path,
+          label: path,
           writable: plan.writable,
+          materialized: true,
         });
       }
     }

@@ -66,6 +66,11 @@ export interface FieldMeta {
   group?: string;
   origin?: string;
   writable: Writable;
+  /**
+   * 来源展开按初始数据物化的条目。读侧只把它当叠加层：路径不再属于按当前数据枚举出的记录时，
+   * 不提供权限与标签、不计数；没有此标记的条目是独立声明。
+   */
+  materialized?: boolean;
 }
 
 /** 目录中全部组件类型，用于登记期校验。 */
@@ -542,19 +547,17 @@ function resolveLimits(caps: Capabilities, limits?: Partial<Limits>): Limits {
   return resolved;
 }
 
-/** 受限 JSON Pointer：段内不允许 `~`、`/` 与空段，禁止原型链字段。 */
+/** 单个受限指针段：非空，不含 `~` 与 `/`，不是原型链字段。 */
+function isPointerSegment(segment: string): boolean {
+  return segment.length > 0 && !segment.includes('~') && !segment.includes('/') && !FORBIDDEN_KEYS.has(segment);
+}
+
+/** 受限 JSON Pointer：每一段都是受限指针段。 */
 export function isRestrictedPointer(value: unknown): value is string {
   if (typeof value !== 'string' || !value.startsWith('/')) {
     return false;
   }
-  const segments = value.slice(1).split('/');
-  return segments.every(
-    (segment) =>
-      segment.length > 0 &&
-      !segment.includes('~') &&
-      !segment.includes('/') &&
-      !FORBIDDEN_KEYS.has(segment),
-  );
+  return value.slice(1).split('/').every(isPointerSegment);
 }
 
 /** 按受限指针在数据里取值；不存在时 found 为 false。 */
@@ -840,6 +843,12 @@ export function validateSchemaSubset(schema: unknown, path: string): IUIError | 
       return fail('INVALID_FIELD', 'Schema 的 properties 必须是普通对象', { path: `${path}/properties` });
     }
     for (const [key, sub] of Object.entries(schema.properties)) {
+      // 属性名会原样拼成字段地址，必须能一对一映射为单个受限指针段；数据里的同名键只是不可寻址。
+      if (!isPointerSegment(key)) {
+        return fail('INVALID_FIELD', `Schema 属性名不能作为受限指针段：${JSON.stringify(key)}`, {
+          path: `${path}/properties/${key}`,
+        });
+      }
       const error = validateSchemaSubset(sub, `${path}/properties/${key}`);
       if (error) {
         return error;
@@ -1217,6 +1226,8 @@ function schemaTypeOf(schema: Record<string, unknown>): DataType {
  * - 实际空数组给出精确集合地址并标记集合；现值缺失或不是数组的集合只保留自身地址，不造行。
  * - 对象缺键时保留叶子字段的完整地址，类型取 Schema；没有数据时不知道容器形态，数组不留记录。
  * - 根路径只是遍历起点，不会成为字段地址；记录数达到 limit 即停。
+ * - 字段元数据并入同一份记录：带 materialized 的条目是叠加层，有数据时路径必须仍在按 Schema
+ *   与当前数据枚举出的记录里；任何条目的行地址都必须对当前数组长度成立。过期条目不计数。
  */
 export function collectFormFields(
   component: Component,
@@ -1272,12 +1283,20 @@ export function collectFormFields(
   walk(component.schema, bind, rootValue);
 
   // 只有元数据的字段也是真声明；与 Schema 同路径时并入同一条记录，只计一次。
+  // 有数据时先按当前形态筛掉过期条目；没有数据时无从核对，照旧保留。
   const byPath = new Map(records.map((record) => [record.path, record]));
+  const schemaPaths = new Set(byPath.keys());
   for (const meta of Array.isArray(component.fieldMeta) ? component.fieldMeta : []) {
     if (records.length >= limit) {
       break;
     }
     if (!isPlainObject(meta) || typeof meta.path !== 'string') {
+      continue;
+    }
+    if (
+      data !== undefined &&
+      ((meta.materialized === true && !schemaPaths.has(meta.path)) || isStaleRowAddress(data, meta.path))
+    ) {
       continue;
     }
     const existing = byPath.get(meta.path);
@@ -1290,6 +1309,37 @@ export function collectFormFields(
     byPath.set(meta.path, record);
   }
   return records;
+}
+
+/**
+ * 字段地址是否已对当前数据不成立：经过数组的下标越界，或下标落到的容器不是数组也不是对象。
+ * 对象缺键只是缺值地址，不算过期；但容器断开后若还有下标段，那一行就不存在。
+ */
+function isStaleRowAddress(data: unknown, path: string): boolean {
+  let current = data;
+  const segments = path.slice(1).split('/');
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index];
+    if (segment === undefined) {
+      return false;
+    }
+    if (Array.isArray(current)) {
+      if (!isArrayIndex(segment)) {
+        return false;
+      }
+      const row = Number(segment);
+      if (row >= current.length) {
+        return true;
+      }
+      current = current[row];
+      continue;
+    }
+    if (!isPlainObject(current) || !hasOwn(current, segment)) {
+      return segments.slice(index).some(isArrayIndex);
+    }
+    current = current[segment];
+  }
+  return false;
 }
 
 /** 视图里的字段声明：路径、展示名、写权限与声明类型。 */
@@ -1591,6 +1641,11 @@ export function validateComponentRules(component: Component, path: string): IUIE
       if (!isNonEmptyString(field.label)) {
         return fail('INVALID_FIELD', '字段标签必须是非空字符串', { path: `${fieldPath}/label` });
       }
+      if (field.materialized !== undefined && typeof field.materialized !== 'boolean') {
+        return fail('INVALID_FIELD', '字段元数据的 materialized 必须是布尔值', {
+          path: `${fieldPath}/materialized`,
+        });
+      }
       const scopeError = validateWritableScope(field.writable, `${fieldPath}/writable`);
       if (scopeError) {
         return scopeError;
@@ -1866,7 +1921,30 @@ function validateInlineView(
       error: fail('INVALID_FIELD', `同一路径的写权限声明冲突：${conflict}`, { path: conflict }),
     };
   }
-  return { ok: true, value: { view, dropped: typed.value.dropped, declarations } };
+  return {
+    ok: true,
+    value: { view: withoutStaleFieldMeta(view, formRecords), dropped: typed.value.dropped, declarations },
+  };
+}
+
+/**
+ * 校验后的视图不保留过期的字段元数据：按当前数据已不成立的地址不在逐表单记录里，
+ * 剔除之后不带数据的权限清单也读不到它。只改写副本，调用方传入的视图原样不动。
+ */
+function withoutStaleFieldMeta(view: InlineView, formRecords: Map<string, FormFieldRecord[]>): InlineView {
+  const components = view.components.map((component) => {
+    const records = formRecords.get(component.id);
+    if (component.fieldMeta === undefined || records === undefined) {
+      return component;
+    }
+    const live = new Set(records.map((record) => record.path));
+    return component.fieldMeta.every((meta) => live.has(meta.path))
+      ? component
+      : { ...component, fieldMeta: component.fieldMeta.filter((meta) => live.has(meta.path)) };
+  });
+  return components.every((component, index) => component === view.components[index])
+    ? view
+    : { ...view, components };
 }
 
 function validateModes(

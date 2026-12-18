@@ -77,7 +77,11 @@
         "label": { "type": "string", "minLength": 1 },
         "group": { "type": "string" },
         "origin": { "type": "string" },
-        "writable": { "enum": ["none", "user", "ai", "both"] }
+        "writable": { "enum": ["none", "user", "ai", "both"] },
+        "materialized": {
+          "type": "boolean",
+          "description": "来源展开按初始数据物化的条目；读侧只当叠加层，路径不再属于当前数据形态时忽略。"
+        }
       },
       "additionalProperties": false
     },

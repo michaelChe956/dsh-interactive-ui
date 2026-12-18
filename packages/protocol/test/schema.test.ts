@@ -2068,6 +2068,29 @@ describe('发布 Schema 与校验器一致', () => {
         },
         accepted: false,
       },
+      {
+        name: '快照的表单元数据带物化标记',
+        snapshot: {
+          ...validSnapshot,
+          view: {
+            modes: ['inline'],
+            root: 'main',
+            components: [
+              { id: 'main', type: 'Stack', children: ['form'] },
+              {
+                id: 'form',
+                type: 'Form',
+                bind: '/items',
+                schema: { type: 'array', items: { type: 'object', properties: { amount: { type: 'string' } } } },
+                fieldMeta: [{ path: '/items/0/amount', label: '/items/0/amount', writable: 'user', materialized: true }],
+              },
+            ],
+            actions: [],
+          },
+          data: { period: '7d', items: [{ amount: '1' }] },
+        },
+        accepted: true,
+      },
     ];
     for (const testCase of snapshotCases) {
       const schemaAccepted = validate(testCase.snapshot) === true;
@@ -2437,9 +2460,10 @@ describe('来源动作一致性与数组行权限', () => {
     const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
     const view = inlineView(expand(source).view);
     const items = view.components.find((component) => component.id === 'items');
+    // 行 1 是展开按初始数据物化的条目。
     expect(items?.fieldMeta).toEqual([
       { path: '/items/0/amount', label: '首行金额', writable: 'ai' },
-      { path: '/items/1/amount', label: '/items/1/amount', writable: 'user' },
+      { path: '/items/1/amount', label: '/items/1/amount', writable: 'user', materialized: true },
     ]);
     expect(aiWritablePaths(view)).toEqual(['/items/0/amount']);
     // 行 1 没有来源元数据：物化为默认权限 user，不会被首行指针广播成 ai。
@@ -3268,6 +3292,11 @@ describe('声明索引回归', () => {
     return { path, label, writable };
   }
 
+  /** 展开按初始数据物化的条目：路径即标签，带 materialized 标记。 */
+  function materialized(path: string, writable: Writable): FieldMeta {
+    return { path, label: path, writable, materialized: true };
+  }
+
   function properties(prefix: string, count: number): Record<string, unknown> {
     const result: Record<string, unknown> = {};
     for (let index = 0; index < count; index += 1) {
@@ -3745,7 +3774,7 @@ describe('声明索引回归', () => {
       ]);
       // b 没有声明 amount：不拿「金额」这条来源文字，只物化自己在该集合地址上的最终权限。
       expect(view.components.find((component) => component.id === 'b')?.fieldMeta).toEqual([
-        { path: '/orders/0/items', label: '/orders/0/items', writable: 'ai' },
+        materialized('/orders/0/items', 'ai'),
       ]);
       expect(expanded.fields).toEqual([{ path: '/orders/0/items', label: '金额' }]);
       expect(aiWritablePaths(view)).toEqual(['/orders/0/items']);
@@ -3874,7 +3903,7 @@ describe('声明索引回归', () => {
       const view = inlineView(expanded.view);
       // 来源记录没有锚定：表单只拿到缺值集合自己的默认权限，没有来源标签，也不进入 AI 清单。
       expect(view.components.find((component) => component.id === 'orders')?.fieldMeta).toEqual([
-        { path: '/orders/0/lines', label: '/orders/0/lines', writable: 'user' },
+        materialized('/orders/0/lines', 'user'),
       ]);
       expect(aiWritablePaths(view)).toEqual([]);
       expect(userWritablePaths(view)).toEqual(['/orders/0/lines']);
@@ -3893,7 +3922,7 @@ describe('声明索引回归', () => {
       ]);
       const expanded = sourceFixture(definition).expand({ items: [{ amount: '1' }] }, []);
       const view = inlineView(expanded.view);
-      expect(metaOf(view)).toEqual([{ path: '/items/0/amount', label: '/items/0/amount', writable: 'ai' }]);
+      expect(metaOf(view)).toEqual([materialized('/items/0/amount', 'ai')]);
       expect(aiWritablePaths(view)).toEqual(['/items/0/amount']);
       expect(userWritablePaths(view)).toEqual([]);
       const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ['/items/0/amount'] }), CAPS));
@@ -3913,14 +3942,152 @@ describe('声明索引回归', () => {
       ]);
       const expanded = sourceFixture(definition).expand({ items: [{ amount: '1' }, { amount: '2' }] }, []);
       const view = inlineView(expanded.view);
+      // 行 0 是模板自己的声明，原样保留；行 1 是投影生成的叠加层。
       expect(metaOf(view)).toEqual([
         { path: '/items/0/amount', label: '/items/0/amount', writable: 'none' },
-        { path: '/items/1/amount', label: '/items/1/amount', writable: 'user' },
+        materialized('/items/1/amount', 'user'),
       ]);
       expect(aiWritablePaths(view)).toEqual([]);
       expect(userWritablePaths(view)).toEqual(['/items/1/amount']);
       const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ['/items/1/amount'] }), CAPS));
       setOk(snapshot, '/items/1/amount', '3');
+    });
+  });
+
+  describe('R501 物化元数据跟随当前数组形态', () => {
+    const rows = (count: number): Record<string, string>[] => Array.from({ length: count }, () => ({ amount: '1' }));
+    const itemsForm = (writable?: Writable): TemplateDefinition =>
+      templateOf([
+        {
+          id: 'items',
+          type: 'Form',
+          bind: '/items',
+          schema: ITEMS_SCHEMA,
+          ...(writable === undefined ? {} : { writable }),
+        },
+      ]);
+    const metaOf = (view: View): FieldMeta[] | undefined =>
+      inlineView(view).components.find((component) => component.id === 'items')?.fieldMeta;
+
+    it('R501-1 空集合物化后整体设为 500 行：同一视图配新数据仍是 500 个字段，不是 501', () => {
+      const expanded = sourceFixture(itemsForm()).expand({ items: [] }, []);
+      expect(metaOf(expanded.view)).toEqual([materialized('/items', 'user')]);
+      const initial = expectOk(validateSnapshot(roundTripped(expanded), CAPS));
+      const filled = rows(500);
+      setOk(initial, '/items', filled);
+      // 变更应用后，宿主用同一份视图配更新后的数据重新校验：过期的集合条目已剔除，
+      // 500 个行字段按 Schema 与当前数据声明，变更校验照常放行。
+      const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { data: { items: filled } }), CAPS));
+      expect(metaOf(snapshot.view)).toEqual([]);
+      expect(userWritablePaths(snapshot.view)).toEqual([]);
+      setOk(snapshot, '/items/499/amount', '9');
+      resetOk(snapshot, '/items/0/amount');
+      // 上限没有放宽：501 行仍然拒绝。
+      const error = expectCode(
+        validateSnapshot(roundTripped(expanded, { data: { items: rows(501) } }), CAPS),
+        'LIMIT_EXCEEDED',
+      );
+      expect(error.data?.limit).toBe('fields');
+    });
+
+    it('R501-2 删行后被删行的地址不再声明：reset 与 set 拒绝，两个权限清单都不含它', () => {
+      const expanded = sourceFixture(itemsForm('both')).expand({ items: rows(2) }, []);
+      const before = expectOk(validateSnapshot(roundTripped(expanded), CAPS));
+      expect(aiWritablePaths(before.view)).toEqual(['/items/0/amount', '/items/1/amount']);
+      resetOk(before, '/items/1/amount');
+      const after = expectOk(validateSnapshot(roundTripped(expanded, { data: { items: rows(1) } }), CAPS));
+      for (const paths of [aiWritablePaths(after.view), userWritablePaths(after.view)]) {
+        expect(paths).toEqual(['/items/0/amount']);
+      }
+      resetRejected(after, '/items/1/amount');
+      setRejected(after, '/items/1/amount', '9');
+      expect(metaOf(inlineView(after.view))).toEqual([materialized('/items/0/amount', 'both')]);
+    });
+
+    it('R501-3 删行后字段数随之减少：499 个对象字段加剩余一行恰好 500', () => {
+      const definition = templateOf([
+        { id: 'items', type: 'Form', bind: '/items', schema: ITEMS_SCHEMA },
+        formComponent('wide', { type: 'object', properties: properties('f', 499) }),
+      ]);
+      const expanded = sourceFixture(definition).expand({ items: rows(2), form: {} }, []);
+      // 两行时超出上限；删到一行后过期条目不再计数，恰好 500。
+      expectCode(validateSnapshot(roundTripped(expanded), CAPS), 'LIMIT_EXCEEDED');
+      const snapshot = expectOk(
+        validateSnapshot(roundTripped(expanded, { data: { items: rows(1), form: {} } }), CAPS),
+      );
+      setOk(snapshot, '/items/0/amount', '9');
+      setOk(snapshot, '/form/f498', 'x');
+    });
+
+    it('R501-4 来源显式声明的行地址越界后同样过期：数组变短或清空', () => {
+      const expanded = sourceFixture(itemsForm()).expand({ items: rows(2) }, [field('/items/amount', 'ai', '金额')]);
+      const shorter = expectOk(validateSnapshot(roundTripped(expanded, { data: { items: rows(1) } }), CAPS));
+      expect(aiWritablePaths(shorter.view)).toEqual(['/items/0/amount']);
+      expect(userWritablePaths(shorter.view)).toEqual([]);
+      resetOk(shorter, '/items/0/amount');
+      resetRejected(shorter, '/items/1/amount');
+      expect(metaOf(inlineView(shorter.view))).toEqual([{ path: '/items/0/amount', label: '金额', writable: 'ai' }]);
+      const emptied = expectOk(validateSnapshot(roundTripped(expanded, { data: { items: [] } }), CAPS));
+      expect(aiWritablePaths(emptied.view)).toEqual([]);
+      resetRejected(emptied, '/items/0/amount');
+      // 集合本身的绑定不依赖行：仍可整体写回。
+      setOk(emptied, '/items', rows(1));
+    });
+  });
+
+  describe('R502 Schema 属性名必须能一对一映射为受限指针段', () => {
+    /** 行对象只有一个属性，属性名就是待测的键。 */
+    const rowSchema = (key: string): Record<string, unknown> => ({
+      type: 'array',
+      items: { type: 'object', properties: { [key]: { type: 'string' } } },
+    });
+    const badKeys = ['a/b', '~x', '__proto__', ''];
+    /** 四个入口共用同一份检查：每个入口都拿到含坏属性名的 Form 数据 Schema。 */
+    const entries: { name: string; run: (schema: Record<string, unknown>) => Result<unknown> }[] = [
+      {
+        name: '模板登记',
+        run: (schema) => createSourceRegistry().register(templateOf([formComponent('form', schema)])),
+      },
+      {
+        name: '签发',
+        run: (schema) =>
+          sourceFixture(templateOf([formComponent('form', { type: 'object' })])).issue({ form: {} }, [], schema),
+      },
+      {
+        name: '模型内联',
+        run: (schema) =>
+          validateIntent(
+            {
+              kind: 'present',
+              title: '标题',
+              summary: '摘要',
+              view: stackView([formComponent('form', schema)]),
+              data: { form: {} },
+            },
+            CAPS,
+          ),
+      },
+      {
+        name: '宿主快照',
+        run: (schema) =>
+          validateSnapshot(snapshotRaw(stackView([formComponent('form', schema)]), { form: {} }), CAPS),
+      },
+    ];
+
+    it.each(entries)('$name：属性名 a/b、~x、__proto__、空串都被拒绝并指向该属性', ({ run }) => {
+      for (const key of badKeys) {
+        const error = expectCode(run(rowSchema(key)), 'INVALID_FIELD');
+        expect(error.path?.endsWith(`/properties/${key}`), JSON.stringify(key)).toBe(true);
+      }
+    });
+
+    it('数据对象里含不可寻址的键仍通过校验，只是不能按它寻址', () => {
+      const schema = { type: 'object', properties: { amount: { type: 'string' } } };
+      const data = { form: { amount: '1', 'a/b': 'x', '~x': 'y' } };
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(stackView([formComponent('form', schema)]), data), CAPS));
+      expect(userWritablePaths(snapshot.view)).toEqual(['/form/amount']);
+      setOk(snapshot, '/form/amount', '2');
+      setRejected(snapshot, '/form/a/b', 'x');
     });
   });
 
