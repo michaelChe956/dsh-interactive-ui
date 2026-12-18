@@ -33,12 +33,15 @@ import type {
   Capabilities,
   Change,
   Component,
+  Confirmation,
+  DispatchIntent,
   InlineView,
   IUIError,
   IUIErrorCode,
-  Intent,
+  Receipt,
   Result,
   Scope,
+  SurfaceId,
   SurfaceSnapshot,
   TemplateDefinition,
   ToolIntent,
@@ -163,12 +166,34 @@ function inlineView(view: View): InlineView {
   return view;
 }
 
-function expectToolIntent(result: Result<Intent>): ToolIntent {
-  const intent = expectOk(result);
-  if (!('kind' in intent)) {
-    throw new Error('期望模型侧工具意图');
-  }
-  return intent;
+/**
+ * 类型层面的断言：派发意图与模型工具意图不可混用。
+ *
+ * 运行时只做无害赋值，真正的约束由 tsc 检查 @ts-expect-error 是否命中真实错误。
+ */
+function assertIntentTypesAreNotInterchangeable(
+  dispatchIntent: DispatchIntent,
+  toolIntent: ToolIntent,
+): void {
+  // @ts-expect-error 派发意图不是模型工具意图，不能当作模型工具意图使用。
+  const asToolIntent: ToolIntent = dispatchIntent;
+  // @ts-expect-error 模型工具意图不是派发意图，不能当作派发意图使用。
+  const asDispatchIntent: DispatchIntent = toolIntent;
+  void asToolIntent;
+  void asDispatchIntent;
+}
+
+/** 宿主派发端口的最小桩，只用于类型层面断言。 */
+async function dispatchStub(_id: SurfaceId, _intent: DispatchIntent): Promise<Confirmation | Receipt> {
+  return {
+    actionId: 'analyze',
+    revision: 1,
+    summary: '类型断言用桩',
+    issues: [],
+    warnings: [],
+    confirmationRef: null,
+    confirmationExpiresAt: null,
+  };
 }
 
 function readAtPath(data: unknown, path: string): { found: boolean; value: unknown } {
@@ -644,7 +669,7 @@ describe('版本与能力协商', () => {
       view: { modes: ['inline', 'fullscreen'], template: 'review@3' },
       sourceRef: 'src_a9f',
     };
-    expect(expectToolIntent(validateIntent(template, CAPS)).kind).toBe('present');
+    expect(expectOk(validateIntent(template, CAPS)).kind).toBe('present');
 
     expectCode(validateIntent({ ...template, data: {} }, CAPS), 'INVALID_FIELD');
     expectCode(
@@ -673,7 +698,7 @@ describe('版本与能力协商', () => {
       },
       data: { period: '7d' },
     };
-    expect(expectToolIntent(validateIntent(present, CAPS)).kind).toBe('present');
+    expect(expectOk(validateIntent(present, CAPS)).kind).toBe('present');
 
     const update = {
       kind: 'update',
@@ -681,10 +706,30 @@ describe('版本与能力协商', () => {
       baseRevision: 1,
       changes: [{ op: 'set', path: '/period', value: '30d' }],
     };
-    expect(expectToolIntent(validateIntent(update, CAPS)).kind).toBe('update');
+    expect(expectOk(validateIntent(update, CAPS)).kind).toBe('update');
 
     const close = { kind: 'close', surfaceId: 'sf_7n2', baseRevision: 2, reason: '已完成' };
-    expect(expectToolIntent(validateIntent(close, CAPS)).kind).toBe('close');
+    expect(expectOk(validateIntent(close, CAPS)).kind).toBe('close');
+  });
+
+  it('派发意图与模型工具意图在类型上不可混用', async () => {
+    const dispatchIntent: DispatchIntent = {
+      phase: 'prepare',
+      actionId: 'analyze',
+      baseRevision: 1,
+    };
+    const toolIntent: ToolIntent = {
+      kind: 'close',
+      surfaceId: 'sf_7n2',
+      baseRevision: 1,
+      reason: '已完成',
+    };
+    expect(dispatchIntent.phase).toBe('prepare');
+    expect(toolIntent.kind).toBe('close');
+    assertIntentTypesAreNotInterchangeable(dispatchIntent, toolIntent);
+    // @ts-expect-error 模型工具意图不能传给宿主派发端口。
+    const receipt = await dispatchStub('sf_7n2', toolIntent);
+    expect(receipt).toBeDefined();
   });
 });
 

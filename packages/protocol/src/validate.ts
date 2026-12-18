@@ -1594,7 +1594,7 @@ export function validateIntent(
   raw: unknown,
   caps: Capabilities,
   limits?: Partial<Limits>,
-): Result<Intent> {
+): Result<ToolIntent> {
   if (!isPlainObject(raw)) {
     return { ok: false, error: fail('INVALID_FIELD', '意图必须是普通对象') };
   }
@@ -1627,7 +1627,7 @@ function validatePresentIntent(
   raw: Record<string, unknown>,
   caps: Capabilities,
   limits?: Partial<Limits>,
-): Result<Intent> {
+): Result<ToolIntent> {
   const effective = resolveLimits(caps, limits);
   const headerError = validateTitleAndSummary(raw);
   if (headerError) {
@@ -1704,7 +1704,7 @@ function validatePresentIntent(
   return { ok: true, value: intent };
 }
 
-function validateUpdateIntent(raw: Record<string, unknown>): Result<Intent> {
+function validateUpdateIntent(raw: Record<string, unknown>): Result<ToolIntent> {
   const surfaceId = raw.surfaceId;
   const baseRevision = raw.baseRevision;
   if (!isNonEmptyString(surfaceId)) {
@@ -1729,7 +1729,7 @@ function validateUpdateIntent(raw: Record<string, unknown>): Result<Intent> {
   return { ok: true, value: intent };
 }
 
-function validateCloseIntent(raw: Record<string, unknown>): Result<Intent> {
+function validateCloseIntent(raw: Record<string, unknown>): Result<ToolIntent> {
   const surfaceId = raw.surfaceId;
   const baseRevision = raw.baseRevision;
   const reason = raw.reason;
@@ -1944,7 +1944,7 @@ export function validateIntentText(
   text: string,
   caps: Capabilities,
   limits?: Partial<Limits>,
-): Result<Intent> {
+): Result<ToolIntent> {
   const effective = resolveLimits(caps, limits);
   const bytes = Buffer.byteLength(text, 'utf8');
   if (bytes > effective.inlineBytes) {

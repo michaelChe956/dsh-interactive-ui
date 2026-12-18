@@ -18,6 +18,5 @@
     "forceConsistentCasingInFileNames": true,
     "types": ["node"]
   },
-  "include": ["packages/protocol/src/**/*.ts"],
-  "exclude": ["**/node_modules/**", "**/dist/**"]
+  "files": []
 }
