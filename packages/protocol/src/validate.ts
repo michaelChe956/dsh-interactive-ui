@@ -615,177 +615,186 @@ export function validateDataValue(value: unknown, path: string): IUIError | null
   return fail('INVALID_FIELD', `数据值类型不受支持：${path}`, { path });
 }
 
+/** 正则词元的类别：可量化的单字符或字符集合原子，不可量化的零宽断言。 */
+type PatternToken = 'char' | 'class' | 'assertion';
+
+/** 字符集合原子转义：可以量化，不能成为范围端点。 */
+const CLASS_ATOM_ESCAPES = 'dDwWsS';
+
+/** 常规控制转义与 `\b`（类内退格）、`\0` 对应的码元。 */
+const CONTROL_ESCAPES: Record<string, number> = { n: 10, r: 13, t: 9, f: 12, v: 11, b: 8, '0': 0 };
+
+/** 正则保留标点及 `/`：标点转义只允许这些字符。 */
+const REGEX_PUNCTUATION = '^$\\.*+?()[]{}|/';
+
+/** 类外必须转义才能作为字面量的结构字符。 */
+const REGEX_SYNTAX = '()]}|.';
+
 /**
- * 正则的有限语法检查：只允许字面量、简单字符类、锚点与单原子量词。
+ * 读取一个完整转义词元并返回类别与结束位置；非法转义返回 null。
  *
- * 分组、择一、通配与未闭合的字符类一律拒绝，避免回溯与高开销匹配。
+ * 类内 `\b` 是退格字符，`\B` 不在类转义白名单；`\x` 恰消费两个 hex 位，`\u` 恰消费四个；
+ * `\0` 之后不得紧跟数字；反向引用、八进制、未知字母转义与 `p`/`P` 属性转义一律拒绝；
+ * 标点转义仅允许正则保留标点及 `/`，`\-` 限于字符类。
+ */
+function readEscape(pattern: string, start: number, inClass: boolean): { kind: PatternToken; end: number } | null {
+  const char = pattern[start + 1];
+  if (char === undefined) {
+    return null;
+  }
+  if (CLASS_ATOM_ESCAPES.includes(char)) {
+    return { kind: 'class', end: start + 2 };
+  }
+  if (char === 'b') {
+    return { kind: inClass ? 'char' : 'assertion', end: start + 2 };
+  }
+  if (char === 'B') {
+    return inClass ? null : { kind: 'assertion', end: start + 2 };
+  }
+  if (CONTROL_ESCAPES[char] !== undefined) {
+    const follower = pattern[start + 2];
+    if (char === '0' && follower !== undefined && follower >= '0' && follower <= '9') {
+      return null;
+    }
+    return { kind: 'char', end: start + 2 };
+  }
+  if (char === 'x' || char === 'u') {
+    const width = char === 'x' ? 2 : 4;
+    const digits = pattern.slice(start + 2, start + 2 + width);
+    return digits.length === width && /^[0-9a-fA-F]+$/.test(digits)
+      ? { kind: 'char', end: start + 2 + width }
+      : null;
+  }
+  if (/[A-Za-z0-9]/.test(char)) {
+    return null;
+  }
+  if (char === '-') {
+    return inClass ? { kind: 'char', end: start + 2 } : null;
+  }
+  return REGEX_PUNCTUATION.includes(char) ? { kind: 'char', end: start + 2 } : null;
+}
+
+/** 单字符转义词元解码后的 UTF-16 码元；字符类范围按码元比较。 */
+function codeUnitOf(escape: string): number {
+  const control = CONTROL_ESCAPES[escape[1] ?? ''];
+  if (control !== undefined) {
+    return control;
+  }
+  return escape[1] === 'x' || escape[1] === 'u' ? parseInt(escape.slice(2), 16) : escape.charCodeAt(1);
+}
+
+/**
+ * 扫描字符类并返回类尾之后的位置；未闭合、空类或非法项返回 -1。
+ * 用同一个转义步骤消费完整词元，`\]` 不会被当成类尾；允许前导 `^` 与首尾字面 `-`，
+ * 范围仅允许两个单字符端点，倒序或集合端点拒绝。
+ */
+function scanClass(pattern: string, start: number): number {
+  let index = pattern[start + 1] === '^' ? start + 2 : start + 1;
+  let items = 0;
+  // 读取一个类项：返回端点码元（集合原子为 -1）与结束位置。
+  const readItem = (at: number): { unit: number; end: number } | null => {
+    const char = pattern[at];
+    if (char === undefined || char === '[') {
+      return null;
+    }
+    if (char !== '\\') {
+      return { unit: char.charCodeAt(0), end: at + 1 };
+    }
+    const escape = readEscape(pattern, at, true);
+    if (escape === null) {
+      return null;
+    }
+    return { unit: escape.kind === 'char' ? codeUnitOf(pattern.slice(at, escape.end)) : -1, end: escape.end };
+  };
+  while (pattern[index] !== undefined && pattern[index] !== ']') {
+    const item = readItem(index);
+    if (item === null) {
+      return -1;
+    }
+    if (pattern[item.end] === '-' && pattern[item.end + 1] !== undefined && pattern[item.end + 1] !== ']') {
+      const right = readItem(item.end + 1);
+      if (right === null || item.unit < 0 || right.unit < item.unit) {
+        return -1;
+      }
+      index = right.end;
+    } else {
+      index = item.end;
+    }
+    items += 1;
+  }
+  return items > 0 && pattern[index] === ']' ? index + 1 : -1;
+}
+
+/**
+ * 正则的有限语法检查：按完整词元单遍扫描，只允许字面量、简单字符类、锚点与单原子量词。
+ *
+ * 分组、择一、通配、裸括号与未闭合的字符类一律拒绝，避免回溯与高开销匹配；
+ * 不执行输入的正则，也不因 RegExp 能编译就放行子集外的结构。
  */
 function isSafePattern(pattern: string): boolean {
   if (pattern.length > 200) {
     return false;
   }
   let index = 0;
-  let previousWasAtom = false;
+  // 上一个词元是否可量化：断言与量词之后不能再加量词，同一原子只允许一个量词。
+  let quantifiable = false;
   while (index < pattern.length) {
     const char = pattern[index] as string;
     if (char === '\\') {
-      const next = pattern[index + 1];
-      if (next === undefined) {
+      const escape = readEscape(pattern, index, false);
+      if (escape === null) {
         return false;
       }
-      if (/[1-9]/.test(next) || next === 'k') {
-        return false;
-      }
-      if (/[A-Za-z0-9]/.test(next) && !SAFE_ESCAPES.has(next)) {
-        return false;
-      }
-      index += 2;
-      previousWasAtom = true;
+      index = escape.end;
+      quantifiable = escape.kind !== 'assertion';
       continue;
     }
     if (char === '[') {
-      const close = findClassEnd(pattern, index);
-      if (close < 0) {
+      const end = scanClass(pattern, index);
+      if (end < 0) {
         return false;
       }
-      const content = pattern.slice(index + 1, close);
-      if (content.includes('[') || content.includes(']') || !isValidClassRanges(content)) {
-        return false;
-      }
-      index = close + 1;
-      previousWasAtom = true;
-      continue;
-    }
-    if (char === '(' || char === ')' || char === '|' || char === '.' || char === ']') {
-      return false;
-    }
-    if (char === '^' || char === '$') {
-      index += 1;
-      previousWasAtom = false;
+      index = end;
+      quantifiable = true;
       continue;
     }
     if (char === '*' || char === '+' || char === '?') {
-      if (!previousWasAtom) {
+      if (!quantifiable) {
         return false;
       }
       index += 1;
-      previousWasAtom = false;
+      quantifiable = false;
       continue;
     }
     if (char === '{') {
+      // {n} 与 {n,m} 必须是十进制整数且 0 ≤ n ≤ m ≤ 1000；{n,}、缺数字与超界拒绝。
       const close = pattern.indexOf('}', index);
-      if (close < 0) {
-        return false;
-      }
-      const body = pattern.slice(index + 1, close);
-      if (!/^\d+(,\d*)?$/.test(body)) {
+      const body = close < 0 ? '' : pattern.slice(index + 1, close);
+      if (close < 0 || !quantifiable || !/^\d+(,\d+)?$/.test(body)) {
         return false;
       }
       const [lowerText, upperText] = body.split(',');
       const lower = Number(lowerText);
-      if (upperText === undefined) {
-        if (lower > 1000) {
-          return false;
-        }
-      } else if (upperText === '') {
-        return false;
-      } else {
-        const upper = Number(upperText);
-        if (upper > 1000 || lower > upper) {
-          return false;
-        }
-      }
-      if (!previousWasAtom) {
+      const upper = upperText === undefined ? lower : Number(upperText);
+      if (lower > 1000 || upper > 1000 || lower > upper) {
         return false;
       }
       index = close + 1;
-      previousWasAtom = false;
+      quantifiable = false;
       continue;
     }
-    index += 1;
-    previousWasAtom = true;
-  }
-  return true;
-}
-
-/** 正则里允许的字符类转义。 */
-const SAFE_ESCAPES = new Set([
-  'd',
-  'D',
-  'w',
-  'W',
-  's',
-  'S',
-  'b',
-  'B',
-  'n',
-  'r',
-  't',
-  'f',
-  'v',
-  '0',
-  'x',
-  'u',
-  'p',
-  'P',
-]);
-
-/** 校验字符类内容：范围顺序正确、转义合法。 */
-function isValidClassRanges(content: string): boolean {
-  let index = 0;
-  while (index < content.length) {
-    const char = content[index] as string;
-    if (char === '\\') {
-      const next = content[index + 1];
-      if (next === undefined) {
-        return false;
-      }
-      if (/[1-9]/.test(next) || next === 'k') {
-        return false;
-      }
-      if (/[A-Za-z0-9]/.test(next) && !SAFE_ESCAPES.has(next)) {
-        return false;
-      }
-      index += 2;
-      if (content[index] === '-' && content[index + 1] !== undefined && content[index + 1] !== ']') {
-        return false;
-      }
-      continue;
-    }
-    if (char === '-') {
-      if (index === 0 || index === content.length - 1) {
-        index += 1;
-        continue;
-      }
-      const start = content[index - 1] as string;
-      const end = content[index + 1];
-      if (end === undefined || start === '\\') {
-        return false;
-      }
-      if (start > end) {
-        return false;
-      }
-      index += 2;
-      continue;
-    }
-    index += 1;
-  }
-  return true;
-}
-
-/** 找到字符类的结束位置；未闭合时返回 -1。 */
-function findClassEnd(pattern: string, start: number): number {
-  for (let index = start + 1; index < pattern.length; index += 1) {
-    const char = pattern[index];
-    if (char === '\\') {
+    if (char === '^' || char === '$') {
       index += 1;
+      quantifiable = false;
       continue;
     }
-    if (char === ']') {
-      return index;
+    if (REGEX_SYNTAX.includes(char)) {
+      return false;
     }
+    index += 1;
+    quantifiable = true;
   }
-  return -1;
+  return true;
 }
 
 /** 校验 Schema 是否落在受限子集内，并逐个校验关键字的取值形状。 */

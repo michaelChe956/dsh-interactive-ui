@@ -4050,3 +4050,156 @@ describe('声明索引回归', () => {
     });
   });
 });
+
+describe('正则入口对拍', () => {
+  const COMMIT: ActionDescriptor = {
+    id: 'commit',
+    kind: 'tool',
+    prepare: 'required',
+    executable: true,
+    terminal: true,
+  };
+  const codeSchema = (pattern: string): Record<string, unknown> => ({
+    type: 'object',
+    properties: { code: { type: 'string', pattern } },
+  });
+  const formView = (pattern: string): Record<string, unknown> => ({
+    modes: ['inline'],
+    root: 'root',
+    components: [
+      { id: 'root', type: 'Stack', children: ['form'] },
+      { id: 'form', type: 'Form', schema: codeSchema(pattern) },
+    ],
+    actions: [],
+  });
+  const plainSchema = { type: 'object', properties: { code: { type: 'string' } } };
+
+  /** 四个入口；模板登记只把正则放进内嵌表单，顶层 Schema 保持合法，避免其他入口掩盖漏验。 */
+  const ENTRIES: { name: string; run: (pattern: string) => Result<unknown>; patternPath: string }[] = [
+    {
+      name: '模板登记 register（内嵌 Form）',
+      patternPath: '/components/form/schema/properties/code/pattern',
+      run: (pattern) =>
+        createSourceRegistry().register({
+          id: 'review',
+          version: 3,
+          components: [
+            { id: 'root', type: 'Stack', children: ['form', 'commit'] },
+            { id: 'form', type: 'Form', schema: codeSchema(pattern) },
+            { id: 'commit', type: 'Button', actionId: 'commit' },
+          ],
+          actions: [COMMIT],
+          schema: plainSchema,
+          uiSchema: {},
+        }),
+    },
+    {
+      name: '签发 issueSourceRef（顶层 Schema）',
+      patternPath: '/schema/properties/code/pattern',
+      run: (pattern) => {
+        const registry = createSourceRegistry();
+        const template: TemplateDefinition = {
+          id: 'review',
+          version: 3,
+          components: [
+            { id: 'root', type: 'Stack', children: ['commit'] },
+            { id: 'commit', type: 'Button', actionId: 'commit' },
+          ],
+          actions: [COMMIT],
+          schema: plainSchema,
+          uiSchema: {},
+        };
+        expect(registry.register(template).ok).toBe(true);
+        return issueSourceRef(registry, {
+          scope: SCOPE,
+          template: 'review@3',
+          sourceVersion: 'v1',
+          schema: codeSchema(pattern),
+          uiSchema: {},
+          initial: {},
+          fieldMeta: [],
+          issues: [],
+          actions: [{ id: 'commit', kind: 'tool' }],
+          actionDescriptors: [COMMIT],
+          now: new Date('2026-12-18T08:00:00.000Z'),
+        });
+      },
+    },
+    {
+      name: '模型内联 validateIntent',
+      patternPath: '/view/components/form/schema/properties/code/pattern',
+      run: (pattern) =>
+        validateIntent({ kind: 'present', title: '标题', summary: '摘要', view: formView(pattern), data: {} }, CAPS),
+    },
+    {
+      name: '宿主快照 validateSnapshot',
+      patternPath: '/view/components/form/schema/properties/code/pattern',
+      run: (pattern) => validateSnapshot(snapshotWith({ view: formView(pattern), data: {}, actions: [] }), CAPS),
+    },
+  ];
+
+  const REJECTED = [
+    // 断言不可量化
+    '\\b+',
+    '\\B{1}',
+    '^?',
+    // 转义序列完整性：悬空、位数不足或非 hex
+    '\\x',
+    '\\xF',
+    '\\xG0',
+    '\\u123',
+    '[\\u12X4]',
+    // 字符类范围顺序与集合端点
+    '[z-a]',
+    '[\\d-a]',
+    '[a-\\d]',
+    '[\\x5A-\\x41]',
+    '[]',
+    '[^]',
+    // 量词上界与重复
+    'a{1001}',
+    'a{1,1001}',
+    'a{1,}',
+    'a{2,1}',
+    'a++',
+    'a{2}{3}',
+    // 子集外的结构：裸右花括号、非保留标点转义、类外的 \\-
+    'a}',
+    '\\:',
+    'a\\-b',
+    `a${'b'.repeat(200)}`,
+  ];
+  const ACCEPTED = [
+    '\\bA\\B',
+    '[\\b]',
+    '\\x41+',
+    '\\u0041{2}',
+    '[\\x41-\\x5A]',
+    '^[A-Za-z0-9_-]{1,32}$',
+    'a{1000}',
+    'a{1,1000}',
+    'a'.repeat(200),
+    '[a-]',
+    '[-a]',
+    '[^a]',
+    '[\\]]',
+    '\\]',
+    '\\{',
+    '\\}',
+    '\\0',
+    '\\n\\t\\r',
+  ];
+
+  it.each(ENTRIES)('$name：非法正则返回 INVALID_FIELD 并指向 /pattern', ({ run, patternPath }) => {
+    for (const pattern of REJECTED) {
+      const error = expectCode(run(pattern), 'INVALID_FIELD');
+      expect(error.path, `正则 ${pattern}`).toBe(patternPath);
+    }
+  });
+
+  it.each(ENTRIES)('$name：合法正则通过', ({ run }) => {
+    for (const pattern of ACCEPTED) {
+      expect(run(pattern).ok, `正则 ${pattern}`).toBe(true);
+    }
+  });
+});
