@@ -45,9 +45,11 @@ import type {
   InlineView,
   IUIError,
   IUIErrorCode,
+  IssueSourceInput,
   Receipt,
   Result,
   Scope,
+  SourceRegistry,
   SurfaceId,
   SurfaceSnapshot,
   TemplateDefinition,
@@ -2047,6 +2049,344 @@ describe('受保护字段、来源信息与确认引用', () => {
       }),
       'INVALID_FIELD',
     );
+  });
+});
+
+describe('来源动作一致性与数组行权限', () => {
+  const template = (): TemplateDefinition => ({
+    id: 'review',
+    version: 3,
+    components: [
+      { id: 'root', type: 'Stack', children: ['amount', 'items', 'commit'] },
+      { id: 'amount', type: 'Choice', bind: '/amount' },
+      {
+        id: 'items',
+        type: 'Form',
+        bind: '/items',
+        schema: {
+          type: 'array',
+          items: { type: 'object', properties: { amount: { type: 'string' } } },
+        },
+      },
+      { id: 'commit', type: 'Button', actionId: 'commit' },
+    ],
+    actions: [
+      { id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true },
+    ],
+    schema: { type: 'object', properties: { amount: { type: 'string' } } },
+    uiSchema: {},
+  });
+
+  function issue(
+    registry: SourceRegistry,
+    overrides: Partial<IssueSourceInput> = {},
+  ): Result<{ ref: string; expiresAt: string }> {
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    return issueSourceRef(registry, {
+      scope: SCOPE,
+      template: 'review@3',
+      sourceVersion: 'v1',
+      schema: template().schema,
+      uiSchema: {},
+      initial: { amount: '1.00', items: [{ amount: '2.00' }, { amount: '3.00' }] },
+      fieldMeta: [{ path: '/amount', label: '金额', writable: 'ai' }],
+      issues: [],
+      actions: [{ id: 'commit', kind: 'tool' }],
+      actionDescriptors: template().actions,
+      now,
+      ...overrides,
+    });
+  }
+
+  it('来源动作 ID 重复被拒绝', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(template()).ok).toBe(true);
+    const error = expectCode(
+      issue(registry, {
+        actions: [
+          { id: 'commit', kind: 'tool' },
+          { id: 'commit', kind: 'tool' },
+        ],
+      }),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toBe('/actions');
+  });
+
+  it('组件引用未声明的来源动作被拒绝', () => {
+    const registry = createSourceRegistry();
+    const withExtra = template();
+    withExtra.components.push({ id: 'extra', type: 'Button', actionId: 'ghost' });
+    withExtra.components[0]?.children?.push('extra');
+    withExtra.actions.push({
+      id: 'ghost',
+      kind: 'local',
+      prepare: 'none',
+      executable: true,
+      terminal: false,
+    });
+    expect(registry.register(withExtra).ok).toBe(true);
+    const error = expectCode(issue(registry), 'ACTION_UNAVAILABLE');
+    expect(error.path).toBe('/components/extra/actionId');
+  });
+
+  it('来源动作没有被任何组件引用时被拒绝', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(template()).ok).toBe(true);
+    const error = expectCode(
+      issue(registry, {
+        actions: [
+          { id: 'commit', kind: 'tool' },
+          { id: 'preview', kind: 'local' },
+        ],
+        actionDescriptors: [
+          ...template().actions,
+          { id: 'preview', kind: 'local', prepare: 'none', executable: true, terminal: false },
+        ],
+      }),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toBe('/actions');
+  });
+
+  it('来源动作的类别与范围不得超出模板登记', () => {
+    const registry = createSourceRegistry();
+    const registered = template();
+    registered.actions = [
+      {
+        id: 'commit',
+        kind: 'tool',
+        read: ['/amount'],
+        write: ['/items/0/amount'],
+        prepare: 'required',
+        executable: true,
+        terminal: true,
+      },
+    ];
+    expect(registry.register(registered).ok).toBe(true);
+
+    expectCode(
+      issue(registry, {
+        actions: [{ id: 'commit', kind: 'local' }],
+        actionDescriptors: [
+          { id: 'commit', kind: 'local', prepare: 'required', executable: true, terminal: true },
+        ],
+      }),
+      'INVALID_FIELD',
+    );
+
+    expectCode(
+      issue(registry, {
+        actions: [{ id: 'commit', kind: 'tool', write: ['/items/0/amount', '/items/1/amount'] }],
+        actionDescriptors: [
+          {
+            id: 'commit',
+            kind: 'tool',
+            write: ['/items/0/amount', '/items/1/amount'],
+            prepare: 'required',
+            executable: true,
+            terminal: true,
+          },
+        ],
+      }),
+      'INVALID_FIELD',
+    );
+  });
+
+  it('宿主动作描述符直接当作来源请求也能展开成合法快照', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(template()).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: template().schema,
+        uiSchema: {},
+        initial: { amount: '1.00', items: [{ amount: '2.00' }] },
+        fieldMeta: [{ path: '/amount', label: '金额', writable: 'both' }],
+        issues: [],
+        actions: template().actions,
+        actionDescriptors: template().actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const expanded = expand(source);
+    const view = inlineView(expanded.view);
+    for (const action of view.actions) {
+      expect(Object.keys(action).sort()).toEqual(['id', 'kind']);
+    }
+    const snapshot = expectOk(
+      validateSnapshot(
+        {
+          protocol: 'iui/1.0',
+          catalog: 'base/1',
+          surfaceId: 'sf_7n2',
+          revision: 1,
+          status: 'open',
+          title: '核对草稿',
+          summary: '请逐项核对。',
+          view,
+          data: expanded.data,
+          actions: expanded.actions,
+        },
+        CAPS,
+      ),
+    );
+    expect(snapshot.actions.map((action) => action.id)).toEqual(['commit']);
+  });
+
+  it('数组字段区分行模板、具体行指针与没有行', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(template()).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: template().schema,
+        uiSchema: {},
+        initial: { amount: '1.00', items: [{ amount: '2.00' }, { amount: '3.00' }] },
+        fieldMeta: [
+          { path: '/items/amount', label: '行金额', writable: 'both' },
+          { path: '/items/0/amount', label: '首行金额', writable: 'user' },
+        ],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: template().actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const view = inlineView(expand(source).view);
+    const items = view.components.find((component) => component.id === 'items');
+    expect(items?.fieldMeta).toEqual([
+      { path: '/items/0/amount', label: '首行金额', writable: 'user' },
+      { path: '/items/1/amount', label: '行金额', writable: 'both' },
+    ]);
+  });
+
+  it('空数组只保留集合路径，不产生行子路径', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(template()).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: template().schema,
+        uiSchema: {},
+        initial: { amount: '1.00', items: [] },
+        fieldMeta: [{ path: '/items/amount', label: '行金额', writable: 'both' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: template().actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const view = inlineView(expand(source).view);
+    const items = view.components.find((component) => component.id === 'items');
+    expect(items?.fieldMeta).toEqual([{ path: '/items', label: '行金额', writable: 'both' }]);
+  });
+
+  it('同一路径既是简单组件又是表单字段时权限一致且不重复', () => {
+    const registry = createSourceRegistry();
+    const rootForm: TemplateDefinition = {
+      id: 'review',
+      version: 3,
+      components: [
+        { id: 'root', type: 'Stack', children: ['amount', 'form', 'commit'] },
+        { id: 'amount', type: 'Choice', bind: '/amount' },
+        {
+          id: 'form',
+          type: 'Form',
+          schema: { type: 'object', properties: { amount: { type: 'string' } } },
+        },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+      actions: [{ id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true }],
+      schema: { type: 'object', properties: { amount: { type: 'string' } } },
+      uiSchema: {},
+    };
+    expect(registry.register(rootForm).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: rootForm.schema,
+        uiSchema: {},
+        initial: { amount: '1.00' },
+        fieldMeta: [{ path: '/amount', label: '金额', writable: 'ai' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: rootForm.actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const view = inlineView(expand(source).view);
+    const amount = view.components.find((component) => component.id === 'amount');
+    const form = view.components.find((component) => component.id === 'form');
+    expect(amount?.writable).toBe('ai');
+    expect(form?.fieldMeta).toEqual([{ path: '/amount', label: '金额', writable: 'ai' }]);
+    expect(aiWritablePaths(view)).toEqual(['/amount']);
+  });
+
+  it('展开后的快照可以保存与还原字段', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(template()).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: template().schema,
+        uiSchema: {},
+        initial: { amount: '1.00', items: [{ amount: '2.00' }] },
+        fieldMeta: [
+          { path: '/amount', label: '金额', writable: 'both' },
+          { path: '/items/amount', label: '行金额', writable: 'both' },
+        ],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: template().actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const expanded = expand(source);
+    const view = inlineView(expanded.view);
+    const snapshot = expectOk(
+      validateSnapshot(
+        {
+          protocol: 'iui/1.0',
+          catalog: 'base/1',
+          surfaceId: 'sf_7n2',
+          revision: 1,
+          status: 'open',
+          title: '核对草稿',
+          summary: '请逐项核对。',
+          view,
+          data: expanded.data,
+          actions: expanded.actions,
+        },
+        CAPS,
+      ),
+    );
+    expect(
+      expectOk(validateChanges([{ op: 'set', path: '/items/0/amount', value: '9.00' }], snapshot)).length,
+    ).toBe(1);
+    expect(
+      expectOk(validateChanges([{ op: 'reset', path: '/amount' }], snapshot)).length,
+    ).toBe(1);
   });
 });
 

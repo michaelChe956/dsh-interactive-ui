@@ -21,6 +21,7 @@ import {
   hasOwn,
   isPlainObject,
   isRestrictedPointer,
+  resolvePointer,
   validateActionDescriptors,
   validateComponentTree,
   validateDataValue,
@@ -120,9 +121,6 @@ interface RegistryState {
 }
 
 const REGISTRY_STATES = new WeakMap<SourceRegistry, RegistryState>();
-
-/** 简单可绑定组件：其写权限直接来自来源的字段元数据。 */
-const SIMPLE_BINDABLE_TYPES = ['Choice', 'TextInput', 'NumberInput', 'DateInput'] as const;
 
 /** 深拷贝：登记表只保存自己的副本，调用方改不动已登记内容。 */
 function deepCopy<T>(value: T): T {
@@ -368,14 +366,96 @@ export function issueSourceRef(
   if (fieldError) {
     return { ok: false, error: fieldError };
   }
-  const templateActionIds = new Set(template.value.actions.map((action) => action.id));
+  const registeredActions = new Map(template.value.actions.map((action) => [action.id, action]));
+  const seenActionIds = new Set<string>();
   for (const action of input.actions) {
-    if (!templateActionIds.has(action.id)) {
+    if (seenActionIds.has(action.id)) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_FIELD',
+          message: `来源动作 ID 重复：${action.id}`,
+          path: '/actions',
+        },
+      };
+    }
+    seenActionIds.add(action.id);
+    const registered = registeredActions.get(action.id);
+    if (!registered) {
       return {
         ok: false,
         error: {
           code: 'INVALID_FIELD',
           message: `来源动作不在已核准的模板内：${action.id}`,
+          path: '/actions',
+        },
+      };
+    }
+    if (registered.kind !== action.kind) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_FIELD',
+          message: `来源动作的类别超出模板登记：${action.id}`,
+          path: '/actions',
+        },
+      };
+    }
+    for (const key of ['read', 'write'] as const) {
+      const allowed = registered[key];
+      const requested = action[key];
+      if (requested === undefined) {
+        continue;
+      }
+      if (allowed === undefined) {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_FIELD',
+            message: `来源动作的 ${key} 超出模板登记：${action.id}`,
+            path: '/actions',
+          },
+        };
+      }
+      for (const pointer of requested) {
+        if (!allowed.includes(pointer)) {
+          return {
+            ok: false,
+            error: {
+              code: 'INVALID_FIELD',
+              message: `来源动作的 ${key} 超出模板登记：${action.id}`,
+              path: '/actions',
+            },
+          };
+        }
+      }
+    }
+  }
+  for (const component of template.value.components) {
+    if (component.actionId === undefined) {
+      continue;
+    }
+    if (!seenActionIds.has(component.actionId)) {
+      return {
+        ok: false,
+        error: {
+          code: 'ACTION_UNAVAILABLE',
+          message: `组件引用的动作不在来源请求内：${component.actionId}`,
+          path: `/components/${component.id}/actionId`,
+        },
+      };
+    }
+  }
+  for (const action of input.actions) {
+    const referenced = template.value.components.some(
+      (component) => component.actionId === action.id,
+    );
+    if (!referenced) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_FIELD',
+          message: `来源动作没有被任何组件引用：${action.id}`,
           path: '/actions',
         },
       };
@@ -477,7 +557,7 @@ export function issueSourceRef(
       initial: deepCopy(input.initial),
       fieldMeta: deepCopy(input.fieldMeta),
       issues: deepCopy(input.issues),
-      actions: deepCopy(input.actions),
+      actions: input.actions.map((action) => projectActionRequest(action)),
       actionDescriptors: deepCopy(input.actionDescriptors),
       components: deepCopy(template.value.components),
       templateFingerprint: templateFingerprintOf(template.value),
@@ -486,6 +566,18 @@ export function issueSourceRef(
     }),
   );
   return { ok: true, value: { ref, expiresAt } };
+}
+
+/** 来源请求只保留标识、类别与读写路径，宿主属性不得进入视图。 */
+function projectActionRequest(action: ActionRequest): ActionRequest {
+  const projected: ActionRequest = { id: action.id, kind: action.kind };
+  if (action.read !== undefined) {
+    projected.read = [...action.read];
+  }
+  if (action.write !== undefined) {
+    projected.write = [...action.write];
+  }
+  return projected;
 }
 
 /** 生成 24 位小写十六进制随机后缀，浏览器与 Node 通用。 */
@@ -633,14 +725,6 @@ export function resolveSource(
  */
 export function expand(source: SourceSnapshot): ExpandedSource {
   const components = source.components.map((component) => ({ ...component }));
-  const simpleByBind = new Map<string, Component>();
-  for (const component of components) {
-    if (SIMPLE_BINDABLE_TYPES.includes(component.type as (typeof SIMPLE_BINDABLE_TYPES)[number])) {
-      if (typeof component.bind === 'string') {
-        simpleByBind.set(component.bind, component);
-      }
-    }
-  }
   for (const component of components) {
     if (component.type !== 'Form') {
       continue;
@@ -652,13 +736,18 @@ export function expand(source: SourceSnapshot): ExpandedSource {
       component.uiSchema = source.uiSchema;
     }
   }
-  for (const field of source.fieldMeta) {
-    const simple = simpleByBind.get(field.path);
-    if (simple) {
-      simple.writable = field.writable;
+  const metaByPath = new Map(source.fieldMeta.map((field) => [field.path, field]));
+  for (const component of components) {
+    if (typeof component.bind !== 'string') {
       continue;
     }
-    for (const path of expandFieldPaths(source.initial, field.path)) {
+    const meta = metaByPath.get(component.bind);
+    if (meta) {
+      component.writable = meta.writable;
+    }
+  }
+  for (const field of source.fieldMeta) {
+    for (const path of resolveFieldPaths(source.initial, field.path)) {
       const form = findFormForPath(components, path);
       if (!form) {
         continue;
@@ -670,17 +759,22 @@ export function expand(source: SourceSnapshot): ExpandedSource {
       if (field.origin !== undefined) {
         metadata.origin = field.origin;
       }
-      form.fieldMeta = [...(form.fieldMeta ?? []), metadata];
+      const existing = form.fieldMeta ?? [];
+      const position = existing.findIndex((entry) => entry.path === path);
+      form.fieldMeta =
+        position >= 0
+          ? existing.map((entry, index) => (index === position ? metadata : entry))
+          : [...existing, metadata];
     }
   }
   const view: InlineView = {
     modes: ['inline', 'fullscreen'],
     root: inferRoot(components) ?? components[0]?.id ?? 'template',
     components,
-    actions: source.actions.map((action) => ({ ...action })),
+    actions: source.actions.map((action) => projectActionRequest(action)),
   };
   const fields = source.fieldMeta.flatMap((field) =>
-    expandFieldPaths(source.initial, field.path).map((path) => {
+    resolveFieldPaths(source.initial, field.path).map((path) => {
       const expanded: { path: string; label: string; group?: string } = { path, label: field.label };
       if (field.group !== undefined) {
         expanded.group = field.group;
@@ -697,44 +791,74 @@ export function expand(source: SourceSnapshot): ExpandedSource {
   };
 }
 
-/** 按数据中的数组行展开字段路径。 */
-function expandFieldPaths(data: unknown, path: string): string[] {
-  const expanded = expandSegments(data, path.slice(1).split('/'), '');
-  return expanded.length > 0 ? expanded : [path];
+/**
+ * 字段路径的三种形态：已是具体路径、行模板、没有行。
+ *
+ * 已是具体路径的原样保留；行模板按实际存在的行生成行子路径；没有行时只保留集合路径。
+ */
+function resolveFieldPaths(data: unknown, path: string): string[] {
+  if (resolvePointer(data, path).found) {
+    return [path];
+  }
+  const expanded = expandTemplatePaths(data, path.slice(1).split('/'), '');
+  if (expanded.paths.length > 0) {
+    return expanded.paths;
+  }
+  if (expanded.expanded) {
+    return [expanded.collectionPath];
+  }
+  return [path];
 }
 
-function expandSegments(data: unknown, segments: string[], prefix: string): string[] {
+interface TemplateExpansion {
+  paths: string[];
+  collectionPath: string;
+  expanded: boolean;
+}
+
+function expandTemplatePaths(
+  data: unknown,
+  segments: string[],
+  prefix: string,
+): TemplateExpansion {
   if (segments.length === 0) {
-    return prefix === '' ? [] : [prefix];
+    return { paths: prefix === '' ? [] : [prefix], collectionPath: prefix, expanded: false };
   }
   const head = segments[0];
   const rest = segments.slice(1);
   if (head === undefined) {
-    return [];
+    return { paths: [], collectionPath: prefix, expanded: false };
   }
   if (Array.isArray(data)) {
     const index = Number(head);
     if (!Number.isInteger(index) || index < 0 || index >= data.length) {
-      return [];
+      return { paths: [], collectionPath: prefix, expanded: false };
     }
-    return expandSegments(data[index], rest, `${prefix}/${head}`);
+    return expandTemplatePaths(data[index], rest, `${prefix}/${head}`);
   }
   if (!isPlainObject(data) || !hasOwn(data, head)) {
-    return [];
+    return { paths: [], collectionPath: prefix, expanded: false };
   }
   const value = data[head];
   const path = `${prefix}/${head}`;
   if (Array.isArray(value)) {
-    if (rest.length === 0 || value.length === 0 || !value.every((item) => isPlainObject(item))) {
-      return [path];
+    if (value.length === 0) {
+      return { paths: [], collectionPath: path, expanded: true };
     }
-    const expanded: string[] = [];
+    if (rest.length === 0 || !value.every((item) => isPlainObject(item))) {
+      return { paths: [path], collectionPath: path, expanded: true };
+    }
+    const paths: string[] = [];
     for (let index = 0; index < value.length; index += 1) {
-      expanded.push(...expandSegments(value[index], rest, `${path}/${index}`));
+      const expanded = expandTemplatePaths(value[index], rest, `${path}/${index}`);
+      if (expanded.paths.length === 0) {
+        return { paths: [], collectionPath: expanded.collectionPath, expanded: true };
+      }
+      paths.push(...expanded.paths);
     }
-    return expanded;
+    return { paths, collectionPath: path, expanded: true };
   }
-  return expandSegments(value, rest, path);
+  return expandTemplatePaths(value, rest, path);
 }
 
 /** 找到能承载该字段路径的表单组件：绑定子树包含该路径的第一个表单。 */
@@ -744,7 +868,7 @@ function findFormForPath(components: Component[], path: string): Component | und
       continue;
     }
     const prefix = typeof component.bind === 'string' ? component.bind : '';
-    if (prefix === '' || path.startsWith(`${prefix}/`)) {
+    if (prefix === '' || path === prefix || path.startsWith(`${prefix}/`)) {
       return component;
     }
   }

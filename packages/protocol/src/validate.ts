@@ -1221,7 +1221,7 @@ function validateComponentPermissions(component: Component, path: string): IUIEr
         return fail('INVALID_FIELD', `字段路径重复：${field.path}`, { path: `${fieldPath}/path` });
       }
       seen.add(field.path);
-      if (prefix !== '' && !field.path.startsWith(`${prefix}/`)) {
+      if (prefix !== '' && field.path !== prefix && !field.path.startsWith(`${prefix}/`)) {
         return fail('INVALID_FIELD', `字段路径越出表单的绑定子树：${field.path}`, {
           path: `${fieldPath}/path`,
         });
