@@ -17,6 +17,7 @@ import {
   type Scope,
   type TemplateRef,
   type View,
+  type Writable,
   COMPONENT_TYPES,
   hasOwn,
   isPlainObject,
@@ -122,6 +123,59 @@ interface RegistryState {
 }
 
 const REGISTRY_STATES = new WeakMap<SourceRegistry, RegistryState>();
+
+/** 简单可绑定组件：其写权限直接来自来源的字段元数据。 */
+const SIMPLE_BINDABLE_TYPES = ['Choice', 'TextInput', 'NumberInput', 'DateInput'] as const;
+
+/** 可声明写权限的组件类型：只有这些组件接受 writable。 */
+function isBindableComponent(type: string): boolean {
+  return type === 'Form' || (SIMPLE_BINDABLE_TYPES as readonly string[]).includes(type);
+}
+
+/**
+ * 收集同一路径的写权限声明。
+ *
+ * 组件声明与来源字段元数据对同一路径必须给出相同权限，否则签发时拒绝。
+ */
+function collectWritableDeclarations(
+  components: Component[],
+  fieldMeta: FieldMeta[],
+  declarations: Map<string, Writable>,
+): IUIError | null {
+  const add = (path: string, writable: Writable, source: string): IUIError | null => {
+    const existing = declarations.get(path);
+    if (existing !== undefined && existing !== writable) {
+      return {
+        code: 'INVALID_FIELD',
+        message: `同一路径的写权限声明冲突：${path}`,
+        path: `${source}${path}`,
+      };
+    }
+    declarations.set(path, writable);
+    return null;
+  };
+  for (const component of components) {
+    if (component.writable !== undefined && typeof component.bind === 'string') {
+      const error = add(component.bind, component.writable, `/components/${component.id}/writable`);
+      if (error) {
+        return error;
+      }
+    }
+    for (const field of component.fieldMeta ?? []) {
+      const error = add(field.path, field.writable, `/components/${component.id}/fieldMeta`);
+      if (error) {
+        return error;
+      }
+    }
+  }
+  for (const field of fieldMeta) {
+    const error = add(field.path, field.writable, '/fieldMeta');
+    if (error) {
+      return error;
+    }
+  }
+  return null;
+}
 
 /** 深拷贝：登记表只保存自己的副本，调用方改不动已登记内容。 */
 function deepCopy<T>(value: T): T {
@@ -370,6 +424,14 @@ export function issueSourceRef(
   const fieldError = validateFieldMeta(input.fieldMeta);
   if (fieldError) {
     return { ok: false, error: fieldError };
+  }
+  const conflict = collectWritableDeclarations(
+    template.value.components,
+    input.fieldMeta,
+    new Map<string, Writable>(),
+  );
+  if (conflict) {
+    return { ok: false, error: conflict };
   }
   const registeredActions = new Map(template.value.actions.map((action) => [action.id, action]));
   const seenActionIds = new Set<string>();
@@ -743,7 +805,7 @@ export function expand(source: SourceSnapshot): ExpandedSource {
   }
   const metaByPath = new Map(source.fieldMeta.map((field) => [field.path, field]));
   for (const component of components) {
-    if (typeof component.bind !== 'string') {
+    if (!isBindableComponent(component.type) || typeof component.bind !== 'string') {
       continue;
     }
     const meta = metaByPath.get(component.bind);
@@ -753,23 +815,21 @@ export function expand(source: SourceSnapshot): ExpandedSource {
   }
   for (const field of source.fieldMeta) {
     for (const path of resolveFieldPaths(source.initial, field.path)) {
-      const form = findFormForPath(components, path);
-      if (!form) {
-        continue;
+      for (const form of findFormsForPath(components, path)) {
+        const metadata: FieldMeta = { path, label: field.label, writable: field.writable };
+        if (field.group !== undefined) {
+          metadata.group = field.group;
+        }
+        if (field.origin !== undefined) {
+          metadata.origin = field.origin;
+        }
+        const existing = form.fieldMeta ?? [];
+        const position = existing.findIndex((entry) => entry.path === path);
+        form.fieldMeta =
+          position >= 0
+            ? existing.map((entry, index) => (index === position ? metadata : entry))
+            : [...existing, metadata];
       }
-      const metadata: FieldMeta = { path, label: field.label, writable: field.writable };
-      if (field.group !== undefined) {
-        metadata.group = field.group;
-      }
-      if (field.origin !== undefined) {
-        metadata.origin = field.origin;
-      }
-      const existing = form.fieldMeta ?? [];
-      const position = existing.findIndex((entry) => entry.path === path);
-      form.fieldMeta =
-        position >= 0
-          ? existing.map((entry, index) => (index === position ? metadata : entry))
-          : [...existing, metadata];
     }
   }
   const view: InlineView = {
@@ -842,7 +902,8 @@ function expandTemplatePaths(
     return expandTemplatePaths(data[index], rest, `${prefix}/${head}`);
   }
   if (!isPlainObject(data) || !hasOwn(data, head)) {
-    return { paths: [], collectionPath: prefix, expanded: false };
+    // 该段在数据里缺失：字段可能合法留空，路径原样保留。
+    return { paths: [`${prefix}/${[head, ...rest].join('/')}`], collectionPath: prefix, expanded: false };
   }
   const value = data[head];
   const path = `${prefix}/${head}`;
@@ -855,9 +916,12 @@ function expandTemplatePaths(
     }
     const paths: string[] = [];
     for (let index = 0; index < value.length; index += 1) {
-      const expanded = expandTemplatePaths(value[index], rest, `${path}/${index}`);
+      const rowPath = `${path}/${index}`;
+      const expanded = expandTemplatePaths(value[index], rest, rowPath);
       if (expanded.paths.length === 0) {
-        return { paths: [], collectionPath: expanded.collectionPath, expanded: true };
+        // 该行缺少可选字段：保留这一行的路径，不影响其他行。
+        paths.push(`${rowPath}/${rest.join('/')}`);
+        continue;
       }
       paths.push(...expanded.paths);
     }
@@ -866,18 +930,15 @@ function expandTemplatePaths(
   return expandTemplatePaths(value, rest, path);
 }
 
-/** 找到能承载该字段路径的表单组件：绑定子树包含该路径的第一个表单。 */
-function findFormForPath(components: Component[], path: string): Component | undefined {
-  for (const component of components) {
+/** 找到能承载该字段路径的表单组件：绑定子树包含该路径的表单。 */
+function findFormsForPath(components: Component[], path: string): Component[] {
+  return components.filter((component) => {
     if (component.type !== 'Form') {
-      continue;
+      return false;
     }
     const prefix = typeof component.bind === 'string' ? component.bind : '';
-    if (prefix === '' || path === prefix || path.startsWith(`${prefix}/`)) {
-      return component;
-    }
-  }
-  return undefined;
+    return prefix === '' || path === prefix || path.startsWith(`${prefix}/`);
+  });
 }
 
 /** 有效动作按来源声明顺序排列。 */

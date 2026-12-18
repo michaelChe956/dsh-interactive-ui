@@ -2701,6 +2701,210 @@ describe('校验器限额、表单规则与变更范围', () => {
   });
 });
 
+describe('同路径写权限、只读投影与数组行保留', () => {
+  const dualFormTemplate = (writable: 'user' | 'ai'): TemplateDefinition => ({
+    id: 'review',
+    version: 3,
+    components: [
+      { id: 'root', type: 'Stack', children: ['left', 'right', 'commit'] },
+      {
+        id: 'left',
+        type: 'Form',
+        fieldMeta: [{ path: '/amount', label: '金额', writable }],
+      },
+      {
+        id: 'right',
+        type: 'Form',
+        fieldMeta: [{ path: '/amount', label: '金额', writable }],
+      },
+      { id: 'commit', type: 'Button', actionId: 'commit' },
+    ],
+    actions: [{ id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true }],
+    schema: { type: 'object', properties: { amount: { type: 'string' } } },
+    uiSchema: {},
+  });
+
+  it('同一路径被多个组件声明时写权限一致', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(dualFormTemplate('user')).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: dualFormTemplate('user').schema,
+        uiSchema: {},
+        initial: { amount: '1.00' },
+        fieldMeta: [{ path: '/amount', label: '金额', writable: 'user' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: dualFormTemplate('user').actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const view = inlineView(expand(source).view);
+    const left = view.components.find((component) => component.id === 'left');
+    const right = view.components.find((component) => component.id === 'right');
+    expect(left?.fieldMeta).toEqual([{ path: '/amount', label: '金额', writable: 'user' }]);
+    expect(right?.fieldMeta).toEqual([{ path: '/amount', label: '金额', writable: 'user' }]);
+    expect(userWritablePaths(view)).toEqual(['/amount']);
+  });
+
+  it('同一路径的写权限声明冲突时签发被拒绝', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(dualFormTemplate('user')).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const error = expectCode(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: dualFormTemplate('user').schema,
+        uiSchema: {},
+        initial: { amount: '1.00' },
+        fieldMeta: [{ path: '/amount', label: '金额', writable: 'ai' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: dualFormTemplate('user').actions,
+        now,
+      }),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toContain('/amount');
+  });
+
+  it('只读展示组件与输入组件共享绑定时展开可组装成快照', () => {
+    const registry = createSourceRegistry();
+    const shared: TemplateDefinition = {
+      id: 'review',
+      version: 3,
+      components: [
+        { id: 'root', type: 'Stack', children: ['text', 'amount', 'commit'] },
+        { id: 'text', type: 'Text', label: '金额', bind: '/amount' },
+        { id: 'amount', type: 'Choice', label: '金额', bind: '/amount' },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+      actions: [{ id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true }],
+      schema: { type: 'object', properties: { amount: { type: 'string' } } },
+      uiSchema: {},
+    };
+    expect(registry.register(shared).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: shared.schema,
+        uiSchema: {},
+        initial: { amount: '1.00' },
+        fieldMeta: [{ path: '/amount', label: '金额', writable: 'none' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: shared.actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const expanded = expand(source);
+    const view = inlineView(expanded.view);
+    const text = view.components.find((component) => component.id === 'text');
+    const amount = view.components.find((component) => component.id === 'amount');
+    expect(text?.writable).toBeUndefined();
+    expect(amount?.writable).toBe('none');
+    const snapshot = expectOk(
+      validateSnapshot(
+        {
+          protocol: 'iui/1.0',
+          catalog: 'base/1',
+          surfaceId: 'sf_7n2',
+          revision: 1,
+          status: 'open',
+          title: '核对草稿',
+          summary: '请逐项核对。',
+          view,
+          data: expanded.data,
+          actions: expanded.actions,
+        },
+        CAPS,
+      ),
+    );
+    expect(snapshot.actions).toHaveLength(1);
+  });
+
+  it('数组中缺值行不影响其他行的字段与权限', () => {
+    const registry = createSourceRegistry();
+    const itemsTemplate: TemplateDefinition = {
+      id: 'review',
+      version: 3,
+      components: [
+        { id: 'root', type: 'Stack', children: ['items', 'commit'] },
+        {
+          id: 'items',
+          type: 'Form',
+          bind: '/items',
+          schema: {
+            type: 'array',
+            items: { type: 'object', properties: { amount: { type: 'string' } } },
+          },
+        },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+      actions: [{ id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true }],
+      schema: { type: 'array', items: { type: 'object', properties: { amount: { type: 'string' } } } },
+      uiSchema: {},
+    };
+    expect(registry.register(itemsTemplate).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: itemsTemplate.schema,
+        uiSchema: {},
+        initial: { items: [{ amount: '1.00' }, {}] },
+        fieldMeta: [{ path: '/items/amount', label: '金额', writable: 'ai' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: itemsTemplate.actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const expanded = expand(source);
+    const view = inlineView(expanded.view);
+    const items = view.components.find((component) => component.id === 'items');
+    expect(items?.fieldMeta).toEqual([
+      { path: '/items/0/amount', label: '金额', writable: 'ai' },
+      { path: '/items/1/amount', label: '金额', writable: 'ai' },
+    ]);
+    expect(aiWritablePaths(view)).toEqual(['/items/0/amount', '/items/1/amount']);
+    const snapshot = expectOk(
+      validateSnapshot(
+        {
+          protocol: 'iui/1.0',
+          catalog: 'base/1',
+          surfaceId: 'sf_7n2',
+          revision: 1,
+          status: 'open',
+          title: '核对草稿',
+          summary: '请逐项核对。',
+          view,
+          data: expanded.data,
+          actions: expanded.actions,
+        },
+        CAPS,
+      ),
+    );
+    expect(
+      expectOk(validateChanges([{ op: 'set', path: '/items/1/amount', value: '2.00' }], snapshot)).length,
+    ).toBe(1);
+  });
+});
+
 describe('包入口与同构性', () => {
   it('纯函数 SHA-256 与平台实现一致', () => {
     expect(sha256Hex('abc')).toBe(
