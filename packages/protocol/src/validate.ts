@@ -2215,6 +2215,14 @@ function validatePresentIntent(
         };
       }
     }
+    for (const key of Object.keys(view)) {
+      if (key !== 'modes' && key !== 'template') {
+        return {
+          ok: false,
+          error: fail('INVALID_FIELD', `模板视图只允许 modes 与 template：${key}`, { path: `/view/${key}` }),
+        };
+      }
+    }
     if (raw.data !== undefined) {
       return { ok: false, error: fail('INVALID_FIELD', '模板模式不允许内联数据', { path: '/data' }) };
     }

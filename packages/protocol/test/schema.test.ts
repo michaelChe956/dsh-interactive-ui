@@ -1946,6 +1946,69 @@ describe('发布 Schema 与校验器一致', () => {
       expect(schemaAccepted, `${testCase.name}（Schema）`).toBe(testCase.accepted);
       expect(validatorAccepted, `${testCase.name}（校验器）`).toBe(testCase.accepted);
     }
+
+    const snapshotView = {
+      modes: ['inline'],
+      root: 'main',
+      components: [{ id: 'main', type: 'Stack', children: [] }],
+      actions: [],
+    };
+    const validSnapshot = {
+      protocol: 'iui/1.0',
+      catalog: 'base/1',
+      surfaceId: 'sf_7n2',
+      revision: 1,
+      status: 'open',
+      title: '标题',
+      summary: '摘要',
+      view: snapshotView,
+      data: { period: '7d' },
+      actions: [],
+    };
+    const manyComponents = Array.from({ length: 513 }, (_, index) => ({
+      id: `c${index}`,
+      type: 'Text',
+    }));
+    const manyActions = Array.from({ length: 33 }, (_, index) => ({
+      id: `a${index}`,
+      kind: 'local',
+    }));
+    const snapshotCases: { name: string; snapshot: Record<string, unknown>; accepted: boolean }[] = [
+      { name: '合法快照', snapshot: validSnapshot, accepted: true },
+      { name: '快照的数据不是对象', snapshot: { ...validSnapshot, data: [] }, accepted: false },
+      {
+        name: '快照版本超出安全整数',
+        snapshot: { ...validSnapshot, revision: 9007199254740992 },
+        accepted: false,
+      },
+      {
+        name: '快照组件超限',
+        snapshot: { ...validSnapshot, view: { ...snapshotView, components: manyComponents } },
+        accepted: false,
+      },
+      {
+        name: '快照动作超限',
+        snapshot: { ...validSnapshot, view: { ...snapshotView, actions: manyActions } },
+        accepted: false,
+      },
+    ];
+    for (const testCase of snapshotCases) {
+      const schemaAccepted = validate(testCase.snapshot) === true;
+      const validatorAccepted = validateSnapshot(testCase.snapshot, CAPS).ok;
+      expect(schemaAccepted, `${testCase.name}（Schema）`).toBe(testCase.accepted);
+      expect(validatorAccepted, `${testCase.name}（校验器）`).toBe(testCase.accepted);
+    }
+  });
+
+  it('模板视图只允许模式与模板引用', () => {
+    const intent = {
+      kind: 'present',
+      title: '标题',
+      summary: '摘要',
+      view: { modes: ['inline'], template: 'review@3', extra: true },
+      sourceRef: 'src_a9f',
+    };
+    expectCode(validateIntent(intent, CAPS), 'INVALID_FIELD');
   });
 });
 

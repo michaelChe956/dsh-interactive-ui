@@ -134,6 +134,18 @@
       }
     },
     {
+      "name": "数字表单字段保留零值",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"count\",\"go\"]},{\"id\":\"count\",\"type\":\"NumberInput\",\"label\":\"数量\",\"bind\":\"/count\"},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\"}]},\"data\":{\"count\":5},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/count\",\"value\":0}]",
+      "expected": {
+        "ok": true,
+        "next": "{\"count\":0}",
+        "touched": [
+          "/count"
+        ]
+      }
+    },
+    {
       "name": "布尔表单字段保留假值",
       "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\",\"go\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"}}}},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\"}]},\"data\":{\"form\":{\"enabled\":true}},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
       "changes": "[{\"op\":\"set\",\"path\":\"/form/enabled\",\"value\":false}]",
