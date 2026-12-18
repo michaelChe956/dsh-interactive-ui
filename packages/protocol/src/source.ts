@@ -143,17 +143,17 @@ interface FormOwner {
   records: Map<string, FormFieldRecord>;
 }
 
-/** 一条来源元数据落实到的具体地址。 */
+/** 一条来源元数据落实到的具体地址，以及接收它的表单。 */
 interface SourceTarget extends ConcretedPath {
   meta: FieldMeta;
+  /** 确实声明了来源行模板底层字段、应接收这条展示元数据的表单。 */
+  receivers: FormOwner[];
 }
 
 /** 一个具体地址上的所有权与合并中的写权限。 */
 interface PathPlan {
   /** 实际声明该地址的表单。 */
   forms: FormOwner[];
-  /** 其中确实声明了来源行模板底层字段、应接收展示元数据的表单。 */
-  receivers: FormOwner[];
   /** 映射到该地址的来源记录，按来源声明顺序。 */
   source: SourceTarget[];
   /** 来源独有字段唯一最深的继承表单；没有或归属不明时为空。 */
@@ -177,18 +177,31 @@ interface SourceProjection {
   fields: { path: string; label: string; group?: string }[];
 }
 
-/** 沿模板段在 Schema 里定位节点：数组取 items，对象取 properties。 */
+/**
+ * 沿模板段在 Schema 里定位节点，按节点类型分派：数组节点进入 items，段是规范下标才消费，
+ * 否则视作省略的行号；对象节点只读自有属性。数字键只在数组节点当行号。
+ */
 function schemaNodeAt(schema: unknown, segments: string[]): unknown {
   let node = schema;
-  for (const segment of segments) {
-    if (!isPlainObject(node)) {
+  let index = 0;
+  while (index < segments.length) {
+    const segment = segments[index];
+    if (!isPlainObject(node) || segment === undefined) {
       return undefined;
     }
-    node = isArrayIndex(segment)
-      ? node.items
-      : isPlainObject(node.properties)
-        ? node.properties[segment]
-        : undefined;
+    if (node.type === 'array' || (node.type === undefined && isPlainObject(node.items))) {
+      node = node.items;
+      if (isArrayIndex(segment)) {
+        index += 1;
+      }
+      continue;
+    }
+    const properties = node.properties;
+    if (!isPlainObject(properties) || !hasOwn(properties, segment)) {
+      return undefined;
+    }
+    node = properties[segment];
+    index += 1;
   }
   return node;
 }
@@ -256,6 +269,12 @@ function upsertFieldMeta(form: Component, path: string, display: FieldMeta): voi
       : [...existing, display];
 }
 
+/** 展示元数据：同地址有多个来源候选时取精确条目，其他按首个来源声明。 */
+function displayOf(candidates: SourceTarget[], path: string): FieldMeta | undefined {
+  const chosen = candidates.find((target) => target.path === target.meta.path) ?? candidates[0];
+  return chosen === undefined ? undefined : { ...chosen.meta, path };
+}
+
 /**
  * 来源投影的私有构建步骤：继承、具体化、表单归属与权限合并只在这里做一次。
  *
@@ -300,7 +319,7 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
       };
     }
     for (const entry of concreted.value) {
-      targets.push({ ...entry, meta });
+      targets.push({ ...entry, meta, receivers: [] });
     }
   }
 
@@ -309,7 +328,7 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
   const planAt = (path: string): PathPlan => {
     let plan = plans.get(path);
     if (plan === undefined) {
-      plan = { forms: [], receivers: [], source: [], fallback: undefined, writable: undefined };
+      plan = { forms: [], source: [], fallback: undefined, writable: undefined };
       plans.set(path, plan);
     }
     return plan;
@@ -363,8 +382,8 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
         (!target.collection ||
           record.kind === 'field' ||
           isPlainObject(schemaNodeAt(record.itemsSchema, target.rest)));
-      if (declared && !plan.receivers.includes(owner)) {
-        plan.receivers.push(owner);
+      if (declared) {
+        target.receivers.push(owner);
       }
     }
     if (plan.forms.length === 0 && inputsAt(target.path).length === 0 && plan.fallback === undefined) {
@@ -421,26 +440,32 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
         component.writable = plan.writable;
       }
     }
-    // 展示元数据：同地址有多个来源候选时取精确条目，其他按首个来源声明。
-    const chosen = plan.source.find((target) => target.path === target.meta.path) ?? plan.source[0];
-    const display = chosen === undefined ? undefined : { ...chosen.meta, path };
+    // 每张表单只在自己的接收记录里选展示元数据，不拿别的栏目的来源文字。
     for (const owner of plan.forms) {
-      const record = owner.records.get(path);
-      if (display !== undefined && plan.receivers.includes(owner)) {
+      const display = displayOf(
+        plan.source.filter((target) => target.receivers.includes(owner)),
+        path,
+      );
+      if (display !== undefined) {
         upsertFieldMeta(owner.component, path, display);
         continue;
       }
       // 没有来源展示信息时，只有显式权限与表单自己的不同才覆盖；默认授权不物化。
+      const record = owner.records.get(path);
       const own = record?.meta?.writable ?? owner.component.writable;
-      if (display === undefined && plan.writable !== undefined && own !== plan.writable) {
+      if (plan.source.length === 0 && plan.writable !== undefined && own !== plan.writable) {
         upsertFieldMeta(owner.component, path, {
           ...(record?.meta ?? { path, label: path }),
           writable: plan.writable,
         });
       }
     }
-    if (display !== undefined && plan.fallback !== undefined) {
-      upsertFieldMeta(plan.fallback.component, path, display);
+    // 来源独有字段没有所有者：兜底表单在全部来源记录里取精确条目，否则首条。
+    if (plan.fallback !== undefined) {
+      const display = displayOf(plan.source, path);
+      if (display !== undefined) {
+        upsertFieldMeta(plan.fallback.component, path, display);
+      }
     }
   }
   return { ok: true, value: { components, fields } };

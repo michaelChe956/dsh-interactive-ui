@@ -3747,6 +3747,123 @@ describe('声明索引回归', () => {
     });
   });
 
+  describe('R401 空集合的来源元数据按表单路由', () => {
+    /** 两张同绑 /orders 的表单，明细行 Schema 各自只声明给定栏目。 */
+    function ordersForms(aLeaves: string[], bLeaves: string[]): TemplateDefinition {
+      const ordersSchema = (leaves: string[]): Record<string, unknown> => ({
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: Object.fromEntries(leaves.map((leaf) => [leaf, { type: 'string' }])),
+              },
+            },
+          },
+        },
+      });
+      return templateOf([
+        { id: 'a', type: 'Form', bind: '/orders', schema: ordersSchema(aLeaves) },
+        { id: 'b', type: 'Form', bind: '/orders', schema: ordersSchema(bLeaves) },
+      ]);
+    }
+    const amount = field('/orders/items/amount', 'ai', '金额');
+    const tax = field('/orders/items/tax', 'ai', '税额');
+    const metaOf = (view: InlineView, id: string): FieldMeta[] | undefined =>
+      view.components.find((component) => component.id === id)?.fieldMeta;
+
+    it('U1 同绑定的两张表单各取自己栏目的空集合来源元数据', () => {
+      const expanded = sourceFixture(ordersForms(['amount'], ['tax'])).expand({ orders: [{ items: [] }] }, [amount, tax]);
+      const view = inlineView(expanded.view);
+      expect(metaOf(view, 'a')).toEqual([{ path: '/orders/0/items', label: '金额', writable: 'ai' }]);
+      expect(metaOf(view, 'b')).toEqual([{ path: '/orders/0/items', label: '税额', writable: 'ai' }]);
+      expect(expanded.fields).toEqual([
+        { path: '/orders/0/items', label: '金额' },
+        { path: '/orders/0/items', label: '税额' },
+      ]);
+      expect(aiWritablePaths(view)).toEqual(['/orders/0/items']);
+      expect(userWritablePaths(view)).toEqual([]);
+    });
+
+    it('U2 一张表单声明两个栏目时取来源首条，另一张仍取自己的栏目', () => {
+      const expanded = sourceFixture(ordersForms(['amount', 'tax'], ['tax'])).expand(
+        { orders: [{ items: [] }] },
+        [amount, tax],
+      );
+      const view = inlineView(expanded.view);
+      expect(metaOf(view, 'a')).toEqual([{ path: '/orders/0/items', label: '金额', writable: 'ai' }]);
+      expect(metaOf(view, 'b')).toEqual([{ path: '/orders/0/items', label: '税额', writable: 'ai' }]);
+      expect(aiWritablePaths(view)).toEqual(['/orders/0/items']);
+    });
+  });
+
+  describe('R402 谱系查询按 Schema 节点类型分派', () => {
+    /** 行 Schema：lines 为数组，行对象的属性名由 rowKey 给定。 */
+    function linesSchema(rowKey: string): Record<string, unknown> {
+      return {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            lines: { type: 'array', items: { type: 'object', properties: { [rowKey]: { type: 'string' } } } },
+          },
+        },
+      };
+    }
+
+    it('U3 外层为空时穿过内层数组识别栏目，集合地址取得表单元数据', () => {
+      const definition = templateOf(
+        [{ id: 'orders', type: 'Form', bind: '/orders', schema: ORDERS_SCHEMA }],
+        ORDERS_SCHEMA,
+      );
+      const expanded = sourceFixture(definition).expand({ orders: [] }, [field('/orders/items/amount', 'ai', '金额')]);
+      expect(expanded.fields).toEqual([{ path: '/orders', label: '金额' }]);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'orders')?.fieldMeta).toEqual([
+        { path: '/orders', label: '金额', writable: 'ai' },
+      ]);
+      expect(aiWritablePaths(view)).toEqual(['/orders']);
+      expect(userWritablePaths(view)).toEqual([]);
+      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded, { protected: ['/orders'] }), CAPS));
+      setOk(snapshot, '/orders', [{ items: [{ amount: '1.00' }] }]);
+      resetRejected(snapshot, '/orders/items/amount');
+    });
+
+    it('U4 数字键是行对象的属性名时，缺值集合按行 Schema 锚定', () => {
+      const schema = linesSchema('2024');
+      const definition = templateOf([{ id: 'orders', type: 'Form', bind: '/orders', schema }], schema);
+      const expanded = sourceFixture(definition).expand(
+        { orders: [{ lines: null }] },
+        [field('/orders/lines/2024', 'ai', '年度')],
+      );
+      expect(expanded.fields).toEqual([{ path: '/orders/0/lines', label: '年度' }]);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'orders')?.fieldMeta).toEqual([
+        { path: '/orders/0/lines', label: '年度', writable: 'ai' },
+      ]);
+      expect(aiWritablePaths(view)).toEqual(['/orders/0/lines']);
+      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded, { protected: ['/orders/0/lines'] }), CAPS));
+      setOk(snapshot, '/orders/0/lines', [{ '2024': '2024' }]);
+    });
+
+    it('U5 护栏：行 Schema 未声明该数字键时不锚定，表单拿不到来源元数据', () => {
+      const schema = linesSchema('year');
+      const definition = templateOf([{ id: 'orders', type: 'Form', bind: '/orders', schema }], schema);
+      const expanded = sourceFixture(definition).expand(
+        { orders: [{ lines: null }] },
+        [field('/orders/lines/2024', 'ai', '年度')],
+      );
+      expect(expanded.fields).toEqual([{ path: '/orders/0/lines/2024', label: '年度' }]);
+      const view = inlineView(expanded.view);
+      expect(view.components.find((component) => component.id === 'orders')?.fieldMeta).toBeUndefined();
+      expect(aiWritablePaths(view)).toEqual([]);
+      expect(userWritablePaths(view)).toEqual([]);
+    });
+  });
+
   describe('行模板落实到具体地址', () => {
     it('对象字段缺值时保留完整地址，可按 Schema 写回', () => {
       const definition = templateOf([formComponent('form', { type: 'object', properties: { amount: { type: 'string' } } })]);
