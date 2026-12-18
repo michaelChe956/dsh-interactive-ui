@@ -1387,19 +1387,35 @@ export function collectFormFields(
 }
 
 /**
- * 地址里的行号是否已对当前数据不成立：真实数组上的下标越界，或数组为空。
- * 容器缺失、为 null 或是标量时，只有 schemas 里有 Schema 把那个容器声明为数组才按行号判定；
- * 声明为对象或无法确定时保守认为地址仍成立，缺值对象里的数字属性名不是行号。
+ * 表单 Schema 在绝对地址上声明的容器类型。多张表单的说法不一致时取保守的对象；确定不了为空。
+ */
+function declaredContainer(schemas: readonly Component[], path: string): 'array' | 'object' | undefined {
+  let kind: 'array' | 'object' | undefined;
+  for (const form of schemas) {
+    const node = schemaNodeAtAddress(form, path);
+    if (!isPlainObject(node)) {
+      continue;
+    }
+    if (isPlainObject(node.properties)) {
+      return 'object';
+    }
+    if (isCollectionNode(node)) {
+      kind = 'array';
+    }
+  }
+  return kind;
+}
+
+/**
+ * 地址里的行号是否已对当前数据不成立。逐段走完整条路径：当前数据里有容器就按实际类型走，
+ * 没有（缺失、null 或标量）就按 schemas 里表单 Schema 在该路径的声明走，声明也确定不了就保守
+ * 认为地址仍成立。只有某一段是数组上的行号、且下标越界或数组为空（含容器缺失但声明为数组）
+ * 时才算过期；对象的数字属性名不是行号，照常前进。
  */
 function isStaleRowAddress(data: unknown, path: string, schemas: readonly Component[]): boolean {
   let current = data;
   let container = '';
-  const segments = path.slice(1).split('/');
-  for (let index = 0; index < segments.length; index += 1) {
-    const segment = segments[index];
-    if (segment === undefined) {
-      return false;
-    }
+  for (const segment of path.slice(1).split('/')) {
     if (Array.isArray(current)) {
       if (!isArrayIndex(segment)) {
         return false;
@@ -1409,20 +1425,16 @@ function isStaleRowAddress(data: unknown, path: string, schemas: readonly Compon
         return true;
       }
       current = current[row];
-      container = `${container}/${segment}`;
-      continue;
-    }
-    if (!isPlainObject(current) || !hasOwn(current, segment)) {
-      // 容器在这里断开：剩余段里第一个下标只有在它所在的容器被声明为数组时才是行号。
-      const rest = segments.slice(index);
-      const rowIndex = rest.findIndex(isArrayIndex);
-      if (rowIndex < 0) {
-        return false;
+    } else if (isPlainObject(current)) {
+      current = hasOwn(current, segment) ? current[segment] : undefined;
+    } else {
+      const declared = declaredContainer(schemas, container);
+      if (declared === 'object') {
+        current = undefined;
+      } else {
+        return declared === 'array' && isArrayIndex(segment);
       }
-      const arrayPath = container + rest.slice(0, rowIndex).map((part) => `/${part}`).join('');
-      return schemas.some((form) => isCollectionNode(schemaNodeAtAddress(form, arrayPath)));
     }
-    current = current[segment];
     container = `${container}/${segment}`;
   }
   return false;
@@ -2032,9 +2044,10 @@ function normalizeFieldMeta(
   const writableAt = new Map(declarations.fields.map((field) => [field.path, field.writable]));
   const components = view.components.map((component) => {
     const records = formRecords.get(component.id);
-    if (records === undefined || records.length === 0) {
+    if (records === undefined) {
       return component;
     }
+    // 记录为空也要走归一化：表单的字段全部过期时，输出视图不能带着旧的元数据。
     const current = component.fieldMeta ?? [];
     const entries = new Map(current.map((meta) => [meta.path, meta]));
     const visible = new Set(

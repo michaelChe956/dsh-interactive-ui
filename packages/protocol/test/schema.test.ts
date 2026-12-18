@@ -4187,6 +4187,98 @@ describe('声明索引回归', () => {
       expect(snapshot.protected).toEqual(['/form/summary/2024']);
       resetOk(snapshot, '/form/summary/2024');
     });
+
+    it('复合路径走完才判定：数字属性照常前进，其后声明的数组行号越界才过期', () => {
+      const schema = {
+        type: 'object',
+        properties: {
+          summary: {
+            type: 'object',
+            properties: {
+              '2024': {
+                type: 'object',
+                properties: {
+                  lines: { type: 'array', items: { type: 'object', properties: { amount: { type: 'string' } } } },
+                  total: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+      };
+      const path = '/form/summary/2024/lines/0/amount';
+      const total = '/form/summary/2024/total';
+      const form = formComponent('form', schema, [field(path, 'ai')]);
+      // 数据缺少 summary：lines 是声明的数组却没有行，行号 0 越界，保护与条目都过期；
+      // 同一条路径上的数字对象属性只是缺值字段，保护保留。
+      const missing = expectOk(
+        validateSnapshot(snapshotRaw(stackView([form]), { form: {} }, { protected: [path, total] }), CAPS),
+      );
+      expect(missing.protected).toEqual([total]);
+      expect(aiWritablePaths(missing.view)).toEqual([]);
+      resetRejected(missing, path);
+      resetOk(missing, total);
+      // 数据里 lines 实际有一行：保护与条目都保留。
+      const present = expectOk(
+        validateSnapshot(
+          snapshotRaw(stackView([form]), { form: { summary: { '2024': { lines: [{ amount: '1' }] } } } }, { protected: [path] }),
+          CAPS,
+        ),
+      );
+      expect(present.protected).toEqual([path]);
+      expect(aiWritablePaths(present.view)).toEqual([path]);
+      resetOk(present, path);
+    });
+  });
+
+  describe('F03 记录清空后同样归一化', () => {
+    /** 用上一份校验结果里的视图配新数据再做一次快照校验，仍经 JSON 序列化。 */
+    const revalidate = (previous: SurfaceSnapshot, items: unknown[]): SurfaceSnapshot =>
+      expectOk(
+        validateSnapshot(
+          JSON.parse(JSON.stringify(snapshotRaw(previous.view, { items }, { actions: previous.actions }))),
+          CAPS,
+        ),
+      );
+    const metaOf = (snapshot: SurfaceSnapshot): FieldMeta[] | undefined =>
+      inlineView(snapshot.view).components.find((component) => component.id === 'items')?.fieldMeta;
+
+    it('无 Schema 表单的显式行条目在数组清空后移出输出视图，清单与变更判定一致', () => {
+      const first = expectOk(
+        validateSnapshot(
+          snapshotRaw(
+            stackView([{ id: 'items', type: 'Form', bind: '/items', fieldMeta: [field('/items/0/amount', 'ai')] }]),
+            { items: [{ amount: '1' }] },
+          ),
+          CAPS,
+        ),
+      );
+      expect(aiWritablePaths(first.view)).toEqual(['/items/0/amount']);
+      setOk(first, '/items', []);
+      const cleared = revalidate(first, []);
+      expect(metaOf(cleared)).toEqual([]);
+      expect(aiWritablePaths(cleared.view)).toEqual([]);
+      expect(userWritablePaths(cleared.view)).toEqual([]);
+      setRejected(cleared, '/items/0/amount', '9');
+      resetRejected(cleared, '/items/0/amount');
+    });
+
+    it('带行 Schema 的表单清空后只剩集合条目，清单为空', () => {
+      const definition = templateOf([
+        { id: 'items', type: 'Form', bind: '/items', schema: ITEMS_SCHEMA, writable: 'both' },
+      ]);
+      const expanded = sourceFixture(definition).expand({ items: [] }, []);
+      const empty = expectOk(validateSnapshot(roundTripped(expanded), CAPS));
+      setOk(empty, '/items', [{ amount: '1' }]);
+      const filled = revalidate(empty, [{ amount: '1' }]);
+      expect(aiWritablePaths(filled.view)).toEqual(['/items/0/amount']);
+      setOk(filled, '/items', []);
+      const cleared = revalidate(filled, []);
+      expect(metaOf(cleared)).toEqual([materialized('/items', 'both')]);
+      expect(aiWritablePaths(cleared.view)).toEqual([]);
+      expect(userWritablePaths(cleared.view)).toEqual([]);
+      resetRejected(cleared, '/items/0/amount');
+    });
   });
 
   describe('R502 Schema 属性名必须能一对一映射为受限指针段', () => {
