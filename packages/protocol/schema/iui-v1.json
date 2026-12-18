@@ -1,0 +1,291 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dsh.example/iui/iui-v1.json",
+  "title": "IUI/1 受限协议",
+  "description": "通用交互消息插件的受限协议发布物：模型意图、组件目录、动作、数据值与限额常量。与 packages/protocol 的校验器同版发布，Go 侧消费同一份文件。",
+  "$defs": {
+    "limitConstants": {
+      "type": "object",
+      "description": "限额常量；宿主只能收紧，不得放宽。",
+      "properties": {
+        "inlineBytes": { "maximum": 65536 },
+        "expandedBytes": { "maximum": 2097152 },
+        "nodes": { "maximum": 512 },
+        "fields": { "maximum": 500 },
+        "depth": { "maximum": 12 },
+        "actions": { "maximum": 32 },
+        "rowsPerPage": { "maximum": 100 }
+      },
+      "required": [
+        "inlineBytes",
+        "expandedBytes",
+        "nodes",
+        "fields",
+        "depth",
+        "actions",
+        "rowsPerPage"
+      ],
+      "additionalProperties": false
+    },
+    "pointer": {
+      "type": "string",
+      "description": "受限 JSON Pointer：以 / 开头，段内不含 ~ 与 /，不含空段与原型链字段。",
+      "pattern": "^/[^/~]+(/[^/~]+)*$"
+    },
+    "dataValue": {
+      "description": "数据值：字符串、布尔、有限数值、null、普通对象与数组。",
+      "anyOf": [
+        { "type": "string" },
+        { "type": "boolean" },
+        { "type": "number" },
+        { "type": "null" },
+        { "type": "array", "items": { "$ref": "#/$defs/dataValue" } },
+        {
+          "type": "object",
+          "propertyNames": { "not": { "enum": ["__proto__", "constructor", "prototype"] } },
+          "additionalProperties": { "$ref": "#/$defs/dataValue" }
+        }
+      ]
+    },
+    "fieldMeta": {
+      "type": "object",
+      "required": ["path", "label", "writable"],
+      "properties": {
+        "path": { "$ref": "#/$defs/pointer" },
+        "label": { "type": "string", "minLength": 1 },
+        "group": { "type": "string" },
+        "origin": { "type": "string" },
+        "writable": { "enum": ["none", "user", "ai", "both"] }
+      },
+      "additionalProperties": false
+    },
+    "component": {
+      "type": "object",
+      "required": ["id", "type"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": {
+          "enum": [
+            "Stack",
+            "Grid",
+            "Group",
+            "Tabs",
+            "Divider",
+            "Text",
+            "Badge",
+            "Alert",
+            "Metric",
+            "Table",
+            "Chart",
+            "Choice",
+            "TextInput",
+            "NumberInput",
+            "DateInput",
+            "Form",
+            "FileList",
+            "FileUpload",
+            "Issues",
+            "ActionBar",
+            "Button",
+            "Receipt"
+          ]
+        },
+        "children": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "label": { "type": "string" },
+        "bind": { "$ref": "#/$defs/pointer" },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["value", "label"],
+            "properties": {
+              "value": { "type": "string" },
+              "label": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "actionId": { "type": "string", "minLength": 1 },
+        "writable": { "enum": ["none", "user", "ai", "both"] },
+        "fieldMeta": { "type": "array", "items": { "$ref": "#/$defs/fieldMeta" } }
+      }
+    },
+    "actionRequest": {
+      "type": "object",
+      "description": "模型可申请的最小动作；宿主属性 prepare、executable、terminal 不得出现在模型描述里。",
+      "required": ["id", "kind"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["local", "agent", "tool"] },
+        "read": { "type": "array", "items": { "$ref": "#/$defs/pointer" } },
+        "write": { "type": "array", "items": { "$ref": "#/$defs/pointer" } }
+      },
+      "additionalProperties": false
+    },
+    "actionDescriptor": {
+      "type": "object",
+      "required": ["id", "kind", "prepare", "executable", "terminal"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["local", "agent", "tool"] },
+        "read": { "type": "array", "items": { "$ref": "#/$defs/pointer" } },
+        "write": { "type": "array", "items": { "$ref": "#/$defs/pointer" } },
+        "prepare": { "enum": ["required", "none"] },
+        "executable": { "type": "boolean" },
+        "terminal": { "type": "boolean" },
+        "label": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "view": {
+      "type": "object",
+      "description": "视图；内联与模板互斥。",
+      "required": ["modes"],
+      "properties": {
+        "modes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "enum": ["inline", "fullscreen"] }
+        },
+        "root": { "type": "string", "minLength": 1 },
+        "components": { "type": "array", "items": { "$ref": "#/$defs/component" } },
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/actionRequest" } },
+        "template": { "type": "string", "minLength": 1 }
+      },
+      "oneOf": [
+        {
+          "required": ["root", "components", "actions"],
+          "not": { "required": ["template"] }
+        },
+        {
+          "required": ["template"],
+          "not": { "required": ["root", "components", "actions"] }
+        }
+      ]
+    },
+    "change": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": { "enum": ["set", "reset", "resetAll"] },
+        "path": { "$ref": "#/$defs/pointer" },
+        "value": { "$ref": "#/$defs/dataValue" }
+      },
+      "additionalProperties": false
+    },
+    "issue": {
+      "type": "object",
+      "required": ["severity", "message"],
+      "properties": {
+        "path": { "type": "string" },
+        "severity": { "enum": ["error", "warning", "info"] },
+        "message": { "type": "string", "minLength": 1 },
+        "ruleVersion": { "type": "string" },
+        "source": { "enum": ["schema", "provider"] }
+      },
+      "additionalProperties": false
+    },
+    "confirmation": {
+      "type": "object",
+      "description": "提交前的确认凭据；无需确认时引用与到期时间为 null。",
+      "required": [
+        "actionId",
+        "revision",
+        "summary",
+        "issues",
+        "warnings",
+        "confirmationRef",
+        "confirmationExpiresAt"
+      ],
+      "properties": {
+        "actionId": { "type": "string", "minLength": 1 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "summary": { "type": "string" },
+        "issues": { "type": "array", "items": { "$ref": "#/$defs/issue" } },
+        "warnings": { "type": "array", "items": { "$ref": "#/$defs/issue" } },
+        "confirmationRef": { "type": ["string", "null"] },
+        "confirmationExpiresAt": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "intent": {
+      "type": "object",
+      "description": "模型侧工具意图；kind 区分展示、更新与关闭。",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["present", "update", "close"] },
+        "title": { "type": "string", "maxLength": 120 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "view": { "$ref": "#/$defs/view" },
+        "data": { "$ref": "#/$defs/dataValue" },
+        "sourceRef": { "type": "string", "minLength": 1 },
+        "surfaceId": { "type": "string", "minLength": 1 },
+        "baseRevision": { "type": "integer", "minimum": 0 },
+        "changes": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/change" } },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "present" } }, "required": ["kind"] },
+          "then": { "required": ["title", "summary", "view"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "update" } }, "required": ["kind"] },
+          "then": { "required": ["surfaceId", "baseRevision", "changes"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "close" } }, "required": ["kind"] },
+          "then": { "required": ["surfaceId", "baseRevision", "reason"] }
+        }
+      ]
+    },
+    "snapshot": {
+      "type": "object",
+      "description": "宿主展开后的公开快照。",
+      "required": [
+        "protocol",
+        "catalog",
+        "surfaceId",
+        "revision",
+        "status",
+        "title",
+        "summary",
+        "view",
+        "data",
+        "actions"
+      ],
+      "properties": {
+        "protocol": { "const": "iui/1.0" },
+        "catalog": { "const": "base/1" },
+        "surfaceId": { "type": "string", "minLength": 1 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "status": {
+          "enum": [
+            "open",
+            "submitting",
+            "uncertain",
+            "submitted",
+            "partial",
+            "closed",
+            "expired"
+          ]
+        },
+        "title": { "type": "string", "maxLength": 120 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "view": { "$ref": "#/$defs/view" },
+        "data": { "$ref": "#/$defs/dataValue" },
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/actionDescriptor" } },
+        "protected": { "type": "array", "items": { "$ref": "#/$defs/pointer" } },
+        "origin": {
+          "type": "object",
+          "properties": {
+            "templateFingerprint": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "sourceVersion": { "type": "string", "minLength": 1, "maxLength": 128 }
+          },
+          "additionalProperties": false
+        },
+        "dropped": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

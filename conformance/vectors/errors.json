@@ -1,0 +1,139 @@
+{
+  "codes": {
+    "UNSUPPORTED_VERSION": {
+      "retryable": false,
+      "terminal": false,
+      "description": "协议主版本或目录版本不受支持"
+    },
+    "LIMIT_EXCEEDED": {
+      "retryable": false,
+      "terminal": false,
+      "description": "组件、字段、深度、动作或字节数超过上限"
+    },
+    "SOURCE_UNAVAILABLE": {
+      "retryable": true,
+      "terminal": false,
+      "description": "模板来源引用不存在、已过期或范围不匹配"
+    },
+    "INVALID_FIELD": {
+      "retryable": false,
+      "terminal": false,
+      "description": "字段结构、路径、类型或引用不合法"
+    },
+    "VALIDATION_BLOCKED": {
+      "retryable": false,
+      "terminal": false,
+      "description": "业务校验存在阻断项"
+    },
+    "ACCESS_DENIED": {
+      "retryable": false,
+      "terminal": true,
+      "description": "当前主体无权访问该卡片或操作"
+    },
+    "SURFACE_EXPIRED": {
+      "retryable": false,
+      "terminal": true,
+      "description": "卡片已关闭或到期"
+    },
+    "REVISION_CONFLICT": {
+      "retryable": true,
+      "terminal": false,
+      "description": "卡片版本落后，需刷新后重试"
+    },
+    "CONFIRMATION_STALE": {
+      "retryable": true,
+      "terminal": false,
+      "description": "确认引用缺失、过期或已被取代"
+    },
+    "OUTCOME_UNKNOWN": {
+      "retryable": true,
+      "terminal": false,
+      "description": "操作结果未知，需按原操作编号核对"
+    },
+    "HOST_UNAVAILABLE": {
+      "retryable": true,
+      "terminal": false,
+      "description": "宿主不可用或返回无法判断的失败"
+    },
+    "MALFORMED_FRAME": {
+      "retryable": false,
+      "terminal": false,
+      "description": "帧不是合法 JSON、含重复键或缺字段"
+    },
+    "GENERATION_STALE": {
+      "retryable": false,
+      "terminal": true,
+      "description": "通道代次不符或已被撤销"
+    },
+    "SESSION_NOT_ROOT": {
+      "retryable": false,
+      "terminal": true,
+      "description": "通道未绑定根会话或会话不一致"
+    },
+    "CALL_EVIDENCE_MISSING": {
+      "retryable": false,
+      "terminal": true,
+      "description": "会合窗口内没有匹配的调用证据"
+    },
+    "CALL_EVIDENCE_MISMATCH": {
+      "retryable": false,
+      "terminal": true,
+      "description": "同一调用号的规范参数不一致"
+    },
+    "DUPLICATE_CONFLICT": {
+      "retryable": false,
+      "terminal": true,
+      "description": "同一幂等键对应不同内容"
+    },
+    "LEASE_LOST": {
+      "retryable": false,
+      "terminal": true,
+      "description": "租约或围栏令牌已失效"
+    },
+    "RUN_NOT_ACTIVE": {
+      "retryable": false,
+      "terminal": true,
+      "description": "运行不在活动状态"
+    },
+    "RECEIPT_UNKNOWN": {
+      "retryable": true,
+      "terminal": false,
+      "description": "查不到对应的操作回执"
+    },
+    "ROOT_CALL_REQUIRED": {
+      "retryable": false,
+      "terminal": true,
+      "description": "必须在根会话且没有父调用时发起"
+    },
+    "CHANNEL_UNAVAILABLE": {
+      "retryable": true,
+      "terminal": false,
+      "description": "宿主通道不可用"
+    },
+    "CHANNEL_CLOSED": {
+      "retryable": true,
+      "terminal": false,
+      "description": "宿主通道已断开"
+    },
+    "TIMEOUT": {
+      "retryable": true,
+      "terminal": false,
+      "description": "等待超时"
+    },
+    "ABORTED": {
+      "retryable": true,
+      "terminal": false,
+      "description": "执行被中止"
+    },
+    "HUMAN_CHANGES_PENDING": {
+      "retryable": false,
+      "terminal": false,
+      "description": "存在人工修改，模型不可关闭卡片"
+    },
+    "ACTION_UNAVAILABLE": {
+      "retryable": false,
+      "terminal": false,
+      "description": "宿主未声明该动作能力"
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "name": "@iui/protocol",
+  "version": "0.1.0",
+  "description": "通用交互消息插件的受限协议类型、校验器、错误码表与跨语言一致性向量",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./schema/iui-v1.json": "./schema/iui-v1.json"
+  },
+  "files": [
+    "dist",
+    "schema"
+  ],
+  "scripts": {
+    "build": "tsc -p ../../tsconfig.json --rootDir src --outDir dist",
+    "test": "vitest run",
+    "typecheck": "tsc -p ../../tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
