@@ -636,6 +636,9 @@ function isSafePattern(pattern: string): boolean {
       if (/[1-9]/.test(next) || next === 'k') {
         return false;
       }
+      if (/[A-Za-z0-9]/.test(next) && !SAFE_ESCAPES.has(next)) {
+        return false;
+      }
       index += 2;
       previousWasAtom = true;
       continue;
@@ -646,7 +649,7 @@ function isSafePattern(pattern: string): boolean {
         return false;
       }
       const content = pattern.slice(index + 1, close);
-      if (content.includes('[') || content.includes(']')) {
+      if (content.includes('[') || content.includes(']') || !isValidClassRanges(content)) {
         return false;
       }
       index = close + 1;
@@ -678,12 +681,17 @@ function isSafePattern(pattern: string): boolean {
       if (!/^\d+(,\d*)?$/.test(body)) {
         return false;
       }
-      const [lower, upper] = body.split(',');
-      if (upper !== undefined && upper !== '') {
-        if (Number(upper) > 1000) {
+      const [lowerText, upperText] = body.split(',');
+      const lower = Number(lowerText);
+      if (upperText === undefined) {
+        if (lower > 1000) {
           return false;
         }
-        if (Number(lower) > Number(upper)) {
+      } else if (upperText === '') {
+        return false;
+      } else {
+        const upper = Number(upperText);
+        if (upper > 1000 || lower > upper) {
           return false;
         }
       }
@@ -696,6 +704,71 @@ function isSafePattern(pattern: string): boolean {
     }
     index += 1;
     previousWasAtom = true;
+  }
+  return true;
+}
+
+/** 正则里允许的字符类转义。 */
+const SAFE_ESCAPES = new Set([
+  'd',
+  'D',
+  'w',
+  'W',
+  's',
+  'S',
+  'b',
+  'B',
+  'n',
+  'r',
+  't',
+  'f',
+  'v',
+  '0',
+  'x',
+  'u',
+  'p',
+  'P',
+]);
+
+/** 校验字符类内容：范围顺序正确、转义合法。 */
+function isValidClassRanges(content: string): boolean {
+  let index = 0;
+  while (index < content.length) {
+    const char = content[index] as string;
+    if (char === '\\') {
+      const next = content[index + 1];
+      if (next === undefined) {
+        return false;
+      }
+      if (/[1-9]/.test(next) || next === 'k') {
+        return false;
+      }
+      if (/[A-Za-z0-9]/.test(next) && !SAFE_ESCAPES.has(next)) {
+        return false;
+      }
+      index += 2;
+      if (content[index] === '-' && content[index + 1] !== undefined && content[index + 1] !== ']') {
+        return false;
+      }
+      continue;
+    }
+    if (char === '-') {
+      if (index === 0 || index === content.length - 1) {
+        index += 1;
+        continue;
+      }
+      const start = content[index - 1] as string;
+      const end = content[index + 1];
+      if (end === undefined || start === '\\') {
+        return false;
+      }
+      if (start > end) {
+        return false;
+      }
+      index += 2;
+      continue;
+    }
+    index += 1;
   }
   return true;
 }
@@ -1457,6 +1530,7 @@ function validateInlineView(
   caps: Capabilities,
   limits: Limits,
   path: string,
+  countLimits = true,
 ): { ok: true; value: ViewValidation } | { ok: false; error: IUIError } {
   if (!isPlainObject(raw)) {
     return { ok: false, error: fail('INVALID_FIELD', '视图必须是普通对象', { path }) };
@@ -1465,10 +1539,12 @@ function validateInlineView(
   const declaredComponents = raw.components;
   const declaredActions = raw.actions;
 
-  // 原始数量预检：在裁剪与深遍历之前按最严格限额拒绝。
-  const limitError = preCheckRawLimits(raw, undefined, data, limits, path, `${path}/actions`);
-  if (limitError) {
-    return { ok: false, error: limitError };
+  // 原始数量预检：在裁剪与深遍历之前按最严格限额拒绝；入口已预检时不再重复。
+  if (countLimits) {
+    const limitError = preCheckRawLimits(raw, undefined, data, limits, path, `${path}/actions`);
+    if (limitError) {
+      return { ok: false, error: limitError };
+    }
   }
 
   const modes = validateModes(raw.modes, caps, `${path}/modes`);
@@ -1900,7 +1976,7 @@ export function validateSnapshot(
       error: fail('INVALID_FIELD', '快照必须使用展开后的内联视图', { path: '/view/template' }),
     };
   }
-  const viewResult = validateInlineView(view, data, caps, effective, '/view');
+  const viewResult = validateInlineView(view, data, caps, effective, '/view', false);
   if (!viewResult.ok) {
     return { ok: false, error: viewResult.error };
   }
@@ -2189,6 +2265,12 @@ function validatePresentIntent(
   limits?: Partial<Limits>,
 ): Result<ToolIntent> {
   const effective = resolveLimits(caps, limits);
+  // 数量预检与快照入口处在同一相对位置：先于标题、来源引用与数据结构。
+  const precheckData = isPlainObject(raw.data) ? raw.data : {};
+  const limitError = preCheckRawLimits(raw.view, undefined, precheckData, effective, '/view', '/view/actions');
+  if (limitError) {
+    return { ok: false, error: limitError };
+  }
   const headerError = validateTitleAndSummary(raw);
   if (headerError) {
     return { ok: false, error: headerError };
@@ -2256,7 +2338,7 @@ function validatePresentIntent(
   if (dataError) {
     return { ok: false, error: dataError };
   }
-  const viewResult = validateInlineView(view, data, caps, effective, '/view');
+  const viewResult = validateInlineView(view, data, caps, effective, '/view', false);
   if (!viewResult.ok) {
     return { ok: false, error: viewResult.error };
   }
@@ -2435,7 +2517,10 @@ export function validateChanges(
     }
     const pointer = change.path;
     for (const collectionPath of declarations.collectionPaths) {
-      if (pointer !== collectionPath && !pointer.startsWith(`${collectionPath}/`)) {
+      if (pointer === collectionPath) {
+        continue;
+      }
+      if (!pointer.startsWith(`${collectionPath}/`)) {
         continue;
       }
       const container = resolvePointer(snapshot.data, collectionPath).value;
@@ -2452,7 +2537,10 @@ export function validateChanges(
       const rowKey = segments[0];
       const column = segments[1];
       if (rowKey === undefined || column === undefined) {
-        continue;
+        return {
+          ok: false,
+          error: fail('INVALID_FIELD', `表格路径必须指定已声明的列：${pointer}`, { path: pointer }),
+        };
       }
       if (!hasOwn(container, rowKey)) {
         return {
@@ -2465,6 +2553,12 @@ export function validateChanges(
         return {
           ok: false,
           error: fail('INVALID_FIELD', `表格列未声明：${pointer}`, { path: pointer }),
+        };
+      }
+      if (segments.length > 2 && !fieldByPath.has(pointer)) {
+        return {
+          ok: false,
+          error: fail('INVALID_FIELD', `表格单元格路径超出已声明范围：${pointer}`, { path: pointer }),
         };
       }
     }

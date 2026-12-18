@@ -2905,6 +2905,187 @@ describe('同路径写权限、只读投影与数组行保留', () => {
   });
 });
 
+describe('正则边界、限额预检位置与表格路径规则', () => {
+  const PATTERNS: { pattern: string; accepted: boolean }[] = [
+    { pattern: '^[A-Za-z0-9_-]{1,32}$', accepted: true },
+    { pattern: 'a{1000}', accepted: true },
+    { pattern: 'a{1,1000}', accepted: true },
+    { pattern: 'a{1001}', accepted: false },
+    { pattern: 'a{1,}', accepted: false },
+    { pattern: '[z-a]', accepted: false },
+    { pattern: '[a-z]', accepted: true },
+    { pattern: '\\d+', accepted: true },
+    { pattern: '\\q', accepted: false },
+    { pattern: '(a|b)', accepted: false },
+    { pattern: 'a(b)', accepted: false },
+    { pattern: '[a', accepted: false },
+  ];
+
+  function snapshotWithPattern(pattern: string): Record<string, unknown> {
+    return snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          {
+            id: 'form',
+            type: 'Form',
+            schema: { type: 'object', properties: { code: { type: 'string', pattern } } },
+          },
+        ],
+        actions: [],
+      },
+      data: {},
+      actions: [],
+    });
+  }
+
+  it('正则边界在登记与内联两个入口一致', () => {
+    for (const { pattern, accepted } of PATTERNS) {
+      const registry = createSourceRegistry();
+      const definition: TemplateDefinition = {
+        id: 'review',
+        version: 3,
+        components: [
+          { id: 'root', type: 'Stack', children: ['form', 'commit'] },
+          {
+            id: 'form',
+            type: 'Form',
+            schema: { type: 'object', properties: { code: { type: 'string', pattern } } },
+          },
+          { id: 'commit', type: 'Button', actionId: 'commit' },
+        ],
+        actions: [
+          { id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true },
+        ],
+        schema: { type: 'object', properties: { code: { type: 'string', pattern } } },
+        uiSchema: {},
+      };
+      const registered = registry.register(definition).ok;
+      expect(registered, `登记入口 ${pattern}`).toBe(accepted);
+      expect(validateSnapshot(snapshotWithPattern(pattern), CAPS).ok, `内联入口 ${pattern}`).toBe(
+        accepted,
+      );
+    }
+  });
+
+  it('两个入口在同一位置执行数量预检', () => {
+    const components: Component[] = [{ id: 'root', type: 'Stack', children: [] }];
+    for (let index = 1; index < 513; index += 1) {
+      components[0]?.children?.push(`c${index}`);
+      components.push({ id: `c${index}`, type: 'Text' });
+    }
+    const view = { modes: ['inline'], root: 'root', components, actions: [] };
+    const snapshotError = expectCode(
+      validateSnapshot(snapshotWith({ title: 123, view, actions: [] }), CAPS),
+      'LIMIT_EXCEEDED',
+    );
+    expect(snapshotError.data?.limit).toBe('nodes');
+    const intentError = expectCode(
+      validateIntent(
+        { kind: 'present', title: 123, summary: '摘要', view, data: {} },
+        CAPS,
+      ),
+      'LIMIT_EXCEEDED',
+    );
+    expect(intentError.data?.limit).toBe('nodes');
+  });
+
+  it('字段预检达到上限即停止访问数组元素', () => {
+    let accesses = 0;
+    const rows = Array.from({ length: 600 }, (_, index) => ({
+      get amount(): string {
+        accesses += 1;
+        return String(index);
+      },
+    }));
+    const intent = {
+      kind: 'present',
+      title: '标题',
+      summary: '摘要',
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          {
+            id: 'form',
+            type: 'Form',
+            bind: '/items',
+            schema: {
+              type: 'array',
+              items: { type: 'object', properties: { amount: { type: 'string' } } },
+            },
+          },
+        ],
+        actions: [],
+      },
+      data: { items: rows },
+    };
+    const error = expectCode(validateIntent(intent, CAPS), 'LIMIT_EXCEEDED');
+    expect(error.data?.limit).toBe('fields');
+    expect(accesses).toBeLessThanOrEqual(DEFAULT_LIMITS.fields + 1);
+  });
+
+  it('表格绑定到数组时整体设置与还原可用', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['table'] },
+          { id: 'table', type: 'Table', bind: '/rows', columns: ['amount'] },
+        ],
+        actions: [],
+      },
+      data: { rows: [{ amount: '1.00' }] },
+      actions: [],
+    });
+    const snapshot = expectOk(validateSnapshot(raw, CAPS));
+    expect(
+      expectOk(validateChanges([{ op: 'set', path: '/rows', value: [{ amount: '2.00' }] }], snapshot)).length,
+    ).toBe(1);
+    expect(expectOk(validateChanges([{ op: 'reset', path: '/rows' }], snapshot)).length).toBe(1);
+  });
+
+  it('表格稳定行键只允许集合本身与已声明的列', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['table'] },
+          { id: 'table', type: 'Table', bind: '/rows', columns: ['amount'] },
+        ],
+        actions: [],
+      },
+      data: { rows: { row_12: { amount: '1.00', secret: 'x' } } },
+      actions: [],
+    });
+    const snapshot = expectOk(validateSnapshot(raw, CAPS));
+    expect(
+      expectOk(validateChanges([{ op: 'set', path: '/rows', value: { row_12: { amount: '2.00' } } }], snapshot))
+        .length,
+    ).toBe(1);
+    expect(
+      expectOk(validateChanges([{ op: 'set', path: '/rows/row_12/amount', value: '2.00' }], snapshot)).length,
+    ).toBe(1);
+    expectCode(
+      validateChanges([{ op: 'set', path: '/rows/row_12/secret', value: 'y' }], snapshot),
+      'INVALID_FIELD',
+    );
+    expectCode(
+      validateChanges([{ op: 'set', path: '/rows/row_12', value: { amount: '2.00' } }], snapshot),
+      'INVALID_FIELD',
+    );
+    expectCode(
+      validateChanges([{ op: 'set', path: '/rows/row_12/amount/other', value: 'z' }], snapshot),
+      'INVALID_FIELD',
+    );
+  });
+});
+
 describe('包入口与同构性', () => {
   it('纯函数 SHA-256 与平台实现一致', () => {
     expect(sha256Hex('abc')).toBe(
