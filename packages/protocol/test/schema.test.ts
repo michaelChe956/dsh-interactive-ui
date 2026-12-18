@@ -1,13 +1,18 @@
 /**
  * P01 协议目录与模板快照的行为用例。
  *
- * 覆盖简报第 10 节与第 14 节：内联卡校验、组件树规则、模板登记与来源引用、
- * 限额边界、版本与能力协商、错误码映射、跨语言一致性向量与规范化。
+ * 覆盖简报第 10 节与第 14 节，以及送审意见 I01–I14、M02–M04：
+ * 展开可组装快照、表单规则与权限落到实际字段、降级后根可达、严格解析的键语义、
+ * 受限 Schema 检查、动作描述符约束、来源不可变与同一份指纹、硬限额优先、
+ * 变更的类型与稳定键、发布 Schema 约束实例、公共导出、包入口同构、
+ * 变更向量夹具契约、Studio 映射只认 HTTP 500 自有码。
  */
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { readFileSync, readdirSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { Ajv2020 } from 'ajv/dist/2020.js';
 
 import {
   DEFAULT_LIMITS,
@@ -20,6 +25,7 @@ import {
   issueSourceRef,
   parseStrictJSON,
   resolveSource,
+  sha256Hex,
   toStudioError,
   userWritablePaths,
   validateChanges,
@@ -30,6 +36,7 @@ import {
 } from '../src/index.js';
 import type {
   ActionDescriptor,
+  ActionId,
   Capabilities,
   Change,
   Component,
@@ -45,11 +52,13 @@ import type {
   SurfaceSnapshot,
   TemplateDefinition,
   ToolIntent,
+  ValidationState,
   View,
 } from '../src/index.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../../..');
+const srcDir = resolve(here, '../src');
 
 function readVector(name: string): unknown {
   return JSON.parse(readFileSync(resolve(repoRoot, 'conformance/vectors', name), 'utf8'));
@@ -89,7 +98,7 @@ const CAPS: Capabilities = {
   catalogVersions: ['base/1'],
   components: ALL_COMPONENT_TYPES,
   layouts: ['inline', 'fullscreen'],
-  actions: ['analyze', 'commit', 'submit'],
+  actions: ['analyze', 'commit', 'preview'],
 };
 
 const SCOPE: Scope = { tenantId: 'tenant-a', actorId: 'actor-1', sessionId: 'session-1' };
@@ -166,36 +175,6 @@ function inlineView(view: View): InlineView {
   return view;
 }
 
-/**
- * 类型层面的断言：派发意图与模型工具意图不可混用。
- *
- * 运行时只做无害赋值，真正的约束由 tsc 检查 @ts-expect-error 是否命中真实错误。
- */
-function assertIntentTypesAreNotInterchangeable(
-  dispatchIntent: DispatchIntent,
-  toolIntent: ToolIntent,
-): void {
-  // @ts-expect-error 派发意图不是模型工具意图，不能当作模型工具意图使用。
-  const asToolIntent: ToolIntent = dispatchIntent;
-  // @ts-expect-error 模型工具意图不是派发意图，不能当作派发意图使用。
-  const asDispatchIntent: DispatchIntent = toolIntent;
-  void asToolIntent;
-  void asDispatchIntent;
-}
-
-/** 宿主派发端口的最小桩，只用于类型层面断言。 */
-async function dispatchStub(_id: SurfaceId, _intent: DispatchIntent): Promise<Confirmation | Receipt> {
-  return {
-    actionId: 'analyze',
-    revision: 1,
-    summary: '类型断言用桩',
-    issues: [],
-    warnings: [],
-    confirmationRef: null,
-    confirmationExpiresAt: null,
-  };
-}
-
 function readAtPath(data: unknown, path: string): { found: boolean; value: unknown } {
   let current: unknown = data;
   for (const segment of path.slice(1).split('/')) {
@@ -270,6 +249,50 @@ function applyChanges(
   return { next: canonicalize(next), touched: [...new Set(touched)].sort() };
 }
 
+/**
+ * 类型层面的断言：派发意图与模型工具意图不可混用。
+ *
+ * 运行时只做无害赋值，真正的约束由 tsc 检查 @ts-expect-error 是否命中真实错误。
+ */
+function assertIntentTypesAreNotInterchangeable(
+  dispatchIntent: DispatchIntent,
+  toolIntent: ToolIntent,
+): void {
+  // @ts-expect-error 派发意图不是模型工具意图，不能当作模型工具意图使用。
+  const asToolIntent: ToolIntent = dispatchIntent;
+  // @ts-expect-error 模型工具意图不是派发意图，不能当作派发意图使用。
+  const asDispatchIntent: DispatchIntent = toolIntent;
+  void asToolIntent;
+  void asDispatchIntent;
+}
+
+/** 宿主派发端口的最小桩，只用于类型层面断言。 */
+async function dispatchStub(_id: SurfaceId, _intent: DispatchIntent): Promise<Confirmation | Receipt> {
+  return {
+    actionId: 'analyze',
+    revision: 1,
+    summary: '类型断言用桩',
+    issues: [],
+    warnings: [],
+    confirmationRef: null,
+    confirmationExpiresAt: null,
+  };
+}
+
+/** 公共导出必须能从包根入口拿到（I11）。 */
+function assertPublicExports(): void {
+  const actionId: ActionId = 'analyze';
+  const validation: ValidationState = {
+    dataRevision: 1,
+    templateFingerprint: 'abc',
+    sourceVersion: 'v1',
+    ruleVersion: 'r1',
+    issues: [],
+  };
+  expect(actionId).toBe('analyze');
+  expect(validation.ruleVersion).toBe('r1');
+}
+
 describe('内联卡与组件树', () => {
   it('合法内联卡通过校验且结果可读', () => {
     const snapshot = expectOk(validateSnapshot(snapshotWith(), CAPS));
@@ -298,6 +321,27 @@ describe('内联卡与组件树', () => {
     });
     expect(validateSnapshot(raw, CAPS).ok).toBe(false);
     expectCode(validateSnapshot(raw, CAPS), 'INVALID_FIELD');
+  });
+
+  it('模型入口的循环引用命中循环分支而不是单父分支', () => {
+    const intent = {
+      kind: 'present',
+      title: '标题',
+      summary: '摘要',
+      view: {
+        modes: ['inline'],
+        root: 'a',
+        components: [
+          { id: 'a', type: 'Stack', children: ['b'] },
+          { id: 'b', type: 'Stack', children: ['a'] },
+        ],
+        actions: [],
+      },
+      data: {},
+    };
+    const error = expectCode(validateIntent(intent, CAPS), 'INVALID_FIELD');
+    expect(error.path).toBe('/view/components/a');
+    expect(error.message).toContain('循环');
   });
 
   it('单父规则：同一节点被两个父节点引用被拒绝', () => {
@@ -415,12 +459,15 @@ describe('内联卡与组件树', () => {
     });
     expectCode(validateSnapshot(raw, CAPS), 'ACTION_UNAVAILABLE');
   });
+});
 
-  it('未知可选组件被丢弃并记录，承载绑定的未知组件被拒绝', () => {
-    const caps: Capabilities = {
-      ...CAPS,
-      components: ['Stack', 'Text', 'Button', 'Choice'],
-    };
+describe('未知组件降级', () => {
+  const caps: Capabilities = {
+    ...CAPS,
+    components: ['Stack', 'Text', 'Button', 'Choice'],
+  };
+
+  it('未知叶子节点被丢弃并记录', () => {
     const dropped = snapshotWith({
       view: {
         modes: ['inline'],
@@ -432,12 +479,32 @@ describe('内联卡与组件树', () => {
         ],
         actions: [],
       },
+      actions: [],
     });
     const result = expectOk(validateSnapshot(dropped, caps));
     expect(result.dropped).toEqual(['metric']);
     const ids = inlineView(result.view).components.map((component) => component.id);
     expect(ids).not.toContain('metric');
+  });
 
+  it('未知根节点被拒绝，不会交付没有根的视图', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'metric',
+        components: [
+          { id: 'metric', type: 'Metric', label: '指标' },
+          { id: 'period', type: 'Choice', bind: '/period' },
+        ],
+        actions: [],
+      },
+      actions: [],
+    });
+    const error = expectCode(validateSnapshot(raw, caps), 'INVALID_FIELD');
+    expect(error.path).toBe('/view/components/metric/type');
+  });
+
+  it('承载绑定的未知组件被拒绝', () => {
     const bound = snapshotWith({
       view: {
         modes: ['inline'],
@@ -449,12 +516,101 @@ describe('内联卡与组件树', () => {
         ],
         actions: [],
       },
+      actions: [],
     });
     expectCode(validateSnapshot(bound, caps), 'INVALID_FIELD');
   });
+
+  it('含子项的未知容器被拒绝，不会静默隐藏子树', () => {
+    const container = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['period', 'panel'] },
+          { id: 'period', type: 'Choice', bind: '/period' },
+          { id: 'panel', type: 'Chart', children: ['inner'] },
+          { id: 'inner', type: 'Text' },
+        ],
+        actions: [],
+      },
+      actions: [],
+    });
+    const error = expectCode(validateSnapshot(container, caps), 'INVALID_FIELD');
+    expect(error.path).toBe('/view/components/panel/type');
+  });
 });
 
-describe('写权限与字段元数据', () => {
+describe('表单规则、受限 Schema 与字段权限', () => {
+  it('表单内嵌的 Schema 超出受限子集时被拒绝', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          {
+            id: 'form',
+            type: 'Form',
+            schema: { type: 'object', properties: { amount: { $ref: '#/definitions/amount' } } },
+          },
+        ],
+        actions: [],
+      },
+      data: {},
+      actions: [],
+    });
+    expectCode(validateSnapshot(raw, CAPS), 'INVALID_FIELD');
+  });
+
+  it('表单内嵌的 UI Schema 超出白名单时被拒绝', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          {
+            id: 'form',
+            type: 'Form',
+            uiSchema: { 'ui:amount': { type: 'Control', rule: { visibleIf: 'x' } } },
+          },
+        ],
+        actions: [],
+      },
+      data: {},
+      actions: [],
+    });
+    expectCode(validateSnapshot(raw, CAPS), 'INVALID_FIELD');
+  });
+
+  it('Schema 的正则只允许简单字符类', () => {
+    const withBadPattern = (pattern: string): Record<string, unknown> =>
+      snapshotWith({
+        view: {
+          modes: ['inline'],
+          root: 'main',
+          components: [
+            { id: 'main', type: 'Stack', children: ['form'] },
+            {
+              id: 'form',
+              type: 'Form',
+              schema: { type: 'object', properties: { code: { type: 'string', pattern } } },
+            },
+          ],
+          actions: [],
+        },
+        data: {},
+        actions: [],
+      });
+    expectCode(validateSnapshot(withBadPattern('(a+)+'), CAPS), 'INVALID_FIELD');
+    expectCode(validateSnapshot(withBadPattern('(a|b)*'), CAPS), 'INVALID_FIELD');
+    expectCode(validateSnapshot(withBadPattern('(?=x)'), CAPS), 'INVALID_FIELD');
+    expectCode(validateSnapshot(withBadPattern('(a)\\1'), CAPS), 'INVALID_FIELD');
+    expectCode(validateSnapshot(withBadPattern('a{1,1001}'), CAPS), 'INVALID_FIELD');
+    expect(validateSnapshot(withBadPattern('^[A-Z]{2}\\d{3}$'), CAPS).ok).toBe(true);
+  });
+
   it('非可绑定组件声明写权限被拒绝', () => {
     const raw = snapshotWith({
       view: {
@@ -499,27 +655,31 @@ describe('写权限与字段元数据', () => {
       actions: [{ id: 'analyze', kind: 'agent' }],
     });
     const data = { form: { amount: '10.00' } };
+    const descriptorActions = [
+      { id: 'analyze', kind: 'agent', prepare: 'none', executable: true, terminal: false },
+    ];
 
-    const ok = expectOk(
+    expect(
       validateSnapshot(
         snapshotWith({
-          view: formView([{ path: '/form/amount', label: '金额', writable: 'both' }]),
-          data,
-        }),
+            view: formView([{ path: '/form/amount', label: '金额', writable: 'both' }]),
+            data,
+            actions: descriptorActions,
+          }),
         CAPS,
-      ),
-    );
-    expect(ok.view).toBeDefined();
+      ).ok,
+    ).toBe(true);
 
     expectCode(
       validateSnapshot(
         snapshotWith({
-          view: formView([
-            { path: '/form/amount', label: '金额', writable: 'both' },
-            { path: '/form/amount', label: '金额', writable: 'user' },
-          ]),
-          data,
-        }),
+            view: formView([
+              { path: '/form/amount', label: '金额', writable: 'both' },
+              { path: '/form/amount', label: '金额', writable: 'user' },
+            ]),
+            data,
+            actions: descriptorActions,
+          }),
         CAPS,
       ),
       'INVALID_FIELD',
@@ -530,6 +690,7 @@ describe('写权限与字段元数据', () => {
         snapshotWith({
           view: formView([{ path: '/other/amount', label: '金额', writable: 'both' }]),
           data,
+          actions: descriptorActions,
         }),
         CAPS,
       ),
@@ -537,7 +698,64 @@ describe('写权限与字段元数据', () => {
     );
   });
 
-  it('展开把来源的写权限带进视图，并给出可写路径', () => {
+  it('模板展开把表单规则与按行展开的写权限落到实际字段', () => {
+    const registry = createSourceRegistry();
+    const definition: TemplateDefinition = {
+      id: 'review',
+      version: 3,
+      components: [
+        { id: 'root', type: 'Stack', children: ['form', 'commit'] },
+        { id: 'form', type: 'Form', bind: '/items' },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+      actions: [
+        {
+          id: 'commit',
+          kind: 'tool',
+          write: ['/items/0/amount'],
+          prepare: 'required',
+          executable: true,
+          terminal: true,
+        },
+      ],
+      schema: {
+        type: 'array',
+        items: { type: 'object', properties: { amount: { type: 'string' } } },
+      },
+      uiSchema: { 'ui:amount': { type: 'Control', scope: '#/amount' } },
+    };
+    expect(registry.register(definition).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: definition.schema,
+        uiSchema: definition.uiSchema,
+        initial: { items: [{ amount: '1.00' }, { amount: '2.00' }] },
+        fieldMeta: [{ path: '/items/amount', label: '金额', writable: 'ai' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool', write: ['/items/0/amount'] }],
+        actionDescriptors: definition.actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const expanded = expand(source);
+    const view = inlineView(expanded.view);
+    const form = view.components.find((component) => component.id === 'form');
+    expect(form?.schema).toEqual(definition.schema);
+    expect(form?.uiSchema).toEqual(definition.uiSchema);
+    expect(form?.fieldMeta).toEqual([
+      { path: '/items/0/amount', label: '金额', writable: 'ai' },
+      { path: '/items/1/amount', label: '金额', writable: 'ai' },
+    ]);
+    expect(aiWritablePaths(view)).toEqual(['/items/0/amount', '/items/1/amount']);
+    expect(userWritablePaths(view)).toEqual([]);
+  });
+
+  it('空数组表单没有字段行，同一绑定出现在输入与表单时权限一致', () => {
     const registry = createSourceRegistry();
     const definition: TemplateDefinition = {
       id: 'review',
@@ -549,10 +767,284 @@ describe('写权限与字段元数据', () => {
         { id: 'commit', type: 'Button', actionId: 'commit' },
       ],
       actions: [
+        { id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true },
+      ],
+      schema: { type: 'object', properties: { amount: { type: 'string' } } },
+      uiSchema: {},
+    };
+    expect(registry.register(definition).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: definition.schema,
+        uiSchema: {},
+        initial: { amount: '1.00', form: {} },
+        fieldMeta: [
+          { path: '/amount', label: '金额', writable: 'both' },
+          { path: '/form/amount', label: '表单金额', writable: 'ai' },
+        ],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: definition.actions,
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    const view = inlineView(expand(source).view);
+    const amount = view.components.find((component) => component.id === 'amount');
+    expect(amount?.writable).toBe('both');
+    const form = view.components.find((component) => component.id === 'form');
+    expect(form?.fieldMeta).toEqual([{ path: '/form/amount', label: '表单金额', writable: 'ai' }]);
+    expect(aiWritablePaths(view)).toEqual(['/amount', '/form/amount']);
+    expect(userWritablePaths(view)).toEqual(['/amount']);
+  });
+});
+
+describe('动作请求与有效描述符', () => {
+  it('没有对应视图动作的描述符被拒绝', () => {
+    const raw = snapshotWith({
+      actions: [
+        {
+          id: 'ghost',
+          kind: 'agent',
+          prepare: 'none',
+          executable: true,
+          terminal: false,
+        },
+      ],
+    });
+    const error = expectCode(validateSnapshot(raw, CAPS), 'INVALID_FIELD');
+    expect(error.path).toBe('/actions/0/id');
+  });
+
+  it('描述符类别与请求不一致时被拒绝', () => {
+    const raw = snapshotWith({
+      actions: [
+        {
+          id: 'analyze',
+          kind: 'tool',
+          prepare: 'none',
+          executable: true,
+          terminal: false,
+        },
+      ],
+    });
+    const error = expectCode(validateSnapshot(raw, CAPS), 'INVALID_FIELD');
+    expect(error.path).toBe('/actions/0/kind');
+  });
+
+  it('描述符的读写路径必须是受限指针', () => {
+    const raw = snapshotWith({
+      actions: [
+        {
+          id: 'analyze',
+          kind: 'agent',
+          read: ['/__proto__'],
+          prepare: 'none',
+          executable: true,
+          terminal: false,
+        },
+      ],
+    });
+    const error = expectCode(validateSnapshot(raw, CAPS), 'INVALID_FIELD');
+    expect(error.path).toBe('/actions/0/read');
+  });
+});
+
+describe('模板登记、来源引用与不可变性', () => {
+  const definition = (): TemplateDefinition => ({
+    id: 'review',
+    version: 3,
+    components: [
+      { id: 'root', type: 'Stack', children: ['form', 'commit'] },
+      { id: 'form', type: 'Form', schema: { type: 'object', properties: { amount: { type: 'string' } } } },
+      { id: 'commit', type: 'Button', actionId: 'commit' },
+    ],
+    actions: [
+      {
+        id: 'commit',
+        kind: 'tool',
+        write: ['/amount'],
+        prepare: 'required',
+        executable: true,
+        terminal: true,
+      },
+    ],
+    schema: { type: 'object', properties: { amount: { type: 'string' } } },
+    uiSchema: {},
+  });
+
+  it('同一 id@version 重复登记返回 DUPLICATE_CONFLICT', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(definition()).ok).toBe(true);
+    expectCode(registry.register(definition()), 'DUPLICATE_CONFLICT');
+    expect(registry.size()).toBe(1);
+  });
+
+  it('同一 id 的不同版本允许登记', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(definition()).ok).toBe(true);
+    expect(registry.register({ ...definition(), version: 4 }).ok).toBe(true);
+    expect(registry.size()).toBe(2);
+  });
+
+  it('登记时拒绝超出受限子集的 Schema', () => {
+    const registry = createSourceRegistry();
+    const bad: TemplateDefinition = {
+      ...definition(),
+      schema: { type: 'object', properties: { amount: { $ref: '#/definitions/x' } } },
+    };
+    expectCode(registry.register(bad), 'INVALID_FIELD');
+  });
+
+  it('未知模板与缺失版本能区分', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(definition()).ok).toBe(true);
+    const unknown = expectErr(registry.get('missing@1'));
+    expect(unknown.code).toBe('SOURCE_UNAVAILABLE');
+    expect(unknown.detail).toBe('not_found');
+    const missingVersion = expectErr(registry.get('review@9'));
+    expect(missingVersion.code).toBe('SOURCE_UNAVAILABLE');
+    expect(missingVersion.detail).toBe('version_mismatch');
+  });
+
+  it('登记后修改原对象不影响登记表内容', () => {
+    const registry = createSourceRegistry();
+    const mutable = definition();
+    expect(registry.register(mutable).ok).toBe(true);
+    mutable.components.push({ id: 'intruder', type: 'Text' });
+    mutable.schema = { type: 'object', properties: { amount: { type: 'number' } } };
+    const stored = expectOk(registry.get('review@3'));
+    expect(stored.components.map((component) => component.id)).not.toContain('intruder');
+    expect(stored.schema).toEqual({ type: 'object', properties: { amount: { type: 'string' } } });
+  });
+
+  it('引用满 15 分钟即过期，14 分 59 秒仍可解析', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(definition()).ok).toBe(true);
+    const issuedAt = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: definition().schema,
+        uiSchema: {},
+        initial: { amount: '10.00' },
+        fieldMeta: [{ path: '/amount', label: '金额', writable: 'both' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool', write: ['/amount'] }],
+        actionDescriptors: definition().actions,
+        now: issuedAt,
+      }),
+    );
+    expect(issued.ref.startsWith('src_')).toBe(true);
+    expect(issued.expiresAt).toBe('2026-12-18T08:15:00.000Z');
+
+    const stillValid = resolveSource(
+      registry,
+      { scope: SCOPE, now: new Date(issuedAt.getTime() + 14 * 60 * 1000 + 59 * 1000) },
+      issued.ref,
+    );
+    expect(stillValid.ok).toBe(true);
+
+    for (const now of [
+      new Date(issuedAt.getTime() + 15 * 60 * 1000),
+      new Date(issuedAt.getTime() + 15 * 60 * 1000 + 1),
+    ]) {
+      const error = expectCode(
+        resolveSource(registry, { scope: SCOPE, now }, issued.ref),
+        'SOURCE_UNAVAILABLE',
+      );
+      expect(error.detail).toBe('expired');
+    }
+  });
+
+  it('错租户、错主体与错会话都返回 scope_mismatch 且不带任何字段数据', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(definition()).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: definition().schema,
+        uiSchema: {},
+        initial: { amount: '10.00' },
+        fieldMeta: [{ path: '/amount', label: '金额', writable: 'both' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool', write: ['/amount'] }],
+        actionDescriptors: definition().actions,
+        now,
+      }),
+    );
+
+    const wrongScopes: Scope[] = [
+      { ...SCOPE, tenantId: 'tenant-b' },
+      { ...SCOPE, actorId: 'actor-2' },
+      { ...SCOPE, sessionId: 'session-2' },
+    ];
+    for (const scope of wrongScopes) {
+      const result = resolveSource(registry, { scope, now }, issued.ref);
+      const error = expectCode(result, 'SOURCE_UNAVAILABLE');
+      expect(error.detail).toBe('scope_mismatch');
+      expect('value' in result).toBe(false);
+      expect(JSON.stringify(error)).not.toContain('10.00');
+    }
+  });
+
+  it('未知引用返回 not_found', () => {
+    const registry = createSourceRegistry();
+    const error = expectCode(
+      resolveSource(registry, { scope: SCOPE, now: new Date() }, 'src_missing'),
+      'SOURCE_UNAVAILABLE',
+    );
+    expect(error.detail).toBe('not_found');
+  });
+
+  it('动作清单 ID 集合不一致返回 INVALID_FIELD', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(definition()).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const error = expectCode(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: definition().schema,
+        uiSchema: {},
+        initial: { amount: '10.00' },
+        fieldMeta: [{ path: '/amount', label: '金额', writable: 'both' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool', write: ['/amount'] }],
+        actionDescriptors: [
+          { id: 'other', kind: 'tool', prepare: 'none', executable: true, terminal: false },
+        ],
+        now,
+      }),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toBeDefined();
+  });
+
+  it('解析结果不可被调用方改写，且模板指纹与展开指纹一致', () => {
+    const registry = createSourceRegistry();
+    const definition: TemplateDefinition = {
+      id: 'review',
+      version: 3,
+      components: [
+        { id: 'root', type: 'Stack', children: ['form', 'commit'] },
+        { id: 'form', type: 'Form' },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+      actions: [
         {
           id: 'commit',
           kind: 'tool',
-          write: ['/amount'],
           prepare: 'required',
           executable: true,
           terminal: true,
@@ -570,11 +1062,59 @@ describe('写权限与字段元数据', () => {
         sourceVersion: 'v1',
         schema: definition.schema,
         uiSchema: {},
-        initial: { amount: '10.00', form: { tax: '1.00' } },
-        fieldMeta: [
-          { path: '/amount', label: '金额', writable: 'user' },
-          { path: '/form/tax', label: '税额', writable: 'ai' },
-        ],
+        initial: { amount: '10.00' },
+        fieldMeta: [{ path: '/amount', label: '金额', writable: 'both' }],
+        issues: [],
+        actions: [{ id: 'commit', kind: 'tool' }],
+        actionDescriptors: definition.actions,
+        now,
+      }),
+    );
+    const first = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(Object.isFrozen(first.scope)).toBe(true);
+    expect(() => {
+      (first.initial as Record<string, unknown>)['amount'] = '999.00';
+    }).toThrow();
+    const second = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    expect(second.initial).toEqual({ amount: '10.00' });
+    expect(second.templateFingerprint).toBe(first.templateFingerprint);
+    expect(expand(second).fingerprint).toBe(first.templateFingerprint);
+  });
+
+  it('123 字段的来源展开后字段数为 123', () => {
+    const registry = createSourceRegistry();
+    const properties: Record<string, unknown> = {};
+    const fieldMeta: { path: string; label: string; writable: 'both' }[] = [];
+    for (let index = 0; index < 123; index += 1) {
+      properties[`f${index}`] = { type: 'string', title: `字段 ${index}` };
+      fieldMeta.push({ path: `/f${index}`, label: `字段 ${index}`, writable: 'both' });
+    }
+    const definition: TemplateDefinition = {
+      id: 'review',
+      version: 3,
+      components: [
+        { id: 'root', type: 'Stack', children: ['form', 'commit'] },
+        { id: 'form', type: 'Form', schema: { type: 'object', properties } },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+      actions: [
+        { id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true },
+      ],
+      schema: { type: 'object', properties },
+      uiSchema: {},
+    };
+    expect(registry.register(definition).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: definition.schema,
+        uiSchema: {},
+        initial: {},
+        fieldMeta,
         issues: [],
         actions: [{ id: 'commit', kind: 'tool' }],
         actionDescriptors: definition.actions,
@@ -582,14 +1122,87 @@ describe('写权限与字段元数据', () => {
       }),
     );
     const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
+    expect(expand(source).fields).toHaveLength(123);
+  });
+});
+
+describe('展开结果可组装成合法快照', () => {
+  it('展开的视图动作是请求，有效动作按来源声明顺序', () => {
+    const registry = createSourceRegistry();
+    const definition: TemplateDefinition = {
+      id: 'review',
+      version: 3,
+      components: [
+        { id: 'root', type: 'Stack', children: ['form', 'commit', 'preview'] },
+        { id: 'form', type: 'Form' },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+        { id: 'preview', type: 'Button', actionId: 'preview' },
+      ],
+      actions: [
+        {
+          id: 'commit',
+          kind: 'tool',
+          write: ['/amount'],
+          prepare: 'required',
+          executable: true,
+          terminal: true,
+        },
+        {
+          id: 'preview',
+          kind: 'local',
+          prepare: 'none',
+          executable: true,
+          terminal: false,
+        },
+      ],
+      schema: { type: 'object', properties: { amount: { type: 'string' } } },
+      uiSchema: {},
+    };
+    expect(registry.register(definition).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const issued = expectOk(
+      issueSourceRef(registry, {
+        scope: SCOPE,
+        template: 'review@3',
+        sourceVersion: 'v1',
+        schema: definition.schema,
+        uiSchema: {},
+        initial: { amount: '10.00' },
+        fieldMeta: [{ path: '/amount', label: '金额', writable: 'both' }],
+        issues: [],
+        actions: [
+          { id: 'commit', kind: 'tool', write: ['/amount'] },
+          { id: 'preview', kind: 'local' },
+        ],
+        actionDescriptors: [...definition.actions].reverse(),
+        now,
+      }),
+    );
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
     const expanded = expand(source);
     const view = inlineView(expanded.view);
-    const amount = view.components.find((component) => component.id === 'amount');
-    const form = view.components.find((component) => component.id === 'form');
-    expect(amount?.writable).toBe('user');
-    expect(form?.fieldMeta).toEqual([{ path: '/form/tax', label: '税额', writable: 'ai' }]);
-    expect(aiWritablePaths(view)).toEqual(['/form/tax']);
-    expect(userWritablePaths(view)).toEqual(['/amount']);
+    expect(view.actions.map((action) => action.id)).toEqual(['commit', 'preview']);
+    expect(Object.keys(view.actions[0] ?? {})).not.toContain('prepare');
+    expect(expanded.actions.map((action) => action.id)).toEqual(['commit', 'preview']);
+
+    const snapshot = expectOk(
+      validateSnapshot(
+        {
+          protocol: 'iui/1.0',
+          catalog: 'base/1',
+          surfaceId: 'sf_7n2',
+          revision: 1,
+          status: 'open',
+          title: '核对草稿',
+          summary: '请逐项核对。',
+          view,
+          data: expanded.data,
+          actions: expanded.actions,
+        },
+        CAPS,
+      ),
+    );
+    expect(snapshot.actions.map((action) => action.id)).toEqual(['commit', 'preview']);
   });
 });
 
@@ -730,205 +1343,7 @@ describe('版本与能力协商', () => {
     // @ts-expect-error 模型工具意图不能传给宿主派发端口。
     const receipt = await dispatchStub('sf_7n2', toolIntent);
     expect(receipt).toBeDefined();
-  });
-});
-
-describe('模板登记与来源引用', () => {
-  const definition = (): TemplateDefinition => ({
-    id: 'review',
-    version: 3,
-    components: [
-      { id: 'root', type: 'Stack', children: ['form', 'commit'] },
-      { id: 'form', type: 'Form', schema: { type: 'object', properties: { amount: { type: 'string' } } } },
-      { id: 'commit', type: 'Button', actionId: 'commit' },
-    ],
-    actions: [
-      {
-        id: 'commit',
-        kind: 'tool',
-        write: ['/amount'],
-        prepare: 'required',
-        executable: true,
-        terminal: true,
-      },
-    ],
-    schema: { type: 'object', properties: { amount: { type: 'string' } } },
-    uiSchema: {},
-  });
-
-  it('同一 id@version 重复登记返回 DUPLICATE_CONFLICT', () => {
-    const registry = createSourceRegistry();
-    expect(registry.register(definition()).ok).toBe(true);
-    expectCode(registry.register(definition()), 'DUPLICATE_CONFLICT');
-    expect(registry.size()).toBe(1);
-  });
-
-  it('同一 id 的不同版本允许登记', () => {
-    const registry = createSourceRegistry();
-    expect(registry.register(definition()).ok).toBe(true);
-    expect(registry.register({ ...definition(), version: 4 }).ok).toBe(true);
-    expect(registry.size()).toBe(2);
-  });
-
-  it('登记时拒绝超出受限子集的 Schema', () => {
-    const registry = createSourceRegistry();
-    const bad: TemplateDefinition = {
-      ...definition(),
-      schema: { type: 'object', properties: { amount: { $ref: '#/definitions/x' } } },
-    };
-    expectCode(registry.register(bad), 'INVALID_FIELD');
-  });
-
-  it('引用满 15 分钟即过期，14 分 59 秒仍可解析', () => {
-    const registry = createSourceRegistry();
-    expect(registry.register(definition()).ok).toBe(true);
-    const issuedAt = new Date('2026-12-18T08:00:00.000Z');
-    const issued = expectOk(
-      issueSourceRef(registry, {
-        scope: SCOPE,
-        template: 'review@3',
-        sourceVersion: 'v1',
-        schema: definition().schema,
-        uiSchema: {},
-        initial: { amount: '10.00' },
-        fieldMeta: [{ path: '/amount', label: '金额', writable: 'both' }],
-        issues: [],
-        actions: [{ id: 'commit', kind: 'tool', write: ['/amount'] }],
-        actionDescriptors: definition().actions,
-        now: issuedAt,
-      }),
-    );
-    expect(issued.ref.startsWith('src_')).toBe(true);
-    expect(issued.expiresAt).toBe('2026-12-18T08:15:00.000Z');
-
-    const stillValid = resolveSource(
-      registry,
-      { scope: SCOPE, now: new Date(issuedAt.getTime() + 14 * 60 * 1000 + 59 * 1000) },
-      issued.ref,
-    );
-    expect(stillValid.ok).toBe(true);
-
-    for (const now of [
-      new Date(issuedAt.getTime() + 15 * 60 * 1000),
-      new Date(issuedAt.getTime() + 15 * 60 * 1000 + 1),
-    ]) {
-      const error = expectCode(
-        resolveSource(registry, { scope: SCOPE, now }, issued.ref),
-        'SOURCE_UNAVAILABLE',
-      );
-      expect(error.detail).toBe('expired');
-    }
-  });
-
-  it('错租户、错主体与错会话都返回 scope_mismatch 且不带任何字段数据', () => {
-    const registry = createSourceRegistry();
-    expect(registry.register(definition()).ok).toBe(true);
-    const now = new Date('2026-12-18T08:00:00.000Z');
-    const issued = expectOk(
-      issueSourceRef(registry, {
-        scope: SCOPE,
-        template: 'review@3',
-        sourceVersion: 'v1',
-        schema: definition().schema,
-        uiSchema: {},
-        initial: { amount: '10.00' },
-        fieldMeta: [{ path: '/amount', label: '金额', writable: 'both' }],
-        issues: [],
-        actions: [{ id: 'commit', kind: 'tool', write: ['/amount'] }],
-        actionDescriptors: definition().actions,
-        now,
-      }),
-    );
-
-    const wrongScopes: Scope[] = [
-      { ...SCOPE, tenantId: 'tenant-b' },
-      { ...SCOPE, actorId: 'actor-2' },
-      { ...SCOPE, sessionId: 'session-2' },
-    ];
-    for (const scope of wrongScopes) {
-      const result = resolveSource(registry, { scope, now }, issued.ref);
-      const error = expectCode(result, 'SOURCE_UNAVAILABLE');
-      expect(error.detail).toBe('scope_mismatch');
-      expect('value' in result).toBe(false);
-      expect(JSON.stringify(error)).not.toContain('10.00');
-    }
-  });
-
-  it('未知引用返回 not_found', () => {
-    const registry = createSourceRegistry();
-    const error = expectCode(
-      resolveSource(registry, { scope: SCOPE, now: new Date() }, 'src_missing'),
-      'SOURCE_UNAVAILABLE',
-    );
-    expect(error.detail).toBe('not_found');
-  });
-
-  it('动作清单 ID 集合不一致返回 INVALID_FIELD', () => {
-    const registry = createSourceRegistry();
-    expect(registry.register(definition()).ok).toBe(true);
-    const now = new Date('2026-12-18T08:00:00.000Z');
-    const error = expectCode(
-      issueSourceRef(registry, {
-        scope: SCOPE,
-        template: 'review@3',
-        sourceVersion: 'v1',
-        schema: definition().schema,
-        uiSchema: {},
-        initial: { amount: '10.00' },
-        fieldMeta: [{ path: '/amount', label: '金额', writable: 'both' }],
-        issues: [],
-        actions: [{ id: 'commit', kind: 'tool', write: ['/amount'] }],
-        actionDescriptors: [
-          { id: 'other', kind: 'tool', prepare: 'none', executable: true, terminal: false },
-        ],
-        now,
-      }),
-      'INVALID_FIELD',
-    );
-    expect(error.path).toBeDefined();
-  });
-
-  it('123 字段的来源展开后字段数为 123', () => {
-    const registry = createSourceRegistry();
-    const properties: Record<string, unknown> = {};
-    const fieldMeta: { path: string; label: string; writable: 'both' }[] = [];
-    for (let index = 0; index < 123; index += 1) {
-      properties[`f${index}`] = { type: 'string', title: `字段 ${index}` };
-      fieldMeta.push({ path: `/f${index}`, label: `字段 ${index}`, writable: 'both' });
-    }
-    const definition: TemplateDefinition = {
-      id: 'review',
-      version: 3,
-      components: [
-        { id: 'root', type: 'Stack', children: ['form', 'commit'] },
-        { id: 'form', type: 'Form', schema: { type: 'object', properties } },
-        { id: 'commit', type: 'Button', actionId: 'commit' },
-      ],
-      actions: [
-        { id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true },
-      ],
-      schema: { type: 'object', properties },
-      uiSchema: {},
-    };
-    expect(registry.register(definition).ok).toBe(true);
-    const now = new Date('2026-12-18T08:00:00.000Z');
-    const issued = expectOk(
-      issueSourceRef(registry, {
-        scope: SCOPE,
-        template: 'review@3',
-        sourceVersion: 'v1',
-        schema: definition.schema,
-        uiSchema: {},
-        initial: {},
-        fieldMeta,
-        issues: [],
-        actions: [{ id: 'commit', kind: 'tool' }],
-        actionDescriptors: definition.actions,
-        now,
-      }),
-    );
-    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, issued.ref));
-    expect(expand(source).fields).toHaveLength(123);
+    assertPublicExports();
   });
 });
 
@@ -942,6 +1357,7 @@ describe('限额边界', () => {
     }
     return snapshotWith({
       view: { modes: ['inline'], root: 'root', components, actions: [] },
+      actions: [],
     });
   }
 
@@ -963,6 +1379,7 @@ describe('限额边界', () => {
       }
       return snapshotWith({
         view: { modes: ['inline'], root: 'c1', components, actions: [] },
+        actions: [],
       });
     }
     expect(validateSnapshot(chain(12), CAPS).ok).toBe(true);
@@ -984,6 +1401,7 @@ describe('限额边界', () => {
           actions: [],
         },
         data: {},
+        actions: [],
       });
     }
     expect(validateSnapshot(form(500), CAPS).ok).toBe(true);
@@ -1018,8 +1436,27 @@ describe('限额边界', () => {
     expect(error.data?.limit).toBe('actions');
   });
 
+  it('模型内联意图的动作数同样受 32 上限约束', () => {
+    const requests = Array.from({ length: 33 }, (_, index) => ({ id: `a${index}`, kind: 'local' }));
+    const components: Component[] = [{ id: 'root', type: 'Stack', children: [] }];
+    for (const request of requests) {
+      components[0]?.children?.push(`b-${request.id}`);
+      components.push({ id: `b-${request.id}`, type: 'Button', actionId: request.id });
+    }
+    const intent = {
+      kind: 'present',
+      title: '标题',
+      summary: '摘要',
+      view: { modes: ['inline'], root: 'root', components, actions: requests },
+      data: {},
+    };
+    const error = expectCode(validateIntent(intent, CAPS), 'LIMIT_EXCEEDED');
+    expect(error.data?.limit).toBe('actions');
+  });
+
   it('表格每页行数 100 通过、101 被拒绝', () => {
-    function table(pageSize: number): Record<string, unknown> {
+    function table(rows: number, pageSize: number): Record<string, unknown> {
+      const data = Array.from({ length: rows }, (_, index) => ({ amount: String(index) }));
       return snapshotWith({
         view: {
           modes: ['inline'],
@@ -1027,12 +1464,24 @@ describe('限额边界', () => {
           components: [{ id: 'table', type: 'Table', bind: '/rows', pageSize }],
           actions: [],
         },
-        data: { rows: [] },
+        data: { rows: data },
+        actions: [],
       });
     }
-    expect(validateSnapshot(table(100), CAPS).ok).toBe(true);
-    const error = expectCode(validateSnapshot(table(101), CAPS), 'LIMIT_EXCEEDED');
+    expect(validateSnapshot(table(100, 100), CAPS).ok).toBe(true);
+    const error = expectCode(validateSnapshot(table(101, 100), CAPS), 'LIMIT_EXCEEDED');
     expect(error.data?.limit).toBe('rowsPerPage');
+    expect(error.path).toBe('/view/components/table/rows');
+    const pageSizeError = expectCode(validateSnapshot(table(1, 101), CAPS), 'LIMIT_EXCEEDED');
+    expect(pageSizeError.path).toBe('/view/components/table/pageSize');
+  });
+
+  it('调用方不能放宽限额，能力可以收紧限额', () => {
+    const error = expectCode(validateSnapshot(stackSnapshot(513), CAPS, { nodes: 100000 }), 'LIMIT_EXCEEDED');
+    expect(error.data?.limit).toBe('nodes');
+    const tightened: Capabilities = { ...CAPS, limits: { nodes: 3 } };
+    const tightenedError = expectCode(validateSnapshot(stackSnapshot(4), tightened), 'LIMIT_EXCEEDED');
+    expect(tightenedError.data?.limit).toBe('nodes');
   });
 
   it('内联描述字节数 65536 通过、65537 被拒绝', () => {
@@ -1075,25 +1524,177 @@ describe('限额边界', () => {
   });
 });
 
+describe('变更校验', () => {
+  it('清空后的字段按声明类型判定，不能改写成别的类型', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['count', 'go'] },
+          { id: 'count', type: 'NumberInput', bind: '/count' },
+          { id: 'go', type: 'Button', actionId: 'analyze' },
+        ],
+        actions: [{ id: 'analyze', kind: 'agent' }],
+      },
+      data: { count: null },
+      actions: [
+        { id: 'analyze', kind: 'agent', prepare: 'none', executable: true, terminal: false },
+      ],
+    });
+    const snapshot = expectOk(validateSnapshot(raw, CAPS));
+    expect(expectOk(validateChanges([{ op: 'set', path: '/count', value: 3 }], snapshot)).length).toBe(1);
+    const error = expectCode(
+      validateChanges([{ op: 'set', path: '/count', value: '三' }], snapshot),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toBe('/count');
+  });
+
+  it('表格的稳定行键字典允许下标式路径，真实数组禁止下标', () => {
+    const rows = [{ amount: '1.00' }];
+    const stableKeys = { row_12: { amount: '1.00' } };
+    function tableSnapshot(data: Record<string, unknown>): Record<string, unknown> {
+      return snapshotWith({
+        view: {
+          modes: ['inline'],
+          root: 'main',
+          components: [
+            { id: 'main', type: 'Stack', children: ['table', 'go'] },
+            { id: 'table', type: 'Table', bind: '/rows', columns: ['amount'] },
+            { id: 'go', type: 'Button', actionId: 'analyze' },
+          ],
+          actions: [{ id: 'analyze', kind: 'agent' }],
+        },
+        data,
+        actions: [
+          { id: 'analyze', kind: 'agent', prepare: 'none', executable: true, terminal: false },
+        ],
+      });
+    }
+    const arraySnapshot = expectOk(validateSnapshot(tableSnapshot({ rows }), CAPS));
+    const error = expectCode(
+      validateChanges([{ op: 'set', path: '/rows/0/amount', value: '2.00' }], arraySnapshot),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toBe('/rows/0/amount');
+
+    const stableSnapshot = expectOk(validateSnapshot(tableSnapshot({ rows: stableKeys }), CAPS));
+    expect(
+      validateChanges([{ op: 'set', path: '/rows/row_12/amount', value: '2.00' }], stableSnapshot).ok,
+    ).toBe(true);
+  });
+});
+
 describe('错误码与 Studio 映射', () => {
-  const STUDIO_TABLE: { studioCode: string; http: number; logical: IUIErrorCode }[] = [
-    { studioCode: 'missing_idempotency_key', http: 500, logical: 'INVALID_FIELD' },
-    { studioCode: 'idempotency_mismatch', http: 500, logical: 'INVALID_FIELD' },
-    { studioCode: 'conversation_not_found', http: 500, logical: 'ACCESS_DENIED' },
-    { studioCode: 'surface_not_found', http: 500, logical: 'ACCESS_DENIED' },
-    { studioCode: 'conversation_archived', http: 500, logical: 'SURFACE_EXPIRED' },
-    { studioCode: 'surface_closed', http: 500, logical: 'SURFACE_EXPIRED' },
-    { studioCode: 'surface_expired', http: 500, logical: 'SURFACE_EXPIRED' },
-    { studioCode: 'revision_conflict', http: 500, logical: 'REVISION_CONFLICT' },
-    { studioCode: 'idempotency_conflict', http: 500, logical: 'DUPLICATE_CONFLICT' },
-    { studioCode: 'confirmation_stale', http: 500, logical: 'CONFIRMATION_STALE' },
-    { studioCode: 'validation_blocked', http: 500, logical: 'VALIDATION_BLOCKED' },
-    { studioCode: 'invalid_field', http: 500, logical: 'INVALID_FIELD' },
-    { studioCode: 'limit_exceeded', http: 500, logical: 'LIMIT_EXCEEDED' },
-    { studioCode: 'unsupported_version', http: 500, logical: 'UNSUPPORTED_VERSION' },
-    { studioCode: 'action_unavailable', http: 500, logical: 'ACTION_UNAVAILABLE' },
-    { studioCode: 'outcome_unknown', http: 500, logical: 'OUTCOME_UNKNOWN' },
-    { studioCode: 'ui_unavailable', http: 500, logical: 'HOST_UNAVAILABLE' },
+  const STUDIO_TABLE: {
+    studioCode: string;
+    http: number;
+    logical: IUIErrorCode;
+    inverse: { status: number; code: string; failureKind: string };
+  }[] = [
+    {
+      studioCode: 'missing_idempotency_key',
+      http: 500,
+      logical: 'INVALID_FIELD',
+      inverse: { status: 500, code: 'invalid_field', failureKind: 'validation' },
+    },
+    {
+      studioCode: 'idempotency_mismatch',
+      http: 500,
+      logical: 'INVALID_FIELD',
+      inverse: { status: 500, code: 'invalid_field', failureKind: 'validation' },
+    },
+    {
+      studioCode: 'conversation_not_found',
+      http: 500,
+      logical: 'ACCESS_DENIED',
+      inverse: { status: 403, code: 'access_denied', failureKind: 'permission' },
+    },
+    {
+      studioCode: 'surface_not_found',
+      http: 500,
+      logical: 'ACCESS_DENIED',
+      inverse: { status: 403, code: 'access_denied', failureKind: 'permission' },
+    },
+    {
+      studioCode: 'conversation_archived',
+      http: 500,
+      logical: 'SURFACE_EXPIRED',
+      inverse: { status: 500, code: 'surface_expired', failureKind: 'conflict' },
+    },
+    {
+      studioCode: 'surface_closed',
+      http: 500,
+      logical: 'SURFACE_EXPIRED',
+      inverse: { status: 500, code: 'surface_expired', failureKind: 'conflict' },
+    },
+    {
+      studioCode: 'surface_expired',
+      http: 500,
+      logical: 'SURFACE_EXPIRED',
+      inverse: { status: 500, code: 'surface_expired', failureKind: 'conflict' },
+    },
+    {
+      studioCode: 'revision_conflict',
+      http: 500,
+      logical: 'REVISION_CONFLICT',
+      inverse: { status: 500, code: 'revision_conflict', failureKind: 'conflict' },
+    },
+    {
+      studioCode: 'idempotency_conflict',
+      http: 500,
+      logical: 'DUPLICATE_CONFLICT',
+      inverse: { status: 500, code: 'idempotency_conflict', failureKind: 'conflict' },
+    },
+    {
+      studioCode: 'confirmation_stale',
+      http: 500,
+      logical: 'CONFIRMATION_STALE',
+      inverse: { status: 500, code: 'confirmation_stale', failureKind: 'conflict' },
+    },
+    {
+      studioCode: 'validation_blocked',
+      http: 500,
+      logical: 'VALIDATION_BLOCKED',
+      inverse: { status: 500, code: 'validation_blocked', failureKind: 'validation' },
+    },
+    {
+      studioCode: 'invalid_field',
+      http: 500,
+      logical: 'INVALID_FIELD',
+      inverse: { status: 500, code: 'invalid_field', failureKind: 'validation' },
+    },
+    {
+      studioCode: 'limit_exceeded',
+      http: 500,
+      logical: 'LIMIT_EXCEEDED',
+      inverse: { status: 500, code: 'limit_exceeded', failureKind: 'validation' },
+    },
+    {
+      studioCode: 'unsupported_version',
+      http: 500,
+      logical: 'UNSUPPORTED_VERSION',
+      inverse: { status: 500, code: 'unsupported_version', failureKind: 'validation' },
+    },
+    {
+      studioCode: 'action_unavailable',
+      http: 500,
+      logical: 'ACTION_UNAVAILABLE',
+      inverse: { status: 500, code: 'action_unavailable', failureKind: 'validation' },
+    },
+    {
+      studioCode: 'outcome_unknown',
+      http: 500,
+      logical: 'OUTCOME_UNKNOWN',
+      inverse: { status: 500, code: 'outcome_unknown', failureKind: 'conflict' },
+    },
+    {
+      studioCode: 'ui_unavailable',
+      http: 500,
+      logical: 'HOST_UNAVAILABLE',
+      inverse: { status: 500, code: 'ui_unavailable', failureKind: 'internal' },
+    },
   ];
 
   it('Studio 错误码逐行映射到逻辑码', () => {
@@ -1105,12 +1706,17 @@ describe('错误码与 Studio 映射', () => {
     expect(fromStudioError(500, 'something_else')).toBe('HOST_UNAVAILABLE');
   });
 
+  it('只有 HTTP 500 的自有码才走业务映射，其余回落 HOST_UNAVAILABLE', () => {
+    expect(fromStudioError(502, 'revision_conflict')).toBe('HOST_UNAVAILABLE');
+    expect(fromStudioError(404, 'surface_not_found')).toBe('HOST_UNAVAILABLE');
+    expect(fromStudioError(200, 'invalid_field')).toBe('HOST_UNAVAILABLE');
+    expect(fromStudioError(500, 'toString')).toBe('HOST_UNAVAILABLE');
+    expect(fromStudioError(500, 'constructor')).toBe('HOST_UNAVAILABLE');
+  });
+
   it('逻辑码逆向映射回 Studio 错误码', () => {
     for (const row of STUDIO_TABLE) {
-      const mapped = toStudioError(row.logical);
-      expect(fromStudioError(mapped.status, mapped.code)).toBe(row.logical);
-      expect(mapped.status).toBe(row.logical === 'ACCESS_DENIED' ? 403 : 500);
-      expect(mapped.failureKind.length).toBeGreaterThan(0);
+      expect(toStudioError(row.logical)).toEqual(row.inverse);
     }
     expect(toStudioError('ACCESS_DENIED')).toEqual({
       status: 403,
@@ -1154,6 +1760,14 @@ describe('跨语言一致性向量', () => {
     }
   });
 
+  it('向量能区分 UTF-16 码元排序与码点排序', () => {
+    const vector = readVector('canonical-json.json') as {
+      cases: { name: string; input: string; canonical?: string; rejects?: boolean }[];
+    };
+    const discriminating = vector.cases.filter((testCase) => testCase.canonical?.includes(''));
+    expect(discriminating.length).toBeGreaterThan(0);
+  });
+
   it('变更向量全部通过且结果数据与触及路径自洽', () => {
     const vector = readVector('mutations.json') as {
       cases: {
@@ -1191,7 +1805,9 @@ describe('跨语言一致性向量', () => {
       expect(applied.touched, testCase.name).toEqual(testCase.expected.touched);
     }
   });
+});
 
+describe('发布 Schema 与校验器一致', () => {
   it('受限 Schema 的限额常量与默认限额一致', () => {
     const schema = readSchema();
     const constants = (
@@ -1208,52 +1824,128 @@ describe('跨语言一致性向量', () => {
     expect(constants.expandedBytes?.maximum).toBe(DEFAULT_LIMITS.expandedBytes);
   });
 
-  it('通过校验的意图满足受限 Schema 的必填结构', () => {
-    const schema = readSchema() as {
-      $defs: {
-        intent: {
-          properties: Record<string, { required?: boolean; type?: string; enum?: string[] }>;
-          required: string[];
-        };
-      };
+  it('发布 Schema 的判定与校验器一致', () => {
+    const ajv = new Ajv2020({ strict: false, allErrors: true });
+    const validate = ajv.compile(readSchema());
+    const inlineViewFixture = {
+      modes: ['inline'],
+      root: 'main',
+      components: [{ id: 'main', type: 'Stack', children: [] }],
+      actions: [],
     };
-    const intentSchema = schema.$defs.intent;
-    const samples: Record<string, unknown>[] = [
+    const cases: { name: string; intent: Record<string, unknown>; accepted: boolean }[] = [
       {
-        kind: 'present',
-        title: '标题',
-        summary: '摘要',
-        view: {
-          modes: ['inline'],
-          root: 'main',
-          components: [{ id: 'main', type: 'Stack', children: [] }],
-          actions: [],
+        name: '内联展示意图',
+        intent: {
+          kind: 'present',
+          title: '标题',
+          summary: '摘要',
+          view: inlineViewFixture,
+          data: {},
         },
-        data: {},
+        accepted: true,
       },
       {
-        kind: 'update',
-        surfaceId: 'sf_7n2',
-        baseRevision: 1,
-        changes: [{ op: 'set', path: '/period', value: '30d' }],
+        name: '模板展示意图',
+        intent: {
+          kind: 'present',
+          title: '标题',
+          summary: '摘要',
+          view: { modes: ['inline'], template: 'review@3' },
+          sourceRef: 'src_a9f',
+        },
+        accepted: true,
       },
-      { kind: 'close', surfaceId: 'sf_7n2', baseRevision: 1, reason: '已完成' },
+      {
+        name: '模板意图缺少来源引用',
+        intent: {
+          kind: 'present',
+          title: '标题',
+          summary: '摘要',
+          view: { modes: ['inline'], template: 'review@3' },
+        },
+        accepted: false,
+      },
+      {
+        name: '模板意图带内联数据',
+        intent: {
+          kind: 'present',
+          title: '标题',
+          summary: '摘要',
+          view: { modes: ['inline'], template: 'review@3' },
+          sourceRef: 'src_a9f',
+          data: {},
+        },
+        accepted: false,
+      },
+      {
+        name: '内联意图带来源引用',
+        intent: {
+          kind: 'present',
+          title: '标题',
+          summary: '摘要',
+          view: inlineViewFixture,
+          data: {},
+          sourceRef: 'src_a9f',
+        },
+        accepted: false,
+      },
+      {
+        name: '模板视图带内联组件',
+        intent: {
+          kind: 'present',
+          title: '标题',
+          summary: '摘要',
+          view: { modes: ['inline'], template: 'review@3', components: [] },
+          sourceRef: 'src_a9f',
+        },
+        accepted: false,
+      },
+      {
+        name: '更新意图',
+        intent: {
+          kind: 'update',
+          surfaceId: 'sf_7n2',
+          baseRevision: 1,
+          changes: [{ op: 'set', path: '/period', value: '30d' }],
+        },
+        accepted: true,
+      },
+      {
+        name: '更新意图的变更缺少操作类型',
+        intent: {
+          kind: 'update',
+          surfaceId: 'sf_7n2',
+          baseRevision: 1,
+          changes: [{ path: '/period', value: '30d' }],
+        },
+        accepted: false,
+      },
+      {
+        name: '关闭意图',
+        intent: { kind: 'close', surfaceId: 'sf_7n2', baseRevision: 1, reason: '已完成' },
+        accepted: true,
+      },
+      {
+        name: '关闭意图缺少原因',
+        intent: { kind: 'close', surfaceId: 'sf_7n2', baseRevision: 1 },
+        accepted: false,
+      },
     ];
-    for (const sample of samples) {
-      expect(validateIntent(sample, CAPS).ok).toBe(true);
-      for (const key of intentSchema.required) {
-        expect(sample[key], key).toBeDefined();
-      }
-      expect(intentSchema.properties.kind?.enum).toContain(sample.kind);
+    for (const testCase of cases) {
+      const schemaAccepted = validate(testCase.intent) === true;
+      const validatorAccepted = validateIntent(testCase.intent, CAPS).ok;
+      expect(schemaAccepted, `${testCase.name}（Schema）`).toBe(testCase.accepted);
+      expect(validatorAccepted, `${testCase.name}（校验器）`).toBe(testCase.accepted);
     }
   });
 });
 
 describe('规范化与严格解析', () => {
   it('键按 UTF-16 码元排序', () => {
-    const text = '{"b":1,"\uD83D\uDE00":2,"a":3,"\uE000":4}';
+    const text = '{"b":1,"\uD83D\uDE00":2,"a":3,"":4}';
     const parsed = expectOk(parseStrictJSON(text));
-    expect(canonicalize(parsed)).toBe('{"a":3,"b":1,"\uD83D\uDE00":2,"\uE000":4}');
+    expect(canonicalize(parsed)).toBe('{"a":3,"b":1,"\uD83D\uDE00":2,"":4}');
   });
 
   it('负零输出为零', () => {
@@ -1261,10 +1953,28 @@ describe('规范化与严格解析', () => {
     expect(canonicalize(parsed)).toBe('{"a":0,"b":0}');
   });
 
+  it('非有限数值被规范化拒绝', () => {
+    expect(() => canonicalize({ a: Number.NaN })).toThrow();
+    expect(() => canonicalize({ a: Number.POSITIVE_INFINITY })).toThrow();
+  });
+
   it('重复键被拒绝', () => {
     const result = parseStrictJSON('{"a":1,"a":2}');
     expect(result.ok).toBe(false);
     expect(expectErr(result).code).toBe('MALFORMED_FRAME');
+  });
+
+  it('禁键在解析后仍是自有键并被数据校验拒绝', () => {
+    const parsed = expectOk(parseStrictJSON('{"__proto__":{"x":1}}'));
+    const value = parsed as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(value, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+    const data = JSON.parse('{"__proto__":{"x":1}}') as Record<string, unknown>;
+    const error = expectCode(
+      validateSnapshot(snapshotWith({ data }), CAPS),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toContain('__proto__');
   });
 
   it('尾随内容与非 JSON 被拒绝', () => {
@@ -1337,5 +2047,26 @@ describe('受保护字段、来源信息与确认引用', () => {
       }),
       'INVALID_FIELD',
     );
+  });
+});
+
+describe('包入口与同构性', () => {
+  it('纯函数 SHA-256 与平台实现一致', () => {
+    expect(sha256Hex('abc')).toBe(
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    );
+    expect(sha256Hex('通用交互消息插件')).toBe(
+      createHash('sha256').update('通用交互消息插件', 'utf8').digest('hex'),
+    );
+  });
+
+  it('源码不使用 Node 专属内置模块', () => {
+    const files = readdirSync(srcDir).filter((name) => name.endsWith('.ts'));
+    expect(files.length).toBeGreaterThan(0);
+    for (const name of files) {
+      const content = readFileSync(join(srcDir, name), 'utf8');
+      expect(content, name).not.toMatch(/from\s+['"]node:/);
+      expect(content, name).not.toMatch(/\bBuffer\b/);
+    }
   });
 });

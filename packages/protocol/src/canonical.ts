@@ -62,12 +62,12 @@ class StrictJsonReader {
 
   private parseObject(): Record<string, unknown> {
     this.index += 1;
-    const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    const result: Record<string, unknown> = {};
     const seen = new Set<string>();
     this.skipWhitespace();
     if (this.text[this.index] === '}') {
       this.index += 1;
-      return toPlainObject(result);
+      return result;
     }
     for (;;) {
       this.skipWhitespace();
@@ -85,7 +85,13 @@ class StrictJsonReader {
       }
       this.index += 1;
       this.skipWhitespace();
-      result[key] = this.parseValue();
+      // 键一律定义为自有数据属性：`__proto__` 不能落到继承的 setter 上。
+      Object.defineProperty(result, key, {
+        value: this.parseValue(),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
       this.skipWhitespace();
       const char = this.text[this.index];
       if (char === ',') {
@@ -94,7 +100,7 @@ class StrictJsonReader {
       }
       if (char === '}') {
         this.index += 1;
-        return toPlainObject(result);
+        return result;
       }
       throw new JsonSyntaxError('对象缺少逗号或右花括号');
     }
@@ -250,15 +256,6 @@ class StrictJsonReader {
     }
     return value;
   }
-}
-
-/** 把无原型对象转成普通对象，避免与原型链字段混淆。 */
-function toPlainObject(source: Record<string, unknown>): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  for (const key of Object.keys(source)) {
-    result[key] = source[key];
-  }
-  return result;
 }
 
 /**

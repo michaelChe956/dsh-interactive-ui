@@ -56,8 +56,8 @@
     },
     {
       "name": "重叠路径被拒绝",
-      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"period\",\"group\",\"go\"]},{\"id\":\"period\",\"type\":\"Choice\",\"label\":\"时间范围\",\"bind\":\"/period\",\"options\":[{\"value\":\"7d\",\"label\":\"近七天\"},{\"value\":\"30d\",\"label\":\"近三十天\"}]},{\"id\":\"group\",\"type\":\"Group\",\"label\":\"金额\",\"bind\":\"/nested\"},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"]}]},\"data\":{\"period\":\"7d\",\"nested\":{\"amount\":1}},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"],\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
-      "changes": "[{\"op\":\"set\",\"path\":\"/nested\",\"value\":{\"amount\":2}},{\"op\":\"set\",\"path\":\"/nested/amount\",\"value\":3}]",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"period\",\"go\"]},{\"id\":\"period\",\"type\":\"Choice\",\"label\":\"时间范围\",\"bind\":\"/period\",\"options\":[{\"value\":\"7d\",\"label\":\"近七天\"},{\"value\":\"30d\",\"label\":\"近三十天\"}]},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"]}]},\"data\":{\"period\":\"7d\"},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"],\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/period\",\"value\":\"30d\"},{\"op\":\"set\",\"path\":\"/period/sub\",\"value\":\"x\"}]",
       "expected": {
         "ok": false,
         "code": "INVALID_FIELD",
@@ -79,14 +79,14 @@
     },
     {
       "name": "resetAll 单独出现",
-      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"period\",\"other\",\"go\"]},{\"id\":\"period\",\"type\":\"Choice\",\"label\":\"时间范围\",\"bind\":\"/period\",\"options\":[{\"value\":\"7d\",\"label\":\"近七天\"},{\"value\":\"30d\",\"label\":\"近三十天\"}]},{\"id\":\"other\",\"type\":\"TextInput\",\"label\":\"备注\",\"bind\":\"/other\"},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"]}]},\"data\":{\"period\":\"30d\",\"other\":1},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"],\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
-      "initial": "{\"period\":\"7d\",\"other\":1}",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"period\",\"note\",\"go\"]},{\"id\":\"period\",\"type\":\"Choice\",\"label\":\"时间范围\",\"bind\":\"/period\",\"options\":[{\"value\":\"7d\",\"label\":\"近七天\"},{\"value\":\"30d\",\"label\":\"近三十天\"}]},{\"id\":\"note\",\"type\":\"TextInput\",\"label\":\"备注\",\"bind\":\"/note\"},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"]}]},\"data\":{\"period\":\"30d\",\"note\":\"草稿\"},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"],\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
+      "initial": "{\"period\":\"7d\",\"note\":\"草稿\"}",
       "changes": "[{\"op\":\"resetAll\"}]",
       "expected": {
         "ok": true,
-        "next": "{\"other\":1,\"period\":\"7d\"}",
+        "next": "{\"note\":\"草稿\",\"period\":\"7d\"}",
         "touched": [
-          "/other",
+          "/note",
           "/period"
         ]
       }
@@ -113,8 +113,8 @@
     },
     {
       "name": "表格行下标改其他列被拒绝",
-      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"rows\",\"go\"]},{\"id\":\"rows\",\"type\":\"Table\",\"label\":\"明细\",\"bind\":\"/rows\"},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"]}]},\"data\":{\"rows\":[{\"amount\":1}]},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"],\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
-      "changes": "[{\"op\":\"set\",\"path\":\"/rows/0/amount\",\"value\":2}]",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"table\",\"go\"]},{\"id\":\"table\",\"type\":\"Table\",\"label\":\"明细\",\"bind\":\"/rows\",\"columns\":[\"amount\"]},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/rows\"]}]},\"data\":{\"rows\":[{\"amount\":\"1.00\"}]},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/rows\"],\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/rows/0/amount\",\"value\":\"2.00\"}]",
       "expected": {
         "ok": false,
         "code": "INVALID_FIELD",
@@ -122,15 +122,26 @@
       }
     },
     {
-      "name": "零与假值不被当成空值",
-      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"count\",\"enabled\",\"go\"]},{\"id\":\"count\",\"type\":\"NumberInput\",\"label\":\"数量\",\"bind\":\"/count\"},{\"id\":\"enabled\",\"type\":\"Choice\",\"label\":\"启用\",\"bind\":\"/enabled\"},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"]}]},\"data\":{\"count\":1,\"enabled\":true},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/period\"],\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
-      "changes": "[{\"op\":\"set\",\"path\":\"/count\",\"value\":0},{\"op\":\"set\",\"path\":\"/enabled\",\"value\":false}]",
+      "name": "稳定行键字典允许修改",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"table\",\"go\"]},{\"id\":\"table\",\"type\":\"Table\",\"label\":\"明细\",\"bind\":\"/rows\",\"columns\":[\"amount\"]},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/rows\"]}]},\"data\":{\"rows\":{\"row_12\":{\"amount\":\"1.00\"}}},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"read\":[\"/rows\"],\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/rows/row_12/amount\",\"value\":\"2.00\"}]",
       "expected": {
         "ok": true,
-        "next": "{\"count\":0,\"enabled\":false}",
+        "next": "{\"rows\":{\"row_12\":{\"amount\":\"2.00\"}}}",
         "touched": [
-          "/count",
-          "/enabled"
+          "/rows/row_12/amount"
+        ]
+      }
+    },
+    {
+      "name": "布尔表单字段保留假值",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_7n2\",\"revision\":1,\"status\":\"open\",\"title\":\"选择对比范围\",\"summary\":\"选择时间范围后继续分析。\",\"view\":{\"modes\":[\"inline\",\"fullscreen\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\",\"go\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"}}}},{\"id\":\"go\",\"type\":\"Button\",\"label\":\"继续分析\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\"}]},\"data\":{\"form\":{\"enabled\":true}},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"prepare\":\"none\",\"executable\":true,\"terminal\":false}]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/enabled\",\"value\":false}]",
+      "expected": {
+        "ok": true,
+        "next": "{\"form\":{\"enabled\":false}}",
+        "touched": [
+          "/form/enabled"
         ]
       }
     },

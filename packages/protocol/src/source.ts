@@ -1,13 +1,12 @@
 /**
  * 模板登记、来源引用签发与展开。
  *
- * 来源引用是不透明短引用，只在签发主体与会话内有效；展开是纯函数，
- * 结果自带字段写权限，两个宿主据此判断 AI 更新是否越权。
+ * 登记表持有不可变内容：登记、签发与解析都会深拷贝并冻结，调用方改不动内部状态。
+ * 展开是纯函数，结果自带字段写权限，两个宿主据此判断 AI 更新是否越权。
  */
-import { createHash, randomBytes } from 'node:crypto';
-
 import { canonicalize } from './canonical.js';
 import { type IUIError, type Result } from './errors.js';
+import { sha256Hex } from './sha256.js';
 import {
   type ActionDescriptor,
   type ActionRequest,
@@ -26,6 +25,7 @@ import {
   validateComponentTree,
   validateDataValue,
   validateSchemaSubset,
+  validateUiSchemaSubset,
 } from './validate.js';
 
 /** 模板定义：固定组件、动作与数据契约。 */
@@ -108,12 +108,14 @@ interface IssuedRef {
   actions: ActionRequest[];
   actionDescriptors: ActionDescriptor[];
   components: Component[];
+  templateFingerprint: string;
   expiresAt: string;
   expiresAtMs: number;
 }
 
 interface RegistryState {
   templates: Map<string, TemplateDefinition>;
+  versions: Map<string, number[]>;
   refs: Map<string, IssuedRef>;
 }
 
@@ -121,6 +123,23 @@ const REGISTRY_STATES = new WeakMap<SourceRegistry, RegistryState>();
 
 /** 简单可绑定组件：其写权限直接来自来源的字段元数据。 */
 const SIMPLE_BINDABLE_TYPES = ['Choice', 'TextInput', 'NumberInput', 'DateInput'] as const;
+
+/** 深拷贝：登记表只保存自己的副本，调用方改不动已登记内容。 */
+function deepCopy<T>(value: T): T {
+  return structuredClone(value);
+}
+
+/** 深冻结：已登记、已签发与已解析的内容都不可变。 */
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    deepFreeze((value as Record<string, unknown>)[key]);
+  }
+  return value;
+}
 
 function registryState(registry: SourceRegistry): RegistryState | undefined {
   return REGISTRY_STATES.get(registry);
@@ -159,32 +178,23 @@ function inferRoot(components: Component[]): string | null {
   return null;
 }
 
-/** 动作指纹只取标识、类别与读写路径，收窄准备策略不影响模板身份。 */
-function fingerprintOf(
-  components: Component[],
-  actions: ActionRequest[],
-  schema: unknown,
-  uiSchema: unknown,
-): string {
-  const payload = {
-    components,
-    actions: actions.map((action) => ({
-      id: action.id,
-      kind: action.kind,
-      read: action.read ?? [],
-      write: action.write ?? [],
-    })),
-    schema,
-    uiSchema,
-  };
-  return createHash('sha256').update(canonicalize(payload), 'utf8').digest('hex');
+/** 模板指纹：模板组件、模板动作、Schema 与 UI Schema 的规范化摘要。 */
+function templateFingerprintOf(definition: TemplateDefinition): string {
+  return sha256Hex(
+    canonicalize({
+      components: definition.components,
+      actions: definition.actions,
+      schema: definition.schema,
+      uiSchema: definition.uiSchema,
+    }),
+  );
 }
 
 /**
  * 创建模板登记表。同一 `id@version` 只能登记一次，同一 `id` 的不同版本允许并存。
  */
 export function createSourceRegistry(): SourceRegistry {
-  const state: RegistryState = { templates: new Map(), refs: new Map() };
+  const state: RegistryState = { templates: new Map(), versions: new Map(), refs: new Map() };
   const registry: SourceRegistry = {
     register(def: TemplateDefinition): Result<void> {
       const error = validateTemplateDefinition(def);
@@ -202,7 +212,10 @@ export function createSourceRegistry(): SourceRegistry {
           },
         };
       }
-      state.templates.set(key, def);
+      state.templates.set(key, deepFreeze(deepCopy(def)));
+      const versions = state.versions.get(def.id) ?? [];
+      versions.push(def.version);
+      state.versions.set(def.id, versions.sort((left, right) => left - right));
       return { ok: true, value: undefined };
     },
     get(ref: TemplateRef): Result<TemplateDefinition> {
@@ -218,17 +231,18 @@ export function createSourceRegistry(): SourceRegistry {
         };
       }
       const definition = state.templates.get(templateKey(parsed.id, parsed.version));
-      if (!definition) {
-        return {
-          ok: false,
-          error: {
-            code: 'SOURCE_UNAVAILABLE',
-            message: `模板不存在：${ref}`,
-            detail: state.templates.has(templateKey(parsed.id, 0)) ? 'version_mismatch' : 'not_found',
-          },
-        };
+      if (definition) {
+        return { ok: true, value: definition };
       }
-      return { ok: true, value: definition };
+      const known = state.versions.get(parsed.id);
+      return {
+        ok: false,
+        error: {
+          code: 'SOURCE_UNAVAILABLE',
+          message: `模板不存在：${ref}`,
+          detail: known ? 'version_mismatch' : 'not_found',
+        },
+      };
     },
     size(): number {
       return state.templates.size;
@@ -255,12 +269,24 @@ function validateTemplateDefinition(def: TemplateDefinition): IUIError | null {
   if (root === null) {
     return { code: 'INVALID_FIELD', message: '模板必须只有一个根组件', path: '/components' };
   }
-  const tree = validateComponentTree(def.components, root, '/components');
+  const tree = validateComponentTree(def.components, root, '/components', {
+    inlineBytes: Number.MAX_SAFE_INTEGER,
+    expandedBytes: Number.MAX_SAFE_INTEGER,
+    nodes: Number.MAX_SAFE_INTEGER,
+    fields: Number.MAX_SAFE_INTEGER,
+    depth: Number.MAX_SAFE_INTEGER,
+    actions: Number.MAX_SAFE_INTEGER,
+    rowsPerPage: Number.MAX_SAFE_INTEGER,
+    sourceRefTtlMs: 0,
+    confirmationTtlMs: 0,
+    draftTtlMs: 0,
+    readonlyTtlMs: 0,
+  });
   if (!tree.ok) {
     return tree.error;
   }
   for (const component of def.components) {
-    if (!isKnownComponentType(component.type)) {
+    if (!(COMPONENT_TYPES as readonly string[]).includes(component.type)) {
       return {
         code: 'INVALID_FIELD',
         message: `模板含未知组件类型：${component.type}`,
@@ -299,11 +325,7 @@ function validateTemplateDefinition(def: TemplateDefinition): IUIError | null {
   if (schemaError) {
     return schemaError;
   }
-  return validateSchemaSubset(def.uiSchema, '/uiSchema');
-}
-
-function isKnownComponentType(type: string): boolean {
-  return (COMPONENT_TYPES as readonly string[]).includes(type);
+  return validateUiSchemaSubset(def.uiSchema, '/uiSchema');
 }
 
 /**
@@ -334,7 +356,7 @@ export function issueSourceRef(
   if (schemaError) {
     return { ok: false, error: schemaError };
   }
-  const uiSchemaError = validateSchemaSubset(input.uiSchema, '/uiSchema');
+  const uiSchemaError = validateUiSchemaSubset(input.uiSchema, '/uiSchema');
   if (uiSchemaError) {
     return { ok: false, error: uiSchemaError };
   }
@@ -358,6 +380,10 @@ export function issueSourceRef(
         },
       };
     }
+  }
+  const descriptorCheck = validateActionDescriptors(input.actionDescriptors, '/actionDescriptors');
+  if (!descriptorCheck.ok) {
+    return { ok: false, error: descriptorCheck.error };
   }
   const declaredIds = new Set(input.actions.map((action) => action.id));
   const descriptorIds = new Set(input.actionDescriptors.map((action) => action.id));
@@ -383,27 +409,90 @@ export function issueSourceRef(
       };
     }
   }
+  for (const descriptor of input.actionDescriptors) {
+    const request = input.actions.find((action) => action.id === descriptor.id);
+    if (!request) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_FIELD',
+          message: `有效动作没有对应的来源请求：${descriptor.id}`,
+          path: '/actionDescriptors',
+        },
+      };
+    }
+    if (request.kind !== descriptor.kind) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_FIELD',
+          message: `有效动作的类别与来源请求不一致：${descriptor.id}`,
+          path: '/actionDescriptors',
+        },
+      };
+    }
+    for (const key of ['read', 'write'] as const) {
+      const declared = request[key];
+      const effective = descriptor[key] ?? [];
+      if (declared === undefined) {
+        if (effective.length > 0) {
+          return {
+            ok: false,
+            error: {
+              code: 'INVALID_FIELD',
+              message: `有效动作的 ${key} 超出来源请求声明：${descriptor.id}`,
+              path: '/actionDescriptors',
+            },
+          };
+        }
+        continue;
+      }
+      for (const pointer of effective) {
+        if (!declared.includes(pointer)) {
+          return {
+            ok: false,
+            error: {
+              code: 'INVALID_FIELD',
+              message: `有效动作的 ${key} 超出来源请求声明：${descriptor.id}`,
+              path: '/actionDescriptors',
+            },
+          };
+        }
+      }
+    }
+  }
   const expiresAtMs = input.now.getTime() + 900000;
   const expiresAt = new Date(expiresAtMs).toISOString();
-  const ref = `src_${randomBytes(12).toString('hex')}`;
-  state.refs.set(ref, {
+  const ref = `src_${randomSuffix()}`;
+  state.refs.set(
     ref,
-    scope: { ...input.scope },
-    templateId: template.value.id,
-    templateVersion: template.value.version,
-    sourceVersion: input.sourceVersion,
-    schema: input.schema,
-    uiSchema: input.uiSchema,
-    initial: input.initial,
-    fieldMeta: input.fieldMeta,
-    issues: input.issues,
-    actions: input.actions,
-    actionDescriptors: input.actionDescriptors,
-    components: template.value.components,
-    expiresAt,
-    expiresAtMs,
-  });
+    deepFreeze({
+      ref,
+      scope: { ...input.scope },
+      templateId: template.value.id,
+      templateVersion: template.value.version,
+      sourceVersion: input.sourceVersion,
+      schema: deepCopy(input.schema),
+      uiSchema: deepCopy(input.uiSchema),
+      initial: deepCopy(input.initial),
+      fieldMeta: deepCopy(input.fieldMeta),
+      issues: deepCopy(input.issues),
+      actions: deepCopy(input.actions),
+      actionDescriptors: deepCopy(input.actionDescriptors),
+      components: deepCopy(template.value.components),
+      templateFingerprint: templateFingerprintOf(template.value),
+      expiresAt,
+      expiresAtMs,
+    }),
+  );
   return { ok: true, value: { ref, expiresAt } };
+}
+
+/** 生成 24 位小写十六进制随机后缀，浏览器与 Node 通用。 */
+function randomSuffix(): string {
+  const bytes = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function isScope(scope: Scope): boolean {
@@ -516,16 +605,11 @@ export function resolveSource(
       },
     };
   }
-  const snapshot: SourceSnapshot = {
+  const snapshot: SourceSnapshot = deepFreeze({
     ref: issued.ref,
     templateId: issued.templateId,
     templateVersion: issued.templateVersion,
-    templateFingerprint: fingerprintOf(
-      template.value.components,
-      template.value.actions,
-      template.value.schema,
-      template.value.uiSchema,
-    ),
+    templateFingerprint: issued.templateFingerprint,
     sourceVersion: issued.sourceVersion,
     schema: issued.schema,
     uiSchema: issued.uiSchema,
@@ -534,16 +618,17 @@ export function resolveSource(
     issues: issued.issues,
     actions: issued.actions,
     actionDescriptors: issued.actionDescriptors,
-    components: template.value.components,
+    components: issued.components,
     expiresAt: issued.expiresAt,
-    scope: issued.scope,
-  };
+    scope: { ...issued.scope },
+  });
   return { ok: true, value: snapshot };
 }
 
 /**
  * 展开来源：把模板组件、动作、初始数据与字段元数据组合成视图。
  *
+ * 视图动作是模型可申请的请求，宿主属性只出现在顶层有效动作清单里；
  * 写权限随视图一起给出，展开后的视图可独立判断 AI 更新是否越权。
  */
 export function expand(source: SourceSnapshot): ExpandedSource {
@@ -556,10 +641,15 @@ export function expand(source: SourceSnapshot): ExpandedSource {
       }
     }
   }
-  const formById = new Map<string, Component>();
   for (const component of components) {
-    if (component.type === 'Form') {
-      formById.set(component.id, component);
+    if (component.type !== 'Form') {
+      continue;
+    }
+    if (component.schema === undefined) {
+      component.schema = source.schema;
+    }
+    if (component.uiSchema === undefined) {
+      component.uiSchema = source.uiSchema;
     }
   }
   for (const field of source.fieldMeta) {
@@ -568,25 +658,26 @@ export function expand(source: SourceSnapshot): ExpandedSource {
       simple.writable = field.writable;
       continue;
     }
-    const form = findFormForPath(components, field.path);
-    if (!form) {
-      continue;
+    for (const path of expandFieldPaths(source.initial, field.path)) {
+      const form = findFormForPath(components, path);
+      if (!form) {
+        continue;
+      }
+      const metadata: FieldMeta = { path, label: field.label, writable: field.writable };
+      if (field.group !== undefined) {
+        metadata.group = field.group;
+      }
+      if (field.origin !== undefined) {
+        metadata.origin = field.origin;
+      }
+      form.fieldMeta = [...(form.fieldMeta ?? []), metadata];
     }
-    const metadata: FieldMeta = { path: field.path, label: field.label, writable: field.writable };
-    if (field.group !== undefined) {
-      metadata.group = field.group;
-    }
-    if (field.origin !== undefined) {
-      metadata.origin = field.origin;
-    }
-    const existing = form.fieldMeta ?? [];
-    form.fieldMeta = [...existing, metadata];
   }
   const view: InlineView = {
     modes: ['inline', 'fullscreen'],
     root: inferRoot(components) ?? components[0]?.id ?? 'template',
     components,
-    actions: orderActions(source.actions, source.actionDescriptors),
+    actions: source.actions.map((action) => ({ ...action })),
   };
   const fields = source.fieldMeta.flatMap((field) =>
     expandFieldPaths(source.initial, field.path).map((path) => {
@@ -601,8 +692,8 @@ export function expand(source: SourceSnapshot): ExpandedSource {
     view,
     data: source.initial,
     fields,
-    actions: source.actionDescriptors,
-    fingerprint: fingerprintOf(source.components, source.actions, source.schema, source.uiSchema),
+    actions: orderActions(source.actions, source.actionDescriptors),
+    fingerprint: source.templateFingerprint,
   };
 }
 

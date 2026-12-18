@@ -8,16 +8,22 @@ export { IUI_ERRORS, fromStudioError, toStudioError } from './errors.js';
 
 export { canonicalize, parseStrictJSON } from './canonical.js';
 
+export { sha256Hex } from './sha256.js';
+
 export type {
   ActionDescriptor,
+  ActionId,
   ActionKind,
   ActionRequest,
   Capabilities,
   Change,
   Component,
+  ComponentTreeShape,
   ComponentType,
   Confirmation,
+  DataType,
   DispatchIntent,
+  FieldDeclaration,
   FieldMeta,
   FileRef,
   HostEvent,
@@ -42,7 +48,9 @@ export type {
   ToolIntent,
   UpdateIntent,
   CloseIntent,
+  ValidationState,
   View,
+  ViewDeclarations,
   ViewMode,
   Writable,
 } from './validate.js';

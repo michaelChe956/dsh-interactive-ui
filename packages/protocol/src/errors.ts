@@ -253,9 +253,11 @@ export function fromStudioError(
   if (httpStatus === 403) {
     return 'ACCESS_DENIED';
   }
-  const mapped = STUDIO_CODE_MAP[code];
-  if (mapped) {
-    return mapped;
+  if (httpStatus === 500 && Object.hasOwn(STUDIO_CODE_MAP, code)) {
+    const mapped = STUDIO_CODE_MAP[code];
+    if (mapped) {
+      return mapped;
+    }
   }
   return 'HOST_UNAVAILABLE';
 }
