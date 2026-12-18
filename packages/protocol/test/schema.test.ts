@@ -4229,6 +4229,40 @@ describe('声明索引回归', () => {
       expect(aiWritablePaths(present.view)).toEqual([path]);
       resetOk(present, path);
     });
+
+    it('容器类型先读显式 type：带 properties 的数组仍丢弃行保护，带 items 的对象仍保留数字属性保护', () => {
+      const schema = {
+        type: 'object',
+        properties: {
+          lines: { type: 'array', properties: {}, items: { type: 'object', properties: { amount: { type: 'string' } } } },
+          summary: {
+            type: 'object',
+            items: { type: 'object', properties: { amount: { type: 'string' } } },
+            properties: { '2024': { type: 'string' } },
+          },
+        },
+      };
+      const form = formComponent('form', schema);
+      // 两者都缺失：数组没有任何行，行保护丢弃；对象上的数字属性只是缺值字段，保护保留。
+      const missing = expectOk(
+        validateSnapshot(
+          snapshotRaw(stackView([form]), { form: {} }, { protected: ['/form/lines/0/amount', '/form/summary/2024'] }),
+          CAPS,
+        ),
+      );
+      expect(missing.protected).toEqual(['/form/summary/2024']);
+      resetRejected(missing, '/form/lines/0/amount');
+      resetOk(missing, '/form/summary/2024');
+      // 数组实际有一行：保护保留。
+      const present = expectOk(
+        validateSnapshot(
+          snapshotRaw(stackView([form]), { form: { lines: [{ amount: '1' }] } }, { protected: ['/form/lines/0/amount'] }),
+          CAPS,
+        ),
+      );
+      expect(present.protected).toEqual(['/form/lines/0/amount']);
+      resetOk(present, '/form/lines/0/amount');
+    });
   });
 
   describe('F03 记录清空后同样归一化', () => {

@@ -1387,6 +1387,23 @@ export function collectFormFields(
 }
 
 /**
+ * Schema 节点声明的容器类型。先读显式 type：数组上的 properties 对数组实例不生效，不表示对象；
+ * 只有 type 缺失时才按 items 或 properties 推断；都不是为空。
+ */
+function containerKindOf(node: Record<string, unknown>): 'array' | 'object' | undefined {
+  if (node.type === 'array') {
+    return 'array';
+  }
+  if (node.type === 'object') {
+    return 'object';
+  }
+  if (node.type !== undefined) {
+    return undefined;
+  }
+  return isCollectionNode(node) ? 'array' : isPlainObject(node.properties) ? 'object' : undefined;
+}
+
+/**
  * 表单 Schema 在绝对地址上声明的容器类型。多张表单的说法不一致时取保守的对象；确定不了为空。
  */
 function declaredContainer(schemas: readonly Component[], path: string): 'array' | 'object' | undefined {
@@ -1396,10 +1413,11 @@ function declaredContainer(schemas: readonly Component[], path: string): 'array'
     if (!isPlainObject(node)) {
       continue;
     }
-    if (isPlainObject(node.properties)) {
+    const declared = containerKindOf(node);
+    if (declared === 'object') {
       return 'object';
     }
-    if (isCollectionNode(node)) {
+    if (declared === 'array') {
       kind = 'array';
     }
   }
