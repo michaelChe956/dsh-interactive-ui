@@ -1939,6 +1939,38 @@ describe('发布 Schema 与校验器一致', () => {
         intent: { kind: 'close', surfaceId: 'sf_7n2', baseRevision: 1 },
         accepted: false,
       },
+      {
+        name: '模板视图夹带额外键',
+        intent: {
+          kind: 'present',
+          title: '标题',
+          summary: '摘要',
+          view: { modes: ['inline'], template: 'review@3', extra: true },
+          sourceRef: 'src_a9f',
+        },
+        accepted: false,
+      },
+      {
+        name: '意图数据不是对象',
+        intent: {
+          kind: 'present',
+          title: '标题',
+          summary: '摘要',
+          view: inlineViewFixture,
+          data: [],
+        },
+        accepted: false,
+      },
+      {
+        name: '基线版本超出安全整数',
+        intent: {
+          kind: 'update',
+          surfaceId: 'sf_7n2',
+          baseRevision: 9007199254740992,
+          changes: [{ op: 'set', path: '/period', value: '30d' }],
+        },
+        accepted: false,
+      },
     ];
     for (const testCase of cases) {
       const schemaAccepted = validate(testCase.intent) === true;
@@ -1973,6 +2005,13 @@ describe('发布 Schema 与校验器一致', () => {
       id: `a${index}`,
       kind: 'local',
     }));
+    const manyDescriptors = Array.from({ length: 33 }, (_, index) => ({
+      id: `a${index}`,
+      kind: 'local',
+      prepare: 'none',
+      executable: true,
+      terminal: false,
+    }));
     const snapshotCases: { name: string; snapshot: Record<string, unknown>; accepted: boolean }[] = [
       { name: '合法快照', snapshot: validSnapshot, accepted: true },
       { name: '快照的数据不是对象', snapshot: { ...validSnapshot, data: [] }, accepted: false },
@@ -1989,6 +2028,41 @@ describe('发布 Schema 与校验器一致', () => {
       {
         name: '快照动作超限',
         snapshot: { ...validSnapshot, view: { ...snapshotView, actions: manyActions } },
+        accepted: false,
+      },
+      {
+        name: '快照顶层描述符超限',
+        snapshot: { ...validSnapshot, actions: manyDescriptors },
+        accepted: false,
+      },
+      {
+        name: '快照回执状态版本超出安全整数',
+        snapshot: {
+          ...validSnapshot,
+          receipts: [
+            {
+              operationId: 'op_1',
+              actionId: 'analyze',
+              status: 'succeeded',
+              statusVersion: 9007199254740992,
+              revision: 1,
+            },
+          ],
+        },
+        accepted: false,
+      },
+      {
+        name: '快照预检数据版本超出安全整数',
+        snapshot: {
+          ...validSnapshot,
+          validation: {
+            dataRevision: 9007199254740992,
+            templateFingerprint: 'abc',
+            sourceVersion: 'v1',
+            ruleVersion: 'r1',
+            issues: [],
+          },
+        },
         accepted: false,
       },
     ];
