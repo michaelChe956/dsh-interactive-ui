@@ -3906,7 +3906,8 @@ describe('声明索引回归', () => {
         materialized('/orders/0/lines', 'user'),
       ]);
       expect(aiWritablePaths(view)).toEqual([]);
-      expect(userWritablePaths(view)).toEqual(['/orders/0/lines']);
+      // 物化的集合条目只表示结构可整体设置，不列入授权清单。
+      expect(userWritablePaths(view)).toEqual([]);
       const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ['/orders/0/lines'] }), CAPS));
       setOk(snapshot, '/orders/0/lines', [{ year: '2024' }]);
     });
@@ -3976,9 +3977,14 @@ describe('声明索引回归', () => {
       const filled = rows(500);
       setOk(initial, '/items', filled);
       // 变更应用后，宿主用同一份视图配更新后的数据重新校验：物化的集合条目保留为精确地址，
-      // 可整体改写但不再计字段；500 个行字段按 Schema 与当前数据声明。
+      // 可整体改写但不再计字段；500 个行字段按 Schema 与当前数据声明，并各自带上物化的权限条目。
       const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { data: { items: filled } }), CAPS));
-      expect(metaOf(snapshot.view)).toEqual([materialized('/items', 'user')]);
+      const meta = metaOf(snapshot.view) ?? [];
+      // 按记录顺序重建：先是 500 个行叶子，最后是只作精确地址的集合条目。
+      expect(meta).toHaveLength(501);
+      expect(meta[500]).toEqual(materialized('/items', 'user'));
+      expect(userWritablePaths(snapshot.view)).toEqual(filled.map((_, index) => `/items/${index}/amount`));
+      expect(aiWritablePaths(snapshot.view)).toEqual([]);
       setOk(snapshot, '/items', rows(1));
       resetOk(snapshot, '/items');
       setOk(snapshot, '/items/499/amount', '9');
@@ -4081,6 +4087,105 @@ describe('声明索引回归', () => {
         'INVALID_FIELD',
       );
       expect(error.path).toBe('/protected/0');
+    });
+  });
+
+  describe('F01 归一化视图按当前数组形态重建行级权限', () => {
+    const rows = (count: number): Record<string, string>[] => Array.from({ length: count }, () => ({ amount: '1' }));
+    const itemsForm = (writable?: Writable): TemplateDefinition =>
+      templateOf([
+        {
+          id: 'items',
+          type: 'Form',
+          bind: '/items',
+          schema: ITEMS_SCHEMA,
+          ...(writable === undefined ? {} : { writable }),
+        },
+      ]);
+    /** 宿主应用变更后的往返：上一份校验结果里的视图配新数据再校验，仍经 JSON 序列化。 */
+    const revalidate = (previous: SurfaceSnapshot, items: unknown): SurfaceSnapshot =>
+      expectOk(
+        validateSnapshot(
+          JSON.parse(JSON.stringify(snapshotRaw(previous.view, { items }, { actions: previous.actions }))),
+          CAPS,
+        ),
+      );
+
+    it('空 → 1 行 → 2 行 → 1 行：清单跟随当前行叶子，非空集合路径不列入', () => {
+      const expanded = sourceFixture(itemsForm('both')).expand({ items: [] }, []);
+      const initial = expectOk(validateSnapshot(roundTripped(expanded), CAPS));
+      // 空集合的物化条目只表示结构可整体设置，不列入授权清单。
+      expect(aiWritablePaths(initial.view)).toEqual([]);
+      expect(userWritablePaths(initial.view)).toEqual([]);
+      setOk(initial, '/items', rows(1));
+      let snapshot = revalidate(initial, rows(1));
+      for (const paths of [aiWritablePaths(snapshot.view), userWritablePaths(snapshot.view)]) {
+        expect(paths).toEqual(['/items/0/amount']);
+      }
+      setOk(snapshot, '/items/0/amount', '9');
+      setOk(snapshot, '/items', rows(2));
+      snapshot = revalidate(snapshot, rows(2));
+      for (const paths of [aiWritablePaths(snapshot.view), userWritablePaths(snapshot.view)]) {
+        expect(paths).toEqual(['/items/0/amount', '/items/1/amount']);
+      }
+      setOk(snapshot, '/items/1/amount', '9');
+      snapshot = revalidate(snapshot, rows(1));
+      for (const paths of [aiWritablePaths(snapshot.view), userWritablePaths(snapshot.view)]) {
+        expect(paths).toEqual(['/items/0/amount']);
+      }
+      setOk(snapshot, '/items/0/amount', '9');
+      resetRejected(snapshot, '/items/1/amount');
+      setRejected(snapshot, '/items/1/amount', '9');
+    });
+
+    it('表单 writable 为 none 且没有来源条目时，新增行不列入任何清单', () => {
+      const expanded = sourceFixture(itemsForm('none')).expand({ items: [] }, []);
+      const initial = expectOk(validateSnapshot(roundTripped(expanded), CAPS));
+      const snapshot = revalidate(initial, rows(1));
+      expect(aiWritablePaths(snapshot.view)).toEqual([]);
+      expect(userWritablePaths(snapshot.view)).toEqual([]);
+    });
+
+    it('表单没有声明 writable 时，新增行按默认权限列入人工清单', () => {
+      const expanded = sourceFixture(itemsForm()).expand({ items: [] }, []);
+      const initial = expectOk(validateSnapshot(roundTripped(expanded), CAPS));
+      const snapshot = revalidate(initial, rows(1));
+      expect(aiWritablePaths(snapshot.view)).toEqual([]);
+      expect(userWritablePaths(snapshot.view)).toEqual(['/items/0/amount']);
+    });
+  });
+
+  describe('F02 只有数字段确实是行号时才丢弃保护', () => {
+    it('缺值对象下的数字属性保留保护，缺值数组下的真实行号丢弃保护', () => {
+      const schema = {
+        type: 'object',
+        properties: {
+          summary: { type: 'object', properties: { '2024': { type: 'string' } } },
+          lines: { type: 'array', items: { type: 'object', properties: { amount: { type: 'string' } } } },
+        },
+      };
+      const snapshot = expectOk(
+        validateSnapshot(
+          snapshotRaw(stackView([formComponent('form', schema)]), { form: {} }, {
+            protected: ['/form/summary/2024', '/form/lines/0/amount'],
+          }),
+          CAPS,
+        ),
+      );
+      expect(snapshot.protected).toEqual(['/form/summary/2024']);
+      // 缺值对象的数字属性仍是可写回的缺值字段；缺值数组的行地址没有声明。
+      resetOk(snapshot, '/form/summary/2024');
+      resetRejected(snapshot, '/form/lines/0/amount');
+    });
+
+    it('没有 Schema 可据以判断容器类型时，条目与保护都保守保留', () => {
+      const entry = field('/form/summary/2024', 'user');
+      const definition = stackView([formComponent('form', {}, [entry])]);
+      const snapshot = expectOk(
+        validateSnapshot(snapshotRaw(definition, { form: {} }, { protected: ['/form/summary/2024'] }), CAPS),
+      );
+      expect(snapshot.protected).toEqual(['/form/summary/2024']);
+      resetOk(snapshot, '/form/summary/2024');
     });
   });
 

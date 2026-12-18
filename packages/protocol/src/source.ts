@@ -26,6 +26,7 @@ import {
   isArrayIndex,
   isPlainObject,
   isRestrictedPointer,
+  schemaNodeAt,
   settleWritable,
   type FormFieldRecord,
   validateActionDescriptors,
@@ -181,35 +182,6 @@ interface SourceProjectionInput {
 interface SourceProjection {
   components: Component[];
   fields: { path: string; label: string; group?: string }[];
-}
-
-/**
- * 沿模板段在 Schema 里定位节点，按节点类型分派：数组节点进入 items，段是规范下标才消费，
- * 否则视作省略的行号；对象节点只读自有属性。数字键只在数组节点当行号。
- */
-function schemaNodeAt(schema: unknown, segments: string[]): unknown {
-  let node = schema;
-  let index = 0;
-  while (index < segments.length) {
-    const segment = segments[index];
-    if (!isPlainObject(node) || segment === undefined) {
-      return undefined;
-    }
-    if (node.type === 'array' || (node.type === undefined && isPlainObject(node.items))) {
-      node = node.items;
-      if (isArrayIndex(segment)) {
-        index += 1;
-      }
-      continue;
-    }
-    const properties = node.properties;
-    if (!isPlainObject(properties) || !hasOwn(properties, segment)) {
-      return undefined;
-    }
-    node = properties[segment];
-    index += 1;
-  }
-  return node;
 }
 
 /**

@@ -1197,6 +1197,52 @@ export function isArrayIndex(segment: string): boolean {
   return /^(0|[1-9][0-9]*)$/.test(segment);
 }
 
+/** Schema 节点是否为数组集合：type 为 array，或没有 type 而 items 是普通对象。 */
+export function isCollectionNode(node: unknown): boolean {
+  return isPlainObject(node) && (node.type === 'array' || (node.type === undefined && isPlainObject(node.items)));
+}
+
+/**
+ * 沿模板段在 Schema 里定位节点，按节点类型分派：数组节点进入 items，段是规范下标才消费，
+ * 否则视作省略的行号；对象节点只读自有属性。数字键只在数组节点当行号。
+ */
+export function schemaNodeAt(schema: unknown, segments: string[]): unknown {
+  let node = schema;
+  let index = 0;
+  while (index < segments.length) {
+    const segment = segments[index];
+    if (!isPlainObject(node) || segment === undefined) {
+      return undefined;
+    }
+    if (isCollectionNode(node)) {
+      node = node.items;
+      if (isArrayIndex(segment)) {
+        index += 1;
+      }
+      continue;
+    }
+    const properties = node.properties;
+    if (!isPlainObject(properties) || !hasOwn(properties, segment)) {
+      return undefined;
+    }
+    node = properties[segment];
+    index += 1;
+  }
+  return node;
+}
+
+/** 表单 Schema 在绝对地址上的节点：地址就是绑定时是整个 Schema，越出绑定子树时为空。 */
+function schemaNodeAtAddress(component: Component, path: string): unknown {
+  const bind = typeof component.bind === 'string' ? component.bind : '';
+  if (path === bind) {
+    return component.schema;
+  }
+  if (bind !== '' && !path.startsWith(`${bind}/`)) {
+    return undefined;
+  }
+  return schemaNodeAt(component.schema, path.slice(bind.length + 1).split('/'));
+}
+
 function schemaTypeOf(schema: Record<string, unknown>): DataType {
   const type = schema.type;
   if (type === 'string') {
@@ -1233,6 +1279,7 @@ function schemaTypeOf(schema: Record<string, unknown>): DataType {
  *   与当前数据枚举出的记录里；任何条目的行地址都必须对当前数组长度成立。过期条目不计数。
  * - 集合路径条目指向当前有行的数组时只是精确地址（filledCollection）：不计字段，字段数只算行叶子；
  *   数组为空时它仍是计 1 的集合字段。
+ * - 没有数据时，物化的集合条目只说明结构可整体设置，不是授权路径，不进入记录。
  */
 export function collectFormFields(
   component: Component,
@@ -1293,6 +1340,8 @@ export function collectFormFields(
   // 只有元数据的字段也是真声明；与 Schema 同路径时并入同一条记录，只计一次。
   // 有数据时先按当前形态处理不在上面枚举结果里的条目；没有数据时无从核对，照旧保留。
   const byPath = new Map(records.map((record) => [record.path, record]));
+  // 只有这个表单的 Schema 能说明断开的容器是不是数组。
+  const declaredBy: Component[] = [component];
   for (const meta of Array.isArray(component.fieldMeta) ? component.fieldMeta : []) {
     if (fieldCount >= limit) {
       break;
@@ -1301,8 +1350,17 @@ export function collectFormFields(
       continue;
     }
     let existing = byPath.get(meta.path);
+    if (
+      data === undefined &&
+      meta.materialized === true &&
+      existing === undefined &&
+      isCollectionNode(schemaNodeAtAddress(component, meta.path))
+    ) {
+      // 没有数据时，物化的集合条目只说明结构可整体设置，不是授权路径，不进入清单。
+      continue;
+    }
     if (data !== undefined && existing === undefined) {
-      if (isStaleRowAddress(data, meta.path)) {
+      if (isStaleRowAddress(data, meta.path, declaredBy)) {
         continue;
       }
       const current = resolvePointer(data, meta.path);
@@ -1329,11 +1387,13 @@ export function collectFormFields(
 }
 
 /**
- * 字段地址是否已对当前数据不成立：经过数组的下标越界，或下标落到的容器不是数组也不是对象。
- * 对象缺键只是缺值地址，不算过期；但容器断开后若还有下标段，那一行就不存在。
+ * 地址里的行号是否已对当前数据不成立：真实数组上的下标越界，或数组为空。
+ * 容器缺失、为 null 或是标量时，只有 schemas 里有 Schema 把那个容器声明为数组才按行号判定；
+ * 声明为对象或无法确定时保守认为地址仍成立，缺值对象里的数字属性名不是行号。
  */
-function isStaleRowAddress(data: unknown, path: string): boolean {
+function isStaleRowAddress(data: unknown, path: string, schemas: readonly Component[]): boolean {
   let current = data;
+  let container = '';
   const segments = path.slice(1).split('/');
   for (let index = 0; index < segments.length; index += 1) {
     const segment = segments[index];
@@ -1349,12 +1409,21 @@ function isStaleRowAddress(data: unknown, path: string): boolean {
         return true;
       }
       current = current[row];
+      container = `${container}/${segment}`;
       continue;
     }
     if (!isPlainObject(current) || !hasOwn(current, segment)) {
-      return segments.slice(index).some(isArrayIndex);
+      // 容器在这里断开：剩余段里第一个下标只有在它所在的容器被声明为数组时才是行号。
+      const rest = segments.slice(index);
+      const rowIndex = rest.findIndex(isArrayIndex);
+      if (rowIndex < 0) {
+        return false;
+      }
+      const arrayPath = container + rest.slice(0, rowIndex).map((part) => `/${part}`).join('');
+      return schemas.some((form) => isCollectionNode(schemaNodeAtAddress(form, arrayPath)));
     }
     current = current[segment];
+    container = `${container}/${segment}`;
   }
   return false;
 }
@@ -1946,24 +2015,55 @@ function validateInlineView(
   }
   return {
     ok: true,
-    value: { view: withoutStaleFieldMeta(view, formRecords), dropped: typed.value.dropped, declarations },
+    value: { view: normalizeFieldMeta(view, formRecords, declarations), dropped: typed.value.dropped, declarations },
   };
 }
 
 /**
- * 校验后的视图不保留过期的字段元数据：按当前数据已不成立的地址不在逐表单记录里，
- * 剔除之后不带数据的权限清单也读不到它。只改写副本，调用方传入的视图原样不动。
+ * 校验后的视图按当前数据归一字段元数据。来源显式声明的条目原样保留；过期地址的条目移除；
+ * 已有的物化条目按当前最终权限重建；没有来源条目的行叶子记录（没有数据时看不到）补上带
+ * 最终权限的物化条目，单参数清单才列得出当前行。只改写副本，调用方传入的视图原样不动。
  */
-function withoutStaleFieldMeta(view: InlineView, formRecords: Map<string, FormFieldRecord[]>): InlineView {
+function normalizeFieldMeta(
+  view: InlineView,
+  formRecords: Map<string, FormFieldRecord[]>,
+  declarations: DeclarationIndex,
+): InlineView {
+  const writableAt = new Map(declarations.fields.map((field) => [field.path, field.writable]));
   const components = view.components.map((component) => {
     const records = formRecords.get(component.id);
-    if (component.fieldMeta === undefined || records === undefined) {
+    if (records === undefined || records.length === 0) {
       return component;
     }
-    const live = new Set(records.map((record) => record.path));
-    return component.fieldMeta.every((meta) => live.has(meta.path))
+    const current = component.fieldMeta ?? [];
+    const entries = new Map(current.map((meta) => [meta.path, meta]));
+    const visible = new Set(
+      collectFormFields(component, undefined, Number.MAX_SAFE_INTEGER).map((record) => record.path),
+    );
+    const next: FieldMeta[] = [];
+    for (const record of records) {
+      const entry = entries.get(record.path);
+      const writable = writableAt.get(record.path);
+      if (entry !== undefined && entry.materialized !== true) {
+        next.push(entry);
+      } else if (writable === undefined) {
+        // 不是字段的记录（有行的集合路径）只是精确地址：保留原条目，不提供权限。
+        if (entry !== undefined) {
+          next.push(entry);
+        }
+      } else if (entry !== undefined || (record.kind === 'field' && !visible.has(record.path))) {
+        // 物化条目按当前最终权限重建；没有数据时仍可见的记录由 Schema 自己声明，不必物化；
+        // 空集合与缺值集合由枚举自己声明，只保留已有的条目。
+        if (entry !== undefined && entry.writable === writable) {
+          next.push(entry);
+        } else {
+          next.push({ path: record.path, label: record.path, writable, materialized: true });
+        }
+      }
+    }
+    return next.length === current.length && next.every((meta, index) => meta === current[index])
       ? component
-      : { ...component, fieldMeta: component.fieldMeta.filter((meta) => live.has(meta.path)) };
+      : { ...component, fieldMeta: next };
   });
   return components.every((component, index) => component === view.components[index])
     ? view
@@ -2484,6 +2584,8 @@ export function validateSnapshot(
     const seen = new Set<string>();
     const protectedPaths: string[] = [];
     const { exactDeclared } = viewResult.value.declarations;
+    // 保护路径不属于某一张表单：任何表单的 Schema 把断开的容器声明为数组，才按行号判定过期。
+    const forms = viewResult.value.view.components.filter((component) => component.type === 'Form');
     for (let index = 0; index < raw.protected.length; index += 1) {
       const pointer = raw.protected[index];
       if (!isRestrictedPointer(pointer)) {
@@ -2502,7 +2604,7 @@ export function validateSnapshot(
       }
       seen.add(pointer);
       // 指向已不存在行地址的保护条目自然过期：丢弃而不是拒绝，它已经保护不了任何东西。
-      if (isStaleRowAddress(snapshot.data, pointer)) {
+      if (isStaleRowAddress(snapshot.data, pointer, forms)) {
         continue;
       }
       if (!exactDeclared(pointer)) {
