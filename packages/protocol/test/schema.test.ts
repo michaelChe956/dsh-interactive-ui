@@ -2439,10 +2439,11 @@ describe('来源动作一致性与数组行权限', () => {
     const items = view.components.find((component) => component.id === 'items');
     expect(items?.fieldMeta).toEqual([
       { path: '/items/0/amount', label: '首行金额', writable: 'ai' },
+      { path: '/items/1/amount', label: '/items/1/amount', writable: 'user' },
     ]);
     expect(aiWritablePaths(view)).toEqual(['/items/0/amount']);
-    // 行 1 没有来源元数据，保持 Schema 字段的默认权限，不会被首行指针广播。
-    expect(userWritablePaths(view)).toEqual(['/amount']);
+    // 行 1 没有来源元数据：物化为默认权限 user，不会被首行指针广播成 ai。
+    expect(userWritablePaths(view)).toEqual(['/amount', '/items/1/amount']);
   });
 
   it('显式行指针与行模板对同一具体路径给出不同权限时签发被拒绝', () => {
@@ -3364,6 +3365,11 @@ describe('声明索引回归', () => {
     return snapshotRaw(inlineView(expanded.view), expanded.data, { actions: expanded.actions, ...extra });
   }
 
+  /** 展开结果组装成快照原文后再经 JSON 往返：宿主与 Go 实际收到的就是序列化后的内容。 */
+  function roundTripped(expanded: ExpandedSource, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return JSON.parse(JSON.stringify(expandedRaw(expanded, extra)));
+  }
+
   function formComponent(id: string, schema: Record<string, unknown>, fieldMeta?: FieldMeta[]): Component {
     return {
       id,
@@ -3439,7 +3445,7 @@ describe('声明索引回归', () => {
         ]);
         expect(aiWritablePaths(view)).toEqual(ROWS);
         expect(userWritablePaths(view)).toEqual([]);
-        const snapshot = expectOk(validateSnapshot(expandedRaw(expanded, { protected: ROWS }), CAPS));
+        const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ROWS }), CAPS));
         setOk(snapshot, '/items/0/amount', '9.00');
         resetOk(snapshot, '/items/1/amount');
       },
@@ -3455,7 +3461,8 @@ describe('声明索引回归', () => {
 
     /**
      * 每种组合在两种组件次序下的期望清单；conflict 给出签发必须指向的具体地址。
-     * 清单由一参数接口从展开视图得出：没有来源元数据的数组行不会物化，只有输入与已物化的表单字段可见。
+     * 清单由一参数接口从展开视图得出：数组行没有数据时不可见，展开把每条实际行的最终权限
+     * 物化进表单元数据，没有显式声明的行是 user。
      */
     const PERMISSIONS: {
       name: string;
@@ -3466,10 +3473,10 @@ describe('声明索引回归', () => {
       user: string[];
       conflict?: string;
     }[] = [
-      { name: '都未显式声明', ai: [], user: ['/items/0/amount'] },
+      { name: '都未显式声明', ai: [], user: ROWS },
       { name: '只有来源显式 ai', source: 'ai', ai: ROWS, user: [] },
-      { name: '只有输入显式 ai', input: 'ai', ai: ['/items/0/amount'], user: [] },
-      { name: '只有表单原元数据显式 ai', form: 'ai', ai: ['/items/0/amount'], user: [] },
+      { name: '只有输入显式 ai', input: 'ai', ai: ['/items/0/amount'], user: ['/items/1/amount'] },
+      { name: '只有表单原元数据显式 ai', form: 'ai', ai: ['/items/0/amount'], user: ['/items/1/amount'] },
       { name: '来源与输入同为 ai', source: 'ai', input: 'ai', ai: ROWS, user: [] },
       { name: '来源与表单原元数据同为 ai', source: 'ai', form: 'ai', ai: ROWS, user: [] },
       { name: '来源与输入同为 both', source: 'both', input: 'both', ai: ROWS, user: ROWS },
@@ -3588,7 +3595,7 @@ describe('声明索引回归', () => {
       );
       expect(aiWritablePaths(view)).toEqual(expected);
       expect(userWritablePaths(view)).toEqual([]);
-      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded, { protected: expected }), CAPS));
+      const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: expected }), CAPS));
       const collection = expected.find((path) => !path.endsWith('/amount')) ?? '';
       setOk(snapshot, collection, [{ amount: '2.00' }]);
       resetOk(snapshot, collection);
@@ -3611,7 +3618,7 @@ describe('声明索引回归', () => {
         '/orders/1/items',
         '/orders/2/items/0/amount',
       ]);
-      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded), CAPS));
+      const snapshot = expectOk(validateSnapshot(roundTripped(expanded), CAPS));
       setOk(snapshot, '/orders/2/items/0/amount', '3.00');
       setRejected(snapshot, '/orders/2/items/0/amount', 3);
     });
@@ -3736,7 +3743,10 @@ describe('声明索引回归', () => {
       expect(view.components.find((component) => component.id === 'a')?.fieldMeta).toEqual([
         { path: '/orders/0/items', label: '金额', writable: 'ai' },
       ]);
-      expect(view.components.find((component) => component.id === 'b')?.fieldMeta).toBeUndefined();
+      // b 没有声明 amount：不拿「金额」这条来源文字，只物化自己在该集合地址上的最终权限。
+      expect(view.components.find((component) => component.id === 'b')?.fieldMeta).toEqual([
+        { path: '/orders/0/items', label: '/orders/0/items', writable: 'ai' },
+      ]);
       expect(expanded.fields).toEqual([{ path: '/orders/0/items', label: '金额' }]);
       expect(aiWritablePaths(view)).toEqual(['/orders/0/items']);
       expect(userWritablePaths(view)).toEqual([]);
@@ -3786,6 +3796,8 @@ describe('声明索引回归', () => {
       ]);
       expect(aiWritablePaths(view)).toEqual(['/orders/0/items']);
       expect(userWritablePaths(view)).toEqual([]);
+      const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ['/orders/0/items'] }), CAPS));
+      setOk(snapshot, '/orders/0/items', [{ amount: '1.00', tax: '2.00' }]);
     });
 
     it('U2 一张表单声明两个栏目时取来源首条，另一张仍取自己的栏目', () => {
@@ -3797,6 +3809,8 @@ describe('声明索引回归', () => {
       expect(metaOf(view, 'a')).toEqual([{ path: '/orders/0/items', label: '金额', writable: 'ai' }]);
       expect(metaOf(view, 'b')).toEqual([{ path: '/orders/0/items', label: '税额', writable: 'ai' }]);
       expect(aiWritablePaths(view)).toEqual(['/orders/0/items']);
+      const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ['/orders/0/items'] }), CAPS));
+      setOk(snapshot, '/orders/0/items', [{ amount: '1.00', tax: '2.00' }]);
     });
   });
 
@@ -3827,7 +3841,7 @@ describe('声明索引回归', () => {
       ]);
       expect(aiWritablePaths(view)).toEqual(['/orders']);
       expect(userWritablePaths(view)).toEqual([]);
-      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded, { protected: ['/orders'] }), CAPS));
+      const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ['/orders'] }), CAPS));
       setOk(snapshot, '/orders', [{ items: [{ amount: '1.00' }] }]);
       resetRejected(snapshot, '/orders/items/amount');
     });
@@ -3845,7 +3859,7 @@ describe('声明索引回归', () => {
         { path: '/orders/0/lines', label: '年度', writable: 'ai' },
       ]);
       expect(aiWritablePaths(view)).toEqual(['/orders/0/lines']);
-      const snapshot = expectOk(validateSnapshot(expandedRaw(expanded, { protected: ['/orders/0/lines'] }), CAPS));
+      const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ['/orders/0/lines'] }), CAPS));
       setOk(snapshot, '/orders/0/lines', [{ '2024': '2024' }]);
     });
 
@@ -3858,9 +3872,55 @@ describe('声明索引回归', () => {
       );
       expect(expanded.fields).toEqual([{ path: '/orders/0/lines/2024', label: '年度' }]);
       const view = inlineView(expanded.view);
-      expect(view.components.find((component) => component.id === 'orders')?.fieldMeta).toBeUndefined();
+      // 来源记录没有锚定：表单只拿到缺值集合自己的默认权限，没有来源标签，也不进入 AI 清单。
+      expect(view.components.find((component) => component.id === 'orders')?.fieldMeta).toEqual([
+        { path: '/orders/0/lines', label: '/orders/0/lines', writable: 'user' },
+      ]);
       expect(aiWritablePaths(view)).toEqual([]);
+      expect(userWritablePaths(view)).toEqual(['/orders/0/lines']);
+      const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ['/orders/0/lines'] }), CAPS));
+      setOk(snapshot, '/orders/0/lines', [{ year: '2024' }]);
+    });
+  });
+
+  describe('I02 展开视图物化数组行的最终权限', () => {
+    const metaOf = (view: InlineView): FieldMeta[] | undefined =>
+      view.components.find((component) => component.id === 'items')?.fieldMeta;
+
+    it('U6 表单的通用 writable 物化到实际行，JSON 往返后的快照与清单一致', () => {
+      const definition = templateOf([
+        { id: 'items', type: 'Form', bind: '/items', schema: ITEMS_SCHEMA, writable: 'ai' },
+      ]);
+      const expanded = sourceFixture(definition).expand({ items: [{ amount: '1' }] }, []);
+      const view = inlineView(expanded.view);
+      expect(metaOf(view)).toEqual([{ path: '/items/0/amount', label: '/items/0/amount', writable: 'ai' }]);
+      expect(aiWritablePaths(view)).toEqual(['/items/0/amount']);
       expect(userWritablePaths(view)).toEqual([]);
+      const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ['/items/0/amount'] }), CAPS));
+      setOk(snapshot, '/items/0/amount', '9');
+      setRejected(snapshot, '/items/0/amount', 9);
+    });
+
+    it('U7 表单自带的行级元数据保留，其余行物化为默认权限', () => {
+      const definition = templateOf([
+        {
+          id: 'items',
+          type: 'Form',
+          bind: '/items',
+          schema: ITEMS_SCHEMA,
+          fieldMeta: [field('/items/0/amount', 'none')],
+        },
+      ]);
+      const expanded = sourceFixture(definition).expand({ items: [{ amount: '1' }, { amount: '2' }] }, []);
+      const view = inlineView(expanded.view);
+      expect(metaOf(view)).toEqual([
+        { path: '/items/0/amount', label: '/items/0/amount', writable: 'none' },
+        { path: '/items/1/amount', label: '/items/1/amount', writable: 'user' },
+      ]);
+      expect(aiWritablePaths(view)).toEqual([]);
+      expect(userWritablePaths(view)).toEqual(['/items/1/amount']);
+      const snapshot = expectOk(validateSnapshot(roundTripped(expanded, { protected: ['/items/1/amount'] }), CAPS));
+      setOk(snapshot, '/items/1/amount', '3');
     });
   });
 

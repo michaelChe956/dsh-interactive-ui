@@ -1357,6 +1357,32 @@ function mergeTypes(types: DataType[]): DataType {
   return types.includes('integer') && types.includes('number') && types.length === 2 ? 'integer' : 'unknown';
 }
 
+/** 同一具体路径的权限裁决结果。 */
+export interface SettledWritable {
+  /** 显式声明全相同时的唯一值；没有任何显式声明时为 user。 */
+  writable: Writable;
+  /** 去重后的显式声明多于一个。 */
+  conflict: boolean;
+}
+
+/**
+ * 合并同一具体路径的显式写权限：去重后多于一个即冲突，否则取唯一值，没有显式声明时回退为 user。
+ * 声明索引与来源投影共用这一份裁决，展开时物化的最终权限与校验期采用的权限一致。
+ */
+export function settleWritable(explicit: readonly Writable[]): SettledWritable {
+  const distinct = new Set(explicit);
+  const [only] = distinct;
+  return { writable: only ?? 'user', conflict: distinct.size > 1 };
+}
+
+/** 表单字段记录的显式写权限：自己的元数据优先，否则取表单的通用 writable。 */
+export function formRecordWritable(
+  component: Component,
+  record: FormFieldRecord | undefined,
+): Writable | undefined {
+  return record?.meta?.writable ?? component.writable;
+}
+
 /**
  * 统一解析视图的声明索引：校验路径、保护路径、变更范围与写权限都取自这里。
  *
@@ -1437,7 +1463,7 @@ export function resolveDeclarations(
     for (const record of records) {
       declare(
         record.path,
-        record.meta?.writable ?? component.writable,
+        formRecordWritable(component, record),
         record.type,
         record.meta?.label ?? record.path,
         'form',
@@ -1449,12 +1475,12 @@ export function resolveDeclarations(
   const fields: FieldDeclaration[] = [];
   const conflicts: string[] = [];
   for (const entry of evidence.values()) {
-    if (entry.explicit.length > 1) {
+    const settled = settleWritable(entry.explicit);
+    if (settled.conflict) {
       conflicts.push(entry.declaration.path);
       continue;
     }
-    const [only] = entry.explicit;
-    entry.declaration.writable = only ?? 'user';
+    entry.declaration.writable = settled.writable;
     entry.declaration.type = mergeTypes(entry.types);
     fields.push(entry.declaration);
   }

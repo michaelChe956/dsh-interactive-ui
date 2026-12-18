@@ -21,10 +21,12 @@ import {
   COMPONENT_TYPES,
   SIMPLE_INPUT_TYPES,
   collectFormFields,
+  formRecordWritable,
   hasOwn,
   isArrayIndex,
   isPlainObject,
   isRestrictedPointer,
+  settleWritable,
   type FormFieldRecord,
   validateActionDescriptors,
   validateComponentRules,
@@ -141,6 +143,8 @@ interface FormOwner {
   inherited: boolean;
   bind: string;
   records: Map<string, FormFieldRecord>;
+  /** 没有数据时仍可见的声明路径；之外的记录是实际行、实际空集合或缺值集合。 */
+  bare: Set<string>;
 }
 
 /** 一条来源元数据落实到的具体地址，以及接收它的表单。 */
@@ -158,8 +162,10 @@ interface PathPlan {
   source: SourceTarget[];
   /** 来源独有字段唯一最深的继承表单；没有或归属不明时为空。 */
   fallback: FormOwner | undefined;
-  /** 合并后的显式写权限；没有任何显式声明时为空。 */
-  writable: Writable | undefined;
+  /** 最终权限：显式合并值，没有显式声明时为 user；与声明索引共用同一份裁决。 */
+  writable: Writable;
+  /** 是否有任何显式声明；为假时 writable 只是回退的默认授权。 */
+  explicit: boolean;
 }
 
 /** 来源投影的输入：模板组件与来源数据，SourceSnapshot 直接满足。 */
@@ -280,6 +286,8 @@ function displayOf(candidates: SourceTarget[], path: string): FieldMeta | undefi
  *
  * 签发用它拒绝冲突，展开用它同时产出公开字段与组件；手工拼装的矛盾来源没有合法投影。
  * 同一具体路径的显式写权限全相同才采用，不同即 INVALID_FIELD 并指向该地址。
+ * 没有数据时看不到的记录（实际行、实际空集合、缺值集合）把最终权限物化进表单元数据，
+ * 不带数据的权限清单才列得出它；物化只落在既有记录路径上，不增加字段计数。
  */
 function buildSourceProjection(input: SourceProjectionInput): Result<SourceProjection> {
   const components = input.components.map((component) => ({ ...component }));
@@ -301,6 +309,9 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
       inherited,
       bind: typeof component.bind === 'string' ? component.bind : '',
       records: new Map(records.map((record) => [record.path, record])),
+      bare: new Set(
+        collectFormFields(component, undefined, Number.MAX_SAFE_INTEGER).map((record) => record.path),
+      ),
     });
   }
 
@@ -328,7 +339,8 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
   const planAt = (path: string): PathPlan => {
     let plan = plans.get(path);
     if (plan === undefined) {
-      plan = { forms: [], source: [], fallback: undefined, writable: undefined };
+      // 权限两字段只是占位：权限合并循环会在投影前对每个地址重新裁决并覆盖。
+      plan = { forms: [], source: [], fallback: undefined, writable: 'user', explicit: false };
       plans.set(path, plan);
     }
     return plan;
@@ -400,30 +412,32 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
     }
   }
 
-  // 权限合并：简单输入、实际声明该字段的表单与来源元数据的显式权限都参与。
+  // 权限合并：简单输入、实际声明该字段的表单与来源元数据的显式权限都参与，裁决与声明索引共用。
   for (const [path, plan] of plans) {
-    const explicit = new Set<Writable>();
+    const explicit: Writable[] = [];
     for (const component of inputsAt(path)) {
       if (component.writable !== undefined) {
-        explicit.add(component.writable);
+        explicit.push(component.writable);
       }
     }
     for (const owner of plan.forms) {
-      const writable = owner.records.get(path)?.meta?.writable ?? owner.component.writable;
+      const writable = formRecordWritable(owner.component, owner.records.get(path));
       if (writable !== undefined) {
-        explicit.add(writable);
+        explicit.push(writable);
       }
     }
     for (const target of plan.source) {
-      explicit.add(target.meta.writable);
+      explicit.push(target.meta.writable);
     }
-    if (explicit.size > 1) {
+    const settled = settleWritable(explicit);
+    if (settled.conflict) {
       return {
         ok: false,
         error: { code: 'INVALID_FIELD', message: `同一路径的写权限声明冲突：${path}`, path },
       };
     }
-    plan.writable = [...explicit][0];
+    plan.writable = settled.writable;
+    plan.explicit = explicit.length > 0;
   }
 
   // 公开字段按来源声明顺序逐条输出，每条按行顺序展开。
@@ -436,7 +450,7 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
   });
   for (const [path, plan] of plans) {
     for (const component of inputsAt(path)) {
-      if (plan.writable !== undefined) {
+      if (plan.explicit) {
         component.writable = plan.writable;
       }
     }
@@ -450,10 +464,15 @@ function buildSourceProjection(input: SourceProjectionInput): Result<SourceProje
         upsertFieldMeta(owner.component, path, display);
         continue;
       }
-      // 没有来源展示信息时，只有显式权限与表单自己的不同才覆盖；默认授权不物化。
       const record = owner.records.get(path);
-      const own = record?.meta?.writable ?? owner.component.writable;
-      if (plan.source.length === 0 && plan.writable !== undefined && own !== plan.writable) {
+      // 没有数据时看不到的记录一律物化最终权限；其余地址沿用没有来源记录、
+      // 且显式权限与表单自己的不同才覆盖，默认授权不物化。
+      const materialize =
+        !owner.bare.has(path) ||
+        (plan.source.length === 0 &&
+          plan.explicit &&
+          formRecordWritable(owner.component, record) !== plan.writable);
+      if (materialize) {
         upsertFieldMeta(owner.component, path, {
           ...(record?.meta ?? { path, label: path }),
           writable: plan.writable,
