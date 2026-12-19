@@ -822,6 +822,17 @@ export function validateSchemaSubset(schema: unknown, path: string): IUIError | 
       return fail('INVALID_FIELD', `Schema 的 type 不合法：${String(type)}`, { path: `${path}/type` });
     }
   }
+  // 描述数据值的节点只要带 properties 或 items，就必须显式声明容器类型：字段枚举与保护路径的
+  // 过期判定都靠它区分数组与对象，缺省时两组关键字会给出相反的答案。
+  if (
+    (schema.properties !== undefined || schema.items !== undefined) &&
+    schema.type !== 'object' &&
+    schema.type !== 'array'
+  ) {
+    return fail('INVALID_FIELD', `Schema 带 properties 或 items 的节点必须显式声明 type 为 object 或 array：${path}`, {
+      path,
+    });
+  }
   if (schema.format !== undefined) {
     const format = schema.format;
     if (typeof format !== 'string' || !ALLOWED_FORMATS.has(format)) {
@@ -1197,9 +1208,27 @@ export function isArrayIndex(segment: string): boolean {
   return /^(0|[1-9][0-9]*)$/.test(segment);
 }
 
-/** Schema 节点是否为数组集合：type 为 array，或没有 type 而 items 是普通对象。 */
-export function isCollectionNode(node: unknown): boolean {
-  return isPlainObject(node) && (node.type === 'array' || (node.type === undefined && isPlainObject(node.items)));
+/**
+ * Schema 节点的容器类型，字段枚举与保护路径的过期判定共用这一处：显式 type 优先；type 缺失时
+ * 只有 properties 才是对象、只有 items 才是数组，两组关键字都有或都没有则确定不了。
+ * 子集规则要求带 properties 或 items 的节点必须写显式 type，后几种情形只出现在校验前的预检里。
+ */
+function containerKindOf(node: unknown): 'array' | 'object' | undefined {
+  if (!isPlainObject(node)) {
+    return undefined;
+  }
+  if (node.type === 'array' || node.type === 'object') {
+    return node.type;
+  }
+  if (node.type !== undefined) {
+    return undefined;
+  }
+  const hasProperties = isPlainObject(node.properties);
+  const hasItems = isPlainObject(node.items);
+  if (hasProperties === hasItems) {
+    return undefined;
+  }
+  return hasProperties ? 'object' : 'array';
 }
 
 /**
@@ -1214,7 +1243,7 @@ export function schemaNodeAt(schema: unknown, segments: string[]): unknown {
     if (!isPlainObject(node) || segment === undefined) {
       return undefined;
     }
-    if (isCollectionNode(node)) {
+    if (containerKindOf(node) === 'array') {
       node = node.items;
       if (isArrayIndex(segment)) {
         index += 1;
@@ -1303,7 +1332,7 @@ export function collectFormFields(
     if (!isPlainObject(schema)) {
       return false;
     }
-    if (schema.type === 'array' || Array.isArray(value)) {
+    if (containerKindOf(schema) === 'array' || Array.isArray(value)) {
       const items = schema.items;
       if (!isPlainObject(items) || !isPlainObject(items.properties)) {
         return push({ path: address, kind: 'field', type: 'array' });
@@ -1354,7 +1383,7 @@ export function collectFormFields(
       data === undefined &&
       meta.materialized === true &&
       existing === undefined &&
-      isCollectionNode(schemaNodeAtAddress(component, meta.path))
+      containerKindOf(schemaNodeAtAddress(component, meta.path)) === 'array'
     ) {
       // 没有数据时，物化的集合条目只说明结构可整体设置，不是授权路径，不进入清单。
       continue;
@@ -1387,33 +1416,12 @@ export function collectFormFields(
 }
 
 /**
- * Schema 节点声明的容器类型。先读显式 type：数组上的 properties 对数组实例不生效，不表示对象；
- * 只有 type 缺失时才按 items 或 properties 推断；都不是为空。
- */
-function containerKindOf(node: Record<string, unknown>): 'array' | 'object' | undefined {
-  if (node.type === 'array') {
-    return 'array';
-  }
-  if (node.type === 'object') {
-    return 'object';
-  }
-  if (node.type !== undefined) {
-    return undefined;
-  }
-  return isCollectionNode(node) ? 'array' : isPlainObject(node.properties) ? 'object' : undefined;
-}
-
-/**
  * 表单 Schema 在绝对地址上声明的容器类型。多张表单的说法不一致时取保守的对象；确定不了为空。
  */
 function declaredContainer(schemas: readonly Component[], path: string): 'array' | 'object' | undefined {
   let kind: 'array' | 'object' | undefined;
   for (const form of schemas) {
-    const node = schemaNodeAtAddress(form, path);
-    if (!isPlainObject(node)) {
-      continue;
-    }
-    const declared = containerKindOf(node);
+    const declared = containerKindOf(schemaNodeAtAddress(form, path));
     if (declared === 'object') {
       return 'object';
     }

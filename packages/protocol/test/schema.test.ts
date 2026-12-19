@@ -1816,6 +1816,47 @@ describe('跨语言一致性向量', () => {
       expect(applied.touched, testCase.name).toEqual(testCase.expected.touched);
     }
   });
+
+  it('Schema 向量：容器节点必须显式声明类型，快照与内联意图判定一致', () => {
+    const vector = readVector('schema.json') as {
+      cases: {
+        name: string;
+        snapshot: string;
+        expected: { ok: true } | { ok: false; code: IUIErrorCode; path?: string };
+      }[];
+    };
+    expect(vector.cases.length).toBeGreaterThan(0);
+    for (const testCase of vector.cases) {
+      const snapshotRaw = expectOk(parseStrictJSON(testCase.snapshot)) as Record<string, unknown>;
+      const results: [string, Result<unknown>][] = [
+        ['宿主快照', validateSnapshot(snapshotRaw, CAPS)],
+        [
+          '模型内联',
+          validateIntent(
+            {
+              kind: 'present',
+              title: '结构校验',
+              summary: '校验数据 Schema 子集。',
+              view: snapshotRaw.view,
+              data: snapshotRaw.data,
+            },
+            CAPS,
+          ),
+        ],
+      ];
+      for (const [entry, result] of results) {
+        if (testCase.expected.ok) {
+          expect(result.ok, `${testCase.name}（${entry}）`).toBe(true);
+          continue;
+        }
+        const error = expectErr(result);
+        expect(error.code, `${testCase.name}（${entry}）`).toBe(testCase.expected.code);
+        if (testCase.expected.path !== undefined) {
+          expect(error.path, `${testCase.name}（${entry}）`).toBe(testCase.expected.path);
+        }
+      }
+    }
+  });
 });
 
 describe('发布 Schema 与校验器一致', () => {
@@ -2091,6 +2132,35 @@ describe('发布 Schema 与校验器一致', () => {
         },
         accepted: true,
       },
+      ...[
+        { name: '没有显式类型', schema: { properties: { amount: { type: 'string' } } }, accepted: false },
+        {
+          name: '显式数组带 properties',
+          schema: { type: 'array', properties: {}, items: { type: 'object', properties: { amount: { type: 'string' } } } },
+          accepted: true,
+        },
+        {
+          name: '嵌套节点没有显式类型',
+          schema: { type: 'object', properties: { summary: { properties: { '2024': { type: 'string' } } } } },
+          accepted: false,
+        },
+      ].map((testCase) => ({
+        name: `快照的表单 Schema ${testCase.name}`,
+        snapshot: {
+          ...validSnapshot,
+          view: {
+            modes: ['inline'],
+            root: 'main',
+            components: [
+              { id: 'main', type: 'Stack', children: ['form'] },
+              { id: 'form', type: 'Form', bind: '/form', schema: testCase.schema },
+            ],
+            actions: [],
+          },
+          data: { period: '7d', form: {} },
+        },
+        accepted: testCase.accepted,
+      })),
     ];
     for (const testCase of snapshotCases) {
       const schemaAccepted = validate(testCase.snapshot) === true;
@@ -4262,6 +4332,155 @@ describe('声明索引回归', () => {
       );
       expect(present.protected).toEqual(['/form/lines/0/amount']);
       resetOk(present, '/form/lines/0/amount');
+    });
+  });
+
+  describe('F05 容器节点必须显式声明类型', () => {
+    const amount = { type: 'string' };
+    const row = { type: 'object', properties: { amount } };
+    /** 不合规的 Schema 形态；suffix 是不合规节点在错误路径里的结尾。 */
+    const invalid: { name: string; schema: Record<string, unknown>; suffix: string }[] = [
+      {
+        name: '同时有 properties 与 items 而没有 type',
+        schema: { properties: { '2024': amount }, items: row },
+        suffix: '/schema',
+      },
+      { name: '只有 properties 而没有 type', schema: { properties: { amount } }, suffix: '/schema' },
+      { name: '只有 items 而没有 type', schema: { items: row }, suffix: '/schema' },
+      { name: 'type 为 string 却带 properties', schema: { type: 'string', properties: { amount } }, suffix: '/schema' },
+      {
+        name: '嵌套节点没有 type',
+        schema: { type: 'object', properties: { summary: { properties: { '2024': amount } } } },
+        suffix: '/schema/properties/summary',
+      },
+    ];
+    /** 所有接收 Schema 的入口共用同一判定。 */
+    const entries: { name: string; run: (schema: Record<string, unknown>) => Result<unknown> }[] = [
+      {
+        name: '模板登记',
+        run: (schema) => createSourceRegistry().register(templateOf([formComponent('form', schema)])),
+      },
+      {
+        name: '签发',
+        run: (schema) =>
+          sourceFixture(templateOf([formComponent('form', { type: 'object' })])).issue({ form: {} }, [], schema),
+      },
+      {
+        name: '模型内联',
+        run: (schema) =>
+          validateIntent(
+            {
+              kind: 'present',
+              title: '标题',
+              summary: '摘要',
+              view: stackView([formComponent('form', schema)]),
+              data: { form: {} },
+            },
+            CAPS,
+          ),
+      },
+      {
+        name: '宿主快照',
+        run: (schema) => validateSnapshot(snapshotRaw(stackView([formComponent('form', schema)]), { form: {} }), CAPS),
+      },
+    ];
+
+    it.each(entries)('$name：带 properties 或 items 的节点必须显式声明 type', ({ run }) => {
+      for (const { name, schema, suffix } of invalid) {
+        const error = expectErr(run(schema));
+        expect(error.code, name).toBe('INVALID_FIELD');
+        expect(error.path?.endsWith(suffix), `${name}：${String(error.path)}`).toBe(true);
+      }
+      // 显式类型优先于同时出现的另一组关键字，仍然合法。
+      expect(run({ type: 'object', items: row, properties: { amount } }).ok).toBe(true);
+      expect(run({ type: 'array', properties: {}, items: row }).ok).toBe(true);
+      expect(run({}).ok).toBe(true);
+    });
+
+    it('F05 原场景：缺省 type 的双关键字节点在入口拒绝，没有任何保护路径被静默丢弃', () => {
+      const schema = { type: 'object', properties: { summary: { properties: { '2024': amount }, items: row } } };
+      const result = validateSnapshot(
+        snapshotRaw(stackView([formComponent('form', schema)]), { form: {} }, { protected: ['/form/summary/2024'] }),
+        CAPS,
+      );
+      // 整份输入因 Schema 节点被拒，而不是返回一份少了保护的快照。
+      const error = expectErr(result);
+      expect(error.code).toBe('INVALID_FIELD');
+      expect(error.path).toBe('/view/components/form/schema/properties/summary');
+    });
+
+    it('一致性矩阵：字段枚举声明的路径与过期判定保留的保护路径互不矛盾', () => {
+      const candidates = ['/form/x', '/form/x/2024', '/form/x/2024/amount', '/form/x/0/amount'];
+      const dataValues: { name: string; value: unknown }[] = [
+        { name: '数组', value: [{ amount: '1' }] },
+        { name: '对象', value: { '2024': 'y', amount: 'z' } },
+        { name: '缺失', value: undefined },
+        { name: 'null', value: null },
+        { name: '标量', value: 'text' },
+      ];
+      let checked = 0;
+      for (const type of ['array', 'object', 'string', undefined] as const) {
+        for (const withProperties of [false, true]) {
+          for (const withItems of [false, true]) {
+            const node = {
+              ...(type === undefined ? {} : { type }),
+              ...(withProperties ? { properties: { '2024': amount } } : {}),
+              ...(withItems ? { items: row } : {}),
+            };
+            const schema = { type: 'object', properties: { x: node } };
+            const label = `type=${String(type)} properties=${withProperties} items=${withItems}`;
+            if ((withProperties || withItems) && type !== 'array' && type !== 'object') {
+              // 非法组合：没有显式容器类型的节点已在入口被拒绝。
+              const error = expectErr(
+                validateSnapshot(snapshotRaw(stackView([formComponent('form', schema)]), { form: {} }), CAPS),
+              );
+              expect(error.code, label).toBe('INVALID_FIELD');
+              expect(error.path, label).toBe('/view/components/form/schema/properties/x');
+              continue;
+            }
+            for (const data of dataValues) {
+              const tag = `${label} 数据=${data.name}`;
+              const view = stackView([formComponent('form', schema)]);
+              const formData = data.value === undefined ? {} : { x: data.value };
+              const base = expectOk(validateSnapshot(snapshotRaw(view, { form: formData }), CAPS));
+              // 字段枚举声明的路径集合：对候选地址做 reset，只看声明不看现值。
+              const declared = new Set(candidates.filter((path) => validateChanges([{ op: 'reset', path }], base).ok));
+              // 节点的容器类型：数据里有容器按实际类型，否则按显式 type。
+              const kind =
+                Array.isArray(data.value)
+                  ? 'array'
+                  : typeof data.value === 'object' && data.value !== null
+                    ? 'object'
+                    : type === 'array' || type === 'object'
+                      ? type
+                      : undefined;
+              for (const path of candidates) {
+                const result = validateSnapshot(snapshotRaw(view, { form: formData }, { protected: [path] }), CAPS);
+                const retained = result.ok && result.value.protected?.includes(path) === true;
+                const dropped = result.ok && !retained;
+                // 声明了的路径不被丢弃；留下来的保护一定有声明。
+                expect(retained, `${tag} ${path}`).toBe(declared.has(path));
+                const rowIndex = path === candidates[0] ? undefined : Number(path.split('/')[3]);
+                if (!declared.has(path) && kind !== 'array') {
+                  // 不是数组的容器：数字段是属性名，未声明的保护被拒绝而不是静默丢弃。
+                  expect(dropped, `${tag} ${path}`).toBe(false);
+                }
+                if (
+                  !declared.has(path) &&
+                  kind === 'array' &&
+                  rowIndex !== undefined &&
+                  (!Array.isArray(data.value) || rowIndex >= data.value.length)
+                ) {
+                  // 数组上不存在的行：保护必须过期丢弃，而不是以未声明拒绝整份快照。
+                  expect(dropped, `${tag} ${path}`).toBe(true);
+                }
+                checked += 1;
+              }
+            }
+          }
+        }
+      }
+      expect(checked).toBeGreaterThan(100);
     });
   });
 
