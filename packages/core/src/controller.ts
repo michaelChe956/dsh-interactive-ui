@@ -35,6 +35,7 @@ import {
 } from './catalog.js';
 import {
   applyChanges,
+  applyResetAllPreview,
   diffPaths,
   foldProtected,
   mergeChangeList,
@@ -50,9 +51,10 @@ import {
 } from './save-batch.js';
 import {
   batchError,
-  candidateCheck,
   isValidationFresh,
   overlapError,
+  prepareBatch,
+  resettablePaths,
   structuralError,
   writableError,
 } from './validation.js';
@@ -539,6 +541,21 @@ export class SurfaceController {
     if (this.compositionPath !== null) {
       return { ok: false, error: makeError('VALIDATION_BLOCKED', '输入法组合尚未结束') };
     }
+    const prepared = prepareBatch({
+      baseline: this.savedSnapshot,
+      changes: [{ op: 'resetAll' }],
+      initial: this.initial,
+      capabilities: this.capabilities,
+      kind: 'resetAll',
+      receipts: this.knownReceipts(),
+    });
+    if (!prepared.ok) {
+      // 预检失败：旧队列、工作值与保护都不变，零发送。
+      return {
+        ok: false,
+        error: prepared.errors[0] ?? makeError('VALIDATION_BLOCKED', '整卡还原预检未通过'),
+      };
+    }
     this.cancelTimer();
     const pendingBefore = [...this.queue];
     this.queue = [];
@@ -708,31 +725,35 @@ export class SurfaceController {
     if (remote === null) {
       return { ok: false, error: makeError('REVISION_CONFLICT', '缺少远端快照，不能重新应用') };
     }
-    const changes = [...this.queue];
-    const errors: IUIError[] = [];
-    for (const change of changes) {
-      const issue = batchError([change], remote);
-      if (issue !== null) {
-        errors.push(issue);
-      }
+    if (remote.status !== 'open') {
+      return {
+        ok: false,
+        error: makeError('ACCESS_DENIED', `远端卡片状态为 ${remote.status}，不可写入`),
+      };
     }
-    if (errors.length === 0) {
-      const whole = batchError(changes, remote);
-      if (whole !== null) {
-        errors.push(whole);
-      }
-    }
-    if (errors.length > 0) {
+    // 对新基线做完整复核：整批结构、逐项精确可写性与已知公开预算。
+    const prepared = prepareBatch({
+      baseline: remote,
+      changes: [...this.queue],
+      initial: this.initial,
+      capabilities: this.capabilities,
+      kind: 'batch',
+      receipts: this.knownReceipts(),
+    });
+    if (!prepared.ok) {
       const current = this.conflictState;
       this.conflictState = {
         remote: current?.remote ?? null,
         paths: current?.paths ?? [],
-        errors,
+        errors: prepared.errors,
       };
       this.emit();
-      return { ok: false, error: errors[0] ?? makeError('VALIDATION_BLOCKED', '重新应用失败') };
+      return {
+        ok: false,
+        error: prepared.errors[0] ?? makeError('VALIDATION_BLOCKED', '重新应用失败'),
+      };
     }
-    // 以远端为新基线，保留本地差量，用新编号保存。
+    // 全部通过才换基线、新编号、一次发送。
     this.adoptSnapshot(remote);
     this.conflictState = null;
     this.invalidateCache();
@@ -853,11 +874,11 @@ export class SurfaceController {
     let data = deepClone(this.savedSnapshot.data);
     const owner = this.owner;
     if (owner !== null) {
-      data = applyChanges(
-        data,
-        owner.kind === 'batch' ? owner.changes : owner.pendingBefore,
-        this.initial,
-      );
+      // 工作层按实际顺序折叠：还原批次用它的预览，备份不参与工作层。
+      data =
+        owner.kind === 'resetAll'
+          ? applyResetAllPreview(data, this.initial, this.resetPreviewPaths())
+          : applyChanges(data, owner.changes, this.initial);
     }
     data = applyChanges(data, this.queue, this.initial);
     this.workingCache = data;
@@ -894,31 +915,27 @@ export class SurfaceController {
     const paths: string[] = [];
     const owner = this.owner;
     if (owner !== null) {
-      paths.push(
-        ...touchedPaths(owner.kind === 'batch' ? owner.changes : owner.pendingBefore),
-      );
+      if (owner.kind === 'resetAll') {
+        paths.push(...this.resetPreviewPaths());
+        paths.push(...this.protectedPaths());
+      } else {
+        paths.push(...touchedPaths(owner.changes));
+      }
     }
     paths.push(...touchedPaths(this.queue));
-    const hasResetAll =
-      (owner !== null && owner.kind === 'resetAll') ||
-      this.queue.some((change) => change.op === 'resetAll');
-    if (hasResetAll) {
-      for (const path of this.writablePaths()) {
-        paths.push(path);
-      }
-      for (const path of this.protectedPaths()) {
-        paths.push(path);
-      }
-    }
     return [...new Set(paths)];
   }
 
   /** 折叠后的人工保护路径。 */
   private protectedPaths(): string[] {
     const owner = this.owner;
-    const changes =
-      owner === null ? [] : owner.kind === 'batch' ? owner.changes : owner.pendingBefore;
+    const changes = owner === null ? [] : owner.changes;
     return foldProtected(this.protectedBase, [...changes, ...this.queue]);
+  }
+
+  /** 整卡还原能确定的获准路径：只读字段不由客户端整体替换。 */
+  private resetPreviewPaths(): string[] {
+    return resettablePaths(this.view, this.savedSnapshot.data);
   }
 
   /** 合并保存调度：绑定票据、当时的批次结论与队列。 */
@@ -1023,17 +1040,20 @@ export class SurfaceController {
     if (changes.length === 0) {
       return Promise.resolve({ ok: true });
     }
-    const issue = batchError(changes, this.savedSnapshot);
-    if (issue !== null) {
-      return Promise.resolve({ ok: false, error: issue });
-    }
-    if (this.capabilities !== undefined) {
-      const checked = candidateCheck(this.buildCandidate(changes), this.capabilities);
-      if (!checked.ok) {
-        return Promise.resolve({ ok: false, error: checked.error });
-      }
-      this.view = checked.value.view;
-      this.protectedBase = [...(checked.value.protected ?? [])];
+    const prepared = prepareBatch({
+      baseline: this.savedSnapshot,
+      changes,
+      initial: this.initial,
+      capabilities: this.capabilities,
+      kind: 'batch',
+      receipts: this.knownReceipts(),
+    });
+    if (!prepared.ok) {
+      // 准备失败：保留差量，零发送。
+      return Promise.resolve({
+        ok: false,
+        error: prepared.errors[0] ?? makeError('VALIDATION_BLOCKED', '本地预检未通过'),
+      });
     }
     const owner = createBatchOwner(
       ++this.ownerSeq,
@@ -1083,17 +1103,9 @@ export class SurfaceController {
     return this.startAttempt(owner);
   }
 
-  /** 组装候选快照：应用差量后的完整视图。 */
-  private buildCandidate(changes: readonly Change[]): SurfaceSnapshot {
-    const data = applyChanges(this.savedSnapshot.data, changes, this.initial);
-    const candidate: SurfaceSnapshot = {
-      ...this.savedSnapshot,
-      revision: this.savedSnapshot.revision + 1,
-      data,
-      protected: foldProtected(this.protectedBase, changes),
-    };
-    delete candidate.validation;
-    return candidate;
+  /** 已知的公开回执：按状态版本合并后的结果。 */
+  private knownReceipts(): Receipt[] {
+    return [...this.receipts.values()];
   }
 
   /** 调用宿主保存。 */
@@ -1151,10 +1163,21 @@ export class SurfaceController {
     this.adoptValidation(snapshot, false);
     this.invalidateCache();
     if (this.queue.length > 0) {
-      const issue = batchError(this.queue, this.savedSnapshot);
-      if (issue !== null) {
+      // 后续队列按新基线重新复核：失效时保留队列，不发后批。
+      const prepared = prepareBatch({
+        baseline: this.savedSnapshot,
+        changes: [...this.queue],
+        initial: this.initial,
+        capabilities: this.capabilities,
+        kind: 'batch',
+        receipts: this.knownReceipts(),
+      });
+      if (!prepared.ok) {
         this.emit();
-        return { ok: false, error: issue };
+        return {
+          ok: false,
+          error: prepared.errors[0] ?? makeError('VALIDATION_BLOCKED', '后续队列复核未通过'),
+        };
       }
       this.ensureScheduled();
     }

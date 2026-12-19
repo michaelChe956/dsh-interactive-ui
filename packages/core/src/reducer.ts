@@ -34,6 +34,24 @@ export function applyChanges(
   return result;
 }
 
+/**
+ * 整卡还原的工作层预览：只把给定的获准路径还原成初值，其余保持基线。
+ *
+ * 宿主字段无法推定时不由客户端整体替换；初值缺失的单项按 null 归约。
+ */
+export function applyResetAllPreview(
+  data: Record<string, unknown>,
+  initial: Record<string, unknown>,
+  resettable: readonly string[],
+): Record<string, unknown> {
+  const result = deepClone(data);
+  for (const path of resettable) {
+    const initialValue = readPointer(initial, path);
+    setPointer(result, path, initialValue.found ? initialValue.value : null);
+  }
+  return result;
+}
+
 /** 同路径后写覆盖先写；reset 与 set 互相覆盖；resetAll 独占整批。 */
 export function mergeChanges(queue: readonly Change[], change: Change): Change[] {
   if (change.op === 'resetAll') {
