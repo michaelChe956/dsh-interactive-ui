@@ -1,9 +1,10 @@
 /**
  * P03a 动作绑定、确认与操作状态机的行为用例。
  *
- * 覆盖简报的 10 组行为：登记、授权、本地动作、agent 投影、准备、执行门禁、成功路径、
- * 状态机、不可变、幂等键。提供方与时钟都是内存替身；假提供方只在本地门禁全过后才被调用。
+ * 覆盖登记、授权、本地动作、agent 投影、准备、执行门禁、成功路径、状态机、不可变、幂等键。
+ * 本地证据是「返回错误 / 没有执行许可」；真实提供方的调用次数与下游请求号留给宿主集成断言。
  */
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_LIMITS, canonicalize, sha256Hex } from '@iui/protocol';
 import type {
@@ -38,9 +39,7 @@ import {
   type ExecutionApproval,
   type PreparedOperation,
   type PrepareOperationArgs,
-  type ProviderContext,
   type ProviderPort,
-  type ProviderResult,
 } from '../src/index.js';
 
 const SCOPE: Scope = { tenantId: 'tenant-1', actorId: 'actor-1', sessionId: 'session-1' };
@@ -48,6 +47,8 @@ const NOW = Date.parse('2026-12-19T12:00:00.000Z');
 const CONFIRM_REF = 'confirm_0123456789abcdef01234567';
 const OPERATION_ID = 'op_000000000000000000000001';
 const INPUT = { selection: ['r1'] };
+/** 夹具预检的期限：十分钟，晚于确认引用的默认五分钟。 */
+const VALIDATION_EXPIRY = new Date(NOW + 10 * 60_000).toISOString();
 
 function deepFreeze<T>(value: T): T {
   if (typeof value === 'object' && value !== null) {
@@ -65,6 +66,11 @@ function descriptor(overrides: Partial<ActionDescriptor> = {}): ActionDescriptor
 
 function explainDescriptor(): ActionDescriptor {
   return { id: 'explain', kind: 'agent', prepare: 'none', executable: true, terminal: false };
+}
+
+/** 本地动作的描述符。 */
+function localDescriptor(actionId: string): ActionDescriptor {
+  return { id: actionId, kind: 'local', prepare: 'none', executable: true, terminal: false };
 }
 
 /** 终结型写操作：读订货金额与备注，脱敏买家电话，输入选区与备注。 */
@@ -109,6 +115,24 @@ function explainBinding(overrides: Partial<ActionBinding> = {}): ActionBinding {
   };
 }
 
+/** 本地动作绑定：无提供方、无副作用、无需确认。 */
+function localBinding(actionId: string, overrides: Partial<ActionBinding> = {}): ActionBinding {
+  return {
+    actionId,
+    kind: 'local',
+    providerId: '',
+    operation: '',
+    readPaths: [],
+    sideEffect: 'none',
+    terminal: false,
+    prepare: 'none',
+    idempotent: false,
+    reconcilable: false,
+    bindingVersion: `${actionId}-b1`,
+    ...overrides,
+  };
+}
+
 function issue(severity: Issue['severity'], message: string, extra: Partial<Issue> = {}): Issue {
   return { severity, message, path: '/note', ruleVersion: 'rule-1', source: 'provider', ...extra };
 }
@@ -122,15 +146,23 @@ function validationFor(overrides: Partial<ValidationState> = {}): ValidationStat
     templateFingerprint: 'tfp-1',
     sourceVersion: 'src-1',
     ruleVersion: 'rule-1',
+    expiresAt: VALIDATION_EXPIRY,
     issues: [],
     ...overrides,
   };
 }
 
+/** 去掉预检期限（exactOptionalPropertyTypes 下不能直接写 undefined）。 */
+function withoutExpiry(validation: ValidationState): ValidationState {
+  const copy = { ...validation };
+  delete copy.expiresAt;
+  return copy;
+}
+
 type SnapshotData = {
   order: { id: string; amount: number; buyer: { name: string; phone: string } };
   note: string;
-  rows: Array<{ id: string }>;
+  rows: Array<{ id: string; phone?: string }>;
 };
 
 function baseData(): SnapshotData {
@@ -171,7 +203,7 @@ function snapshot(overrides: Partial<SurfaceSnapshot> = {}): SurfaceSnapshot {
   };
 }
 
-/** 不带预检的快照（exactOptionalPropertyTypes 下不能直接写 undefined）。 */
+/** 不带预检的快照。 */
 function withoutValidation(overrides: Partial<SurfaceSnapshot> = {}): SurfaceSnapshot {
   const current = snapshot(overrides);
   delete current.validation;
@@ -193,30 +225,19 @@ function descriptorOf(current: SurfaceSnapshot, actionId = 'commit'): ActionDesc
   return found;
 }
 
-interface FakeProvider {
-  port: ProviderPort;
-  executeCalls: ProviderContext[];
-  reconcileCalls: ProviderContext[];
+/** tool 绑定登记所需的提供方；P03a 的纯逻辑不会调用它。 */
+function toolProvider(): ProviderPort {
+  return { execute: () => Promise.resolve({ status: 'succeeded' }) };
 }
 
-/** 内存假提供方：记录每次调用的上下文，返回固定结果。 */
-function fakeProvider(result: ProviderResult = { status: 'succeeded' }): FakeProvider {
-  const executeCalls: ProviderContext[] = [];
-  const reconcileCalls: ProviderContext[] = [];
-  return {
-    executeCalls,
-    reconcileCalls,
-    port: {
-      execute: (ctx) => {
-        executeCalls.push(ctx);
-        return Promise.resolve(result);
-      },
-      reconcile: (ctx) => {
-        reconcileCalls.push(ctx);
-        return Promise.resolve(result);
-      },
-    },
-  };
+/** 模拟从存储读回的记录：JSON 往返后不再冻结，也不再是原对象。 */
+function reload(record: ConfirmationRecord): ConfirmationRecord {
+  return JSON.parse(JSON.stringify(record)) as ConfirmationRecord;
+}
+
+/** 用 Node 自带的 sha256 独立复算规范文本的摘要，不经过被测的 sha256Hex。 */
+function nodeDigest(value: unknown): string {
+  return createHash('sha256').update(canonicalize(value)).digest('hex');
 }
 
 function prepare(overrides: Partial<PrepareOperationArgs> = {}): Result<PreparedOperation> {
@@ -255,6 +276,11 @@ function executeRequest(overrides: Partial<DispatchIntent> = {}): DispatchIntent
   };
 }
 
+/** 本地动作的执行请求。 */
+function localRequest(actionId: string): DispatchIntent {
+  return { phase: 'execute', actionId, baseRevision: 7, operationId: OPERATION_ID, input: {} };
+}
+
 interface AcceptOptions {
   snapshot?: SurfaceSnapshot;
   record?: ConfirmationRecord;
@@ -264,19 +290,14 @@ interface AcceptOptions {
   now?: number;
 }
 
-/** 模拟宿主受理：执行门禁通过才把冻结参数交给提供方。 */
-function acceptThrough(options: AcceptOptions = {}): {
-  gate: Result<ExecutionApproval>;
-  provider: FakeProvider;
-} {
-  const provider = fakeProvider();
+/** 直接待入执行门禁：结果就是有没有执行许可。 */
+function accept(options: AcceptOptions = {}): Result<ExecutionApproval> {
   const current = options.snapshot ?? snapshot();
   const binding = options.binding ?? commitBinding();
   const record = options.record ?? recordOf(prepare());
   const request = options.request ?? executeRequest();
-  const scope = options.scope ?? SCOPE;
-  const gate = validateExecute({
-    scope,
+  return validateExecute({
+    scope: options.scope ?? SCOPE,
     snapshot: current,
     binding,
     descriptor: descriptorOf(current, binding.actionId),
@@ -285,76 +306,27 @@ function acceptThrough(options: AcceptOptions = {}): {
     validation: current.validation,
     now: options.now ?? NOW,
   });
-  if (gate.ok) {
-    void provider.port.execute({
-      scope,
-      surfaceId: current.surfaceId,
-      operationId: request.operationId ?? OPERATION_ID,
-      revision: record.revision,
-      params: gate.value.params,
-      downstreamRequestId: request.operationId ?? OPERATION_ID,
-    });
-  }
-  return { gate, provider };
 }
 
-/** 模拟宿主流程：准备失败就到此为止，准备成功才进入执行门禁。 */
-function prepareThenAccept(
-  overrides: Partial<PrepareOperationArgs> = {},
-): { prepared: Result<PreparedOperation>; provider: FakeProvider } {
-  const prepared = prepare(overrides);
-  if (!prepared.ok) {
-    return { prepared, provider: fakeProvider() };
-  }
-  const options: AcceptOptions = { record: recordOf(prepared) };
-  if (overrides.snapshot !== undefined) {
-    options.snapshot = overrides.snapshot;
-  }
-  const { provider } = acceptThrough(options);
-  return { prepared, provider };
-}
-
-/** 模拟宿主受理并断言被拒：返回错误，且提供方一次都没被调用。 */
+/** 断言受理被拒：返回指定错误码，也就是没有执行许可。 */
 function expectRejected(options: AcceptOptions, code: IUIErrorCode, path?: string): IUIError {
-  const { gate, provider } = acceptThrough(options);
-  const error = expectCode(gate, code, path);
-  expect(provider.executeCalls).toHaveLength(0);
-  expect(provider.reconcileCalls).toHaveLength(0);
-  return error;
+  return expectCode(accept(options), code, path);
 }
 
-/** 无需确认的 explain 动作的准备记录、请求与绑定。 */
-function explainFixture(): { record: ConfirmationRecord; request: DispatchIntent; binding: ActionBinding } {
-  const prepared = prepare({
-    snapshot: snapshot({ actions: [explainDescriptor()] }),
-    binding: explainBinding(),
-    input: {},
-  });
-  return {
-    record: recordOf(prepared),
-    request: {
-      phase: 'execute',
-      actionId: 'explain',
-      baseRevision: 7,
-      operationId: OPERATION_ID,
-      input: {},
-    },
-    binding: explainBinding(),
-  };
+/** 无需确认的 explain 动作的准备记录、请求与绑定；描述符的确认要求可以加严。 */
+function explainPrepared(descriptorPrepare: 'required' | 'none' = 'none'): {
+  record: ConfirmationRecord;
+  binding: ActionBinding;
+  snapshot: SurfaceSnapshot;
+} {
+  const binding = explainBinding();
+  const current = snapshot({ actions: [{ ...explainDescriptor(), prepare: descriptorPrepare }] });
+  const prepared = prepare({ snapshot: current, binding, input: {} });
+  return { record: recordOf(prepared), binding, snapshot: current };
 }
 
-function explainAccept(
-  options: { request?: Partial<DispatchIntent>; snapshot?: SurfaceSnapshot } = {},
-): { gate: Result<ExecutionApproval>; provider: FakeProvider } {
-  const fixture = explainFixture();
-  const request: DispatchIntent = { ...fixture.request, ...options.request };
-  const accept: AcceptOptions = {
-    record: fixture.record,
-    request,
-    binding: fixture.binding,
-    snapshot: options.snapshot ?? snapshot({ actions: [explainDescriptor()] }),
-  };
-  return acceptThrough(accept);
+function explainRequest(overrides: Partial<DispatchIntent> = {}): DispatchIntent {
+  return { phase: 'execute', actionId: 'explain', baseRevision: 7, operationId: OPERATION_ID, input: {}, ...overrides };
 }
 
 function expectCode(result: Result<unknown>, code: IUIErrorCode, path?: string): IUIError {
@@ -376,14 +348,8 @@ const PARAMS = {
   sourceVersion: 'src-1',
 };
 
-const READ_ONLY_STATUSES: SurfaceStatus[] = [
-  'submitting',
-  'uncertain',
-  'submitted',
-  'partial',
-  'closed',
-  'expired',
-];
+const CLOSED_STATUSES: SurfaceStatus[] = ['closed', 'expired'];
+const UNAVAILABLE_STATUSES: SurfaceStatus[] = ['submitting', 'uncertain', 'submitted', 'partial'];
 
 describe('登记', () => {
   it('重复的 actionId 不能登记', () => {
@@ -401,37 +367,34 @@ describe('登记', () => {
 
   it('tool 绑定缺少提供方 ID 或操作名不能登记', () => {
     const registry = createProviderRegistry();
-    const provider = fakeProvider().port;
-    expect(() => registry.register(commitBinding({ providerId: '' }), provider)).toThrow(/提供方/);
-    expect(() => registry.register(commitBinding({ operation: '' }), provider)).toThrow(/操作/);
+    expect(() => registry.register(commitBinding({ providerId: '' }), toolProvider())).toThrow(/提供方/);
+    expect(() => registry.register(commitBinding({ operation: '' }), toolProvider())).toThrow(/操作/);
     expect(registry.list()).toHaveLength(0);
   });
 
   it('终结型动作不能幂等或不能对账时不能登记', () => {
     const registry = createProviderRegistry();
-    const provider = fakeProvider().port;
-    expect(() => registry.register(commitBinding({ idempotent: false }), provider)).toThrow(/幂等/);
-    expect(() => registry.register(commitBinding({ reconcilable: false }), provider)).toThrow(/对账/);
+    expect(() => registry.register(commitBinding({ idempotent: false }), toolProvider())).toThrow(/幂等/);
+    expect(() => registry.register(commitBinding({ reconcilable: false }), toolProvider())).toThrow(/对账/);
     expect(registry.list()).toHaveLength(0);
   });
 
   it('写副作用却无需准备的绑定不能登记', () => {
     const registry = createProviderRegistry();
     expect(() =>
-      registry.register(commitBinding({ prepare: 'none', terminal: false }), fakeProvider().port),
+      registry.register(commitBinding({ prepare: 'none', terminal: false }), toolProvider()),
     ).toThrow(/准备/);
   });
 
   it('inputSchema 形状不对不能登记', () => {
     const registry = createProviderRegistry();
-    const provider = fakeProvider().port;
     for (const inputSchema of [{ type: 'string' }, { type: 'object' }, { type: 'object', properties: [] }, 'object']) {
-      expect(() => registry.register(commitBinding({ inputSchema }), provider)).toThrow(/inputSchema/);
+      expect(() => registry.register(commitBinding({ inputSchema }), toolProvider())).toThrow(/inputSchema/);
     }
     expect(() =>
       registry.register(
         commitBinding({ inputSchema: { type: 'object', properties: { constructor: { type: 'string' } } } }),
-        provider,
+        toolProvider(),
       ),
     ).toThrow(/inputSchema/);
     expect(registry.list()).toHaveLength(0);
@@ -439,42 +402,40 @@ describe('登记', () => {
 
   it('读路径或脱敏路径不是受限指针或含禁段不能登记', () => {
     const registry = createProviderRegistry();
-    const provider = fakeProvider().port;
     for (const pointer of ['order', '/order~1', '/__proto__/x', '/constructor', '', '/a//b', '/order/', '/prototype']) {
-      expect(() => registry.register(commitBinding({ readPaths: [pointer] }), provider)).toThrow(/指针/);
-      expect(() => registry.register(commitBinding({ redactPaths: [pointer] }), provider)).toThrow(/指针/);
+      expect(() => registry.register(commitBinding({ readPaths: [pointer] }), toolProvider())).toThrow(/指针/);
+      expect(() => registry.register(commitBinding({ redactPaths: [pointer] }), toolProvider())).toThrow(/指针/);
     }
     expect(registry.list()).toHaveLength(0);
   });
 
   it('形状不合法的绑定不能登记', () => {
     const registry = createProviderRegistry();
-    const provider = fakeProvider().port;
     // 故意喂入形状不合法的绑定，模拟来自配置文件的原始对象。
     const malformed = (overrides: Record<string, unknown>): ActionBinding =>
       ({ ...commitBinding(), ...overrides }) as ActionBinding;
-    expect(() => registry.register(malformed({ actionId: '' }), provider)).toThrow(/actionId/);
-    expect(() => registry.register(malformed({ actionId: 7 }), provider)).toThrow(/actionId/);
-    expect(() => registry.register(malformed({ kind: 'script' }), provider)).toThrow(/类别/);
-    expect(() => registry.register(malformed({ providerId: 7 }), provider)).toThrow(/providerId/);
-    expect(() => registry.register(malformed({ operation: null }), provider)).toThrow(/operation/);
-    expect(() => registry.register(malformed({ readPaths: '/order' }), provider)).toThrow(/指针/);
-    expect(() => registry.register(malformed({ readPaths: [7] }), provider)).toThrow(/指针/);
-    expect(() => registry.register(malformed({ sideEffect: 'write!' }), provider)).toThrow(/副作用/);
-    expect(() => registry.register(malformed({ terminal: 'yes' }), provider)).toThrow(/布尔/);
-    expect(() => registry.register(malformed({ idempotent: 1 }), provider)).toThrow(/布尔/);
-    expect(() => registry.register(malformed({ reconcilable: null }), provider)).toThrow(/布尔/);
-    expect(() => registry.register(malformed({ prepare: 'maybe' }), provider)).toThrow(/准备/);
-    expect(() => registry.register(malformed({ bindingVersion: '' }), provider)).toThrow(/bindingVersion/);
-    expect(() => registry.register(malformed({ validationTtlMs: 0 }), provider)).toThrow(/validationTtlMs/);
-    expect(() => registry.register(malformed({ validationTtlMs: -1 }), provider)).toThrow(/validationTtlMs/);
-    expect(() => registry.register(malformed({ validationTtlMs: Number.NaN }), provider)).toThrow(/validationTtlMs/);
+    expect(() => registry.register(malformed({ actionId: '' }), toolProvider())).toThrow(/actionId/);
+    expect(() => registry.register(malformed({ actionId: 7 }), toolProvider())).toThrow(/actionId/);
+    expect(() => registry.register(malformed({ kind: 'script' }), toolProvider())).toThrow(/类别/);
+    expect(() => registry.register(malformed({ providerId: 7 }), toolProvider())).toThrow(/providerId/);
+    expect(() => registry.register(malformed({ operation: null }), toolProvider())).toThrow(/operation/);
+    expect(() => registry.register(malformed({ readPaths: '/order' }), toolProvider())).toThrow(/指针/);
+    expect(() => registry.register(malformed({ readPaths: [7] }), toolProvider())).toThrow(/指针/);
+    expect(() => registry.register(malformed({ sideEffect: 'write!' }), toolProvider())).toThrow(/副作用/);
+    expect(() => registry.register(malformed({ terminal: 'yes' }), toolProvider())).toThrow(/布尔/);
+    expect(() => registry.register(malformed({ idempotent: 1 }), toolProvider())).toThrow(/布尔/);
+    expect(() => registry.register(malformed({ reconcilable: null }), toolProvider())).toThrow(/布尔/);
+    expect(() => registry.register(malformed({ prepare: 'maybe' }), toolProvider())).toThrow(/准备/);
+    expect(() => registry.register(malformed({ bindingVersion: '' }), toolProvider())).toThrow(/bindingVersion/);
+    expect(() => registry.register(malformed({ validationTtlMs: 0 }), toolProvider())).toThrow(/validationTtlMs/);
+    expect(() => registry.register(malformed({ validationTtlMs: -1 }), toolProvider())).toThrow(/validationTtlMs/);
+    expect(() => registry.register(malformed({ validationTtlMs: Number.NaN }), toolProvider())).toThrow(/validationTtlMs/);
     expect(registry.list()).toHaveLength(0);
   });
 
   it('合法绑定可以登记并按 ID 读取与列举', () => {
     const registry = createProviderRegistry();
-    registry.register(commitBinding(), fakeProvider().port);
+    registry.register(commitBinding(), toolProvider());
     registry.register(explainBinding());
     expect(registry.get('commit')).toEqual(commitBinding());
     expect(registry.get('explain')).toEqual(explainBinding());
@@ -485,7 +446,7 @@ describe('登记', () => {
   it('登记后修改原绑定不影响已登记内容', () => {
     const registry = createProviderRegistry();
     const original = commitBinding();
-    registry.register(original, fakeProvider().port);
+    registry.register(original, toolProvider());
     original.readPaths.push('/order/buyer/phone');
     expect(registry.get('commit')).toEqual(commitBinding());
     expect(Object.isFrozen(registry.get('commit'))).toBe(true);
@@ -495,7 +456,7 @@ describe('登记', () => {
   it('登记不冻结也不修改调用方的绑定', () => {
     const registry = createProviderRegistry();
     const original = commitBinding();
-    registry.register(original, fakeProvider().port);
+    registry.register(original, toolProvider());
     expect(Object.isFrozen(original)).toBe(false);
     expect(original).toEqual(commitBinding());
   });
@@ -503,10 +464,10 @@ describe('登记', () => {
   it('两个登记表互不影响', () => {
     const left = createProviderRegistry();
     const right = createProviderRegistry();
-    left.register(commitBinding(), fakeProvider().port);
+    left.register(commitBinding(), toolProvider());
     expect(right.get('commit')).toBeUndefined();
     expect(right.list()).toHaveLength(0);
-    right.register(commitBinding({ bindingVersion: 'commit-b2' }), fakeProvider().port);
+    right.register(commitBinding({ bindingVersion: 'commit-b2' }), toolProvider());
     expect(left.get('commit')).toEqual(commitBinding());
     expect(right.get('commit')).toEqual(commitBinding({ bindingVersion: 'commit-b2' }));
   });
@@ -515,7 +476,7 @@ describe('登记', () => {
 describe('授权', () => {
   function registryWith(binding: ActionBinding = commitBinding()) {
     const registry = createProviderRegistry();
-    registry.register(binding, fakeProvider().port);
+    registry.register(binding, binding.kind === 'tool' ? toolProvider() : undefined);
     return registry;
   }
 
@@ -563,6 +524,18 @@ describe('授权', () => {
       ok: true,
       value: { binding: explainBinding(), descriptor: explainDescriptor() },
     });
+  });
+
+  it('白名单外的本地动作即使登记与描述符一致也返回 ACTION_UNAVAILABLE', () => {
+    const registry = registryWith(localBinding('wipe'));
+    const current = snapshot({ actions: [localDescriptor('wipe')] });
+    expectCode(registry.authorize(SCOPE, current, 'wipe', {}), 'ACTION_UNAVAILABLE', '/actions/0/id');
+  });
+
+  it('白名单内的本地动作可以授权', () => {
+    const registry = registryWith(localBinding('sort'));
+    const current = snapshot({ actions: [localDescriptor('sort')] });
+    expect(registry.authorize(SCOPE, current, 'sort', {}).ok).toBe(true);
   });
 
   it('范围缺少任一字段返回 ACCESS_DENIED', () => {
@@ -652,15 +625,41 @@ describe('本地动作', () => {
     for (const actionId of LOCAL_ACTION_IDS) {
       expect(isLocalActionAllowed(actionId)).toBe(true);
     }
-    expect(isLocalActionAllowed('runScript')).toBe(false);
+    expect(isLocalActionAllowed('wipe')).toBe(false);
     expect(isLocalActionAllowed('Sort')).toBe(false);
   });
 
+  it('本地动作名单在运行时不可修改', () => {
+    expect(LOCAL_ACTION_IDS).not.toBeInstanceOf(Set);
+    expect(Object.isFrozen(LOCAL_ACTION_IDS)).toBe(true);
+    expect(Reflect.set(LOCAL_ACTION_IDS, 0, 'wipe')).toBe(false);
+    expect(Reflect.set(LOCAL_ACTION_IDS, 'length', 7)).toBe(false);
+    expect(() => Reflect.apply(Array.prototype.push, LOCAL_ACTION_IDS, ['wipe'])).toThrow(TypeError);
+    expect(() => Object.defineProperty(LOCAL_ACTION_IDS, '6', { value: 'wipe' })).toThrow(TypeError);
+    expect([...LOCAL_ACTION_IDS].sort()).toEqual(['collapse', 'expand', 'locate', 'page', 'reset', 'sort']);
+    expect(isLocalActionAllowed('wipe')).toBe(false);
+  });
+
   it('白名单外的本地动作返回 ACTION_UNAVAILABLE', () => {
-    const current = snapshot({
-      actions: [descriptor({ id: 'runScript', kind: 'local', prepare: 'none', terminal: false })],
-    });
-    expectCode(buildDispatchIntent('execute', current, 'runScript', {}), 'ACTION_UNAVAILABLE', '/actionId');
+    const current = snapshot({ actions: [localDescriptor('wipe')] });
+    expectCode(buildDispatchIntent('execute', current, 'wipe', {}), 'ACTION_UNAVAILABLE', '/actionId');
+  });
+
+  it('白名单外的本地动作绕过意图构造器也不能准备或执行', () => {
+    const binding = localBinding('wipe');
+    const current = snapshot({ actions: [localDescriptor('wipe')] });
+    expectCode(prepare({ snapshot: current, binding, input: {} }), 'ACTION_UNAVAILABLE', '/actions/0/id');
+    // 直接构造的请求配一份手写记录，不经过 prepareOperation。
+    const forged: ConfirmationRecord = { ...recordOf(prepare()), actionId: 'wipe' };
+    expectRejected({ snapshot: current, binding, record: forged, request: localRequest('wipe') }, 'ACTION_UNAVAILABLE', '/actions/0/id');
+  });
+
+  it('白名单内的本地动作可以准备并执行', () => {
+    const binding = localBinding('sort', { readPaths: ['/note'] });
+    const current = snapshot({ actions: [localDescriptor('sort')] });
+    const prepared = prepare({ snapshot: current, binding, input: {} });
+    expect(prepared.ok).toBe(true);
+    expect(accept({ snapshot: current, binding, record: recordOf(prepared), request: localRequest('sort') }).ok).toBe(true);
   });
 
   it('卡片未声明的动作返回 ACTION_UNAVAILABLE', () => {
@@ -704,11 +703,7 @@ describe('本地动作', () => {
 
   it('白名单内的本地动作与 agent、tool 动作都能构造意图', () => {
     const current = snapshot({
-      actions: [
-        descriptor({ id: 'sort', kind: 'local', prepare: 'none', terminal: false }),
-        explainDescriptor(),
-        descriptor(),
-      ],
+      actions: [localDescriptor('sort'), explainDescriptor(), descriptor()],
     });
     for (const actionId of ['sort', 'explain', 'commit']) {
       expect(buildDispatchIntent('execute', current, actionId, {}).ok).toBe(true);
@@ -732,26 +727,76 @@ describe('agent 投影', () => {
     });
   });
 
-  it('读路径是脱敏路径的祖先或后代时整条省略，兄弟路径不受影响', () => {
+  it('读路径等于脱敏路径或位于其下时整条省略，兄弟路径不受影响', () => {
     const current = snapshot();
-    expect(agentProjection(current, explainBinding({ readPaths: ['/order'] }))).toEqual({ ok: true, value: {} });
-    expect(agentProjection(current, explainBinding({ readPaths: ['/order/buyer'] }))).toEqual({ ok: true, value: {} });
     expect(agentProjection(current, explainBinding({ readPaths: ['/order/buyer/phone'] }))).toEqual({
       ok: true,
       value: {},
     });
-    expect(
-      agentProjection(current, explainBinding({ readPaths: ['/order/buyer/phone'], redactPaths: ['/order/buyer'] })),
-    ).toEqual({ ok: true, value: {} });
-    expect(agentProjection(current, explainBinding({ readPaths: ['/order/buyer/name'] }))).toEqual({
+    expect(agentProjection(current, explainBinding({ readPaths: ['/order/buyer/phone'], redactPaths: ['/order/buyer'] }))).toEqual({
+      ok: true,
+      value: {},
+    });
+    expect(agentProjection(current, explainBinding({ readPaths: ['/order/buyer/name', '/order/buyer/phone'] }))).toEqual({
       ok: true,
       value: { '/order/buyer/name': '张三' },
+    });
+  });
+
+  it('读路径是脱敏路径的祖先时保留其余字段，只剔除命中的后代', () => {
+    const projection = agentProjection(snapshot(), explainBinding({ readPaths: ['/order', '/note'] }));
+    expect(projection).toEqual({
+      ok: true,
+      value: {
+        '/order': { id: 'o-1', amount: 100, buyer: { name: '张三' } },
+        '/note': '加急',
+      },
+    });
+    expect(JSON.stringify(projection)).not.toContain('13800000000');
+  });
+
+  it('脱敏数组元素时保留下标，用 null 占位', () => {
+    const current = snapshot({
+      data: {
+        ...baseData(),
+        rows: [{ id: 'r1', phone: 'p1' }, { id: 'r2', phone: 'p2' }, { id: 'r3' }],
+      },
+    });
+    const binding = explainBinding({ readPaths: ['/rows'], redactPaths: ['/rows/0/phone', '/rows/1'] });
+    expect(agentProjection(current, binding)).toEqual({
+      ok: true,
+      value: { '/rows': [{ id: 'r1' }, null, { id: 'r3' }] },
+    });
+  });
+
+  it('脱敏路径指向不存在的位置时不影响其余字段', () => {
+    const binding = explainBinding({ readPaths: ['/order'], redactPaths: ['/order/gone/x', '/order/amount/x', '/rows/9'] });
+    expect(agentProjection(snapshot(), binding)).toEqual({
+      ok: true,
+      value: { '/order': baseData().order },
     });
   });
 
   it('数组下标路径按位置取值', () => {
     const binding = explainBinding({ readPaths: ['/rows/1/id', '/rows/5/id', '/rows/x/id'] });
     expect(agentProjection(snapshot(), binding)).toEqual({ ok: true, value: { '/rows/1/id': 'r2' } });
+  });
+
+  it('嵌套的自有属性原样保留', () => {
+    // 协议的严格解析器会保留嵌套对象里 own 的 __proto__、constructor。
+    const parsed = JSON.parse('{"meta": {"__proto__": {"x": 1}, "constructor": "c", "ok": [true, null]}}');
+    const current: SurfaceSnapshot = { ...snapshot(), data: parsed };
+    const projection = agentProjection(current, explainBinding({ readPaths: ['/meta'] }));
+    expect(projection.ok).toBe(true);
+    if (!projection.ok) {
+      return;
+    }
+    const meta = projection.value['/meta'];
+    if (typeof meta !== 'object' || meta === null) {
+      throw new Error('投影里应当有 meta');
+    }
+    expect(Object.keys(meta)).toEqual(['__proto__', 'constructor', 'ok']);
+    expect(canonicalize(meta)).toBe(canonicalize(parsed.meta));
   });
 
   it('不包含保护列表与回执，且是与快照数据无关的新对象', () => {
@@ -784,30 +829,31 @@ describe('agent 投影', () => {
     const binding = explainBinding({ readPaths: ['/__proto__/secret', '/constructor', 'note', '/note'] });
     expect(agentProjection(current, binding)).toEqual({ ok: true, value: { '/note': '加急' } });
   });
+
+  it('读到的值不是可规范化的 JSON 时返回 INVALID_FIELD', () => {
+    const current = snapshot();
+    current.data.note = undefined;
+    expectCode(agentProjection(current, explainBinding({ readPaths: ['/note'] })), 'INVALID_FIELD', '/data/note');
+  });
 });
 
 describe('准备', () => {
-  it('预检缺失时返回 VALIDATION_BLOCKED 且提供方调用 0 次', () => {
-    const { prepared, provider } = prepareThenAccept({ snapshot: withoutValidation() });
-    const error = expectCode(prepared, 'VALIDATION_BLOCKED');
+  it('预检缺失时返回 VALIDATION_BLOCKED', () => {
+    const error = expectCode(prepare({ snapshot: withoutValidation() }), 'VALIDATION_BLOCKED');
     expect(error.data).toEqual({ issues: [] });
-    expect(provider.executeCalls).toHaveLength(0);
   });
 
-  it('预检到期（等于到期时刻即失效）返回 VALIDATION_BLOCKED', () => {
-    for (const expiresAt of [NOW, NOW - 1]) {
-      const { prepared, provider } = prepareThenAccept({
-        validation: validationFor({ expiresAt: new Date(expiresAt).toISOString() }),
-      });
-      expectCode(prepared, 'VALIDATION_BLOCKED');
-      expect(provider.executeCalls).toHaveLength(0);
-    }
-    const fresh = prepare({ validation: validationFor({ expiresAt: new Date(NOW + 1).toISOString() }) });
-    expect(fresh.ok).toBe(true);
-  });
-
-  it('预检到期时间不可解析时返回 VALIDATION_BLOCKED', () => {
+  it('预检没有期限时返回 VALIDATION_BLOCKED', () => {
+    expectCode(prepare({ validation: withoutExpiry(validationFor()) }), 'VALIDATION_BLOCKED');
     expectCode(prepare({ validation: validationFor({ expiresAt: '明天' }) }), 'VALIDATION_BLOCKED');
+  });
+
+  it('预检期限边界：到期前一毫秒通过，等于到期时刻及之后拒绝', () => {
+    const expiresAtMs = Date.parse(VALIDATION_EXPIRY);
+    expect(prepare({ now: expiresAtMs - 1 }).ok).toBe(true);
+    for (const now of [expiresAtMs, expiresAtMs + 1]) {
+      expectCode(prepare({ now }), 'VALIDATION_BLOCKED');
+    }
   });
 
   it('三版本不匹配时返回 VALIDATION_BLOCKED', () => {
@@ -820,10 +866,8 @@ describe('准备', () => {
       ['来源缺模板指纹', snapshot({ origin: { sourceVersion: 'src-1' } })],
     ];
     for (const [label, current] of cases) {
-      const { prepared, provider } = prepareThenAccept({ snapshot: current });
-      expect(prepared.ok, label).toBe(false);
-      expectCode(prepared, 'VALIDATION_BLOCKED');
-      expect(provider.executeCalls, label).toHaveLength(0);
+      expect(prepare({ snapshot: current }).ok, label).toBe(false);
+      expectCode(prepare({ snapshot: current }), 'VALIDATION_BLOCKED');
     }
     expectCode(prepare({ validation: validationFor({ templateFingerprint: '' }) }), 'VALIDATION_BLOCKED');
     expectCode(prepare({ validation: validationFor({ sourceVersion: '' }) }), 'VALIDATION_BLOCKED');
@@ -831,15 +875,20 @@ describe('准备', () => {
 
   it('预检含 error 时返回 VALIDATION_BLOCKED 并带问题列表', () => {
     const errors = [issue('error', '金额必须大于零'), WARNING_NOTE, issue('error', '缺少买家', { path: '/order/buyer' })];
-    const { prepared, provider } = prepareThenAccept({ validation: validationFor({ issues: errors }) });
-    const error = expectCode(prepared, 'VALIDATION_BLOCKED');
+    const error = expectCode(prepare({ validation: validationFor({ issues: errors }) }), 'VALIDATION_BLOCKED');
     expect(error.data).toEqual({ issues: errors });
-    expect(provider.executeCalls).toHaveLength(0);
   });
 
-  it('卡片不在 open 状态时返回 SURFACE_EXPIRED', () => {
-    for (const status of READ_ONLY_STATUSES) {
+  it('卡片已关闭或到期时返回 SURFACE_EXPIRED', () => {
+    for (const status of CLOSED_STATUSES) {
       expectCode(prepare({ snapshot: snapshot({ status }) }), 'SURFACE_EXPIRED');
+    }
+  });
+
+  it('卡片在提交中、待核对或已终结时返回 ACTION_UNAVAILABLE 并写明状态', () => {
+    for (const status of UNAVAILABLE_STATUSES) {
+      const error = expectCode(prepare({ snapshot: snapshot({ status }) }), 'ACTION_UNAVAILABLE');
+      expect(error.detail).toContain(`当前状态 ${status}`);
     }
   });
 
@@ -869,6 +918,12 @@ describe('准备', () => {
       'ACTION_UNAVAILABLE',
       '/actionId',
     );
+  });
+
+  it('绑定不要求确认而卡片当前要求确认时，准备仍签发确认引用与到期', () => {
+    const { record } = explainPrepared('required');
+    expect(record.confirmationRef).toMatch(/^confirm_[0-9a-f]{24}$/);
+    expect(record.confirmationExpiresAt).toBe(new Date(NOW + DEFAULT_LIMITS.confirmationTtlMs).toISOString());
   });
 
   it('输入带白名单外或禁段的键返回 INVALID_FIELD', () => {
@@ -904,6 +959,7 @@ describe('准备', () => {
       bindingVersion: 'commit-b1',
       sourceVersion: 'src-1',
     });
+    expect(value.paramsDigest).toBe(nodeDigest(PARAMS));
     expect(Object.isFrozen(value)).toBe(true);
     expect(Object.isFrozen(value.scope)).toBe(true);
     expect(Object.isFrozen(value.requiredWarningIds)).toBe(true);
@@ -916,6 +972,59 @@ describe('准备', () => {
     } else {
       throw new Error('参数里应当有冻结的 selection');
     }
+  });
+
+  it('输入里嵌套的自有属性原样进入参数并参与摘要', () => {
+    // 白名单键 comment 下的值形状由提供方校验；协议的严格解析器会保留嵌套对象里 own 的 __proto__。
+    const parsed = JSON.parse(
+      '{"selection": ["r1"], "comment": {"__proto__": {"x": 1}, "constructor": "c", "deep": [{"k": null}], "n": 1.5, "u": "é😀", "t": true, "f": false}}',
+    );
+    const prepared = prepare({ input: parsed });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) {
+      return;
+    }
+    const input = prepared.value.params.input;
+    if (typeof input !== 'object' || input === null) {
+      throw new Error('参数里应当有 input');
+    }
+    expect(canonicalize(input)).toBe(canonicalize(parsed));
+    expect(Object.keys(Reflect.get(input, 'comment'))).toEqual([
+      '__proto__',
+      'constructor',
+      'deep',
+      'n',
+      'u',
+      't',
+      'f',
+    ]);
+    const expected = { fields: PARAMS.fields, input: parsed, bindingVersion: 'commit-b1', sourceVersion: 'src-1' };
+    expect(prepared.value.paramsDigest).toBe(nodeDigest(expected));
+  });
+
+  it('输入含不可规范化的值时返回 INVALID_FIELD 而不抛错', () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['值为 undefined', { selection: undefined }, '/input/selection'],
+      ['数组里有 undefined', { selection: [undefined] }, '/input/selection/0'],
+      ['NaN', { selection: Number.NaN }, '/input/selection'],
+      ['无穷', { selection: Number.POSITIVE_INFINITY }, '/input/selection'],
+      ['函数', { selection: (): number => 1 }, '/input/selection'],
+      ['循环引用', { selection: cyclic }, '/input/selection/self'],
+      ['类实例', { selection: new Date(0) }, '/input/selection'],
+      ['BigInt', { selection: 1n }, '/input/selection'],
+    ];
+    for (const [label, input, path] of cases) {
+      expectCode(prepare({ input }), 'INVALID_FIELD', path);
+      expect(prepare({ input }).ok, label).toBe(false);
+    }
+  });
+
+  it('读到的字段值不是可规范化的 JSON 时返回 INVALID_FIELD', () => {
+    const current = snapshot();
+    current.data.note = undefined;
+    expectCode(prepare({ snapshot: current }), 'INVALID_FIELD', '/params/fields/note');
   });
 
   it('警告 ID 排序去重，与预检里的顺序和重复无关', () => {
@@ -953,6 +1062,15 @@ describe('准备', () => {
     }
   });
 
+  it('注入空的确认引用返回 INVALID_FIELD', () => {
+    for (const confirmationRef of ['', '   ']) {
+      expectCode(prepare({ confirmationRef }), 'INVALID_FIELD', '/confirmationRef');
+    }
+    // 故意绕过类型，模拟 JS 调用方传入 null。
+    const nullRef = null as unknown as string;
+    expectCode(prepare({ confirmationRef: nullRef }), 'INVALID_FIELD', '/confirmationRef');
+  });
+
   it('确认有效期用宿主给的时长且不超过默认上限', () => {
     const short = prepare({ confirmationTtlMs: 60_000 });
     expect(short.ok && short.value.confirmationExpiresAt).toBe(new Date(NOW + 60_000).toISOString());
@@ -974,6 +1092,25 @@ describe('准备', () => {
     if (prepared.ok) {
       expect(JSON.stringify(prepared.value.params)).not.toContain('13800000000');
       expect(JSON.stringify(prepared.value.params)).not.toContain('buyer');
+    }
+  });
+
+  it('读路径是脱敏路径的祖先时参数保留其余字段', () => {
+    const prepared = prepare({ binding: commitBinding({ readPaths: ['/order', '/note'] }) });
+    expect(prepared.ok).toBe(true);
+    if (prepared.ok) {
+      expect(prepared.value.params.fields).toEqual({
+        '/order': { id: 'o-1', amount: 100, buyer: { name: '张三' } },
+        '/note': '加急',
+      });
+      expect(prepared.value.paramsDigest).toBe(
+        nodeDigest({
+          fields: { '/order': { id: 'o-1', amount: 100, buyer: { name: '张三' } }, '/note': '加急' },
+          input: INPUT,
+          bindingVersion: 'commit-b1',
+          sourceVersion: 'src-1',
+        }),
+      );
     }
   });
 
@@ -1010,18 +1147,16 @@ describe('准备', () => {
   });
 
   it('warningId 取路径、级别、文案、规则版本与来源的摘要前 12 位', () => {
-    expect(warningId(WARNING_NOTE)).toBe(
-      `warn_${sha256Hex(
-        canonicalize({ severity: 'warning', message: '备注为空', path: '/note', ruleVersion: 'rule-1', source: 'provider' }),
-      ).slice(0, 12)}`,
-    );
+    const material = { severity: 'warning', message: '备注为空', path: '/note', ruleVersion: 'rule-1', source: 'provider' };
+    expect(warningId(WARNING_NOTE)).toBe(`warn_${createHash('sha256').update(canonicalize(material)).digest('hex').slice(0, 12)}`);
     expect(warningId(WARNING_NOTE)).toHaveLength(17);
     expect(warningId(issue('error', '备注为空'))).not.toBe(warningId(WARNING_NOTE));
     expect(warningId(issue('warning', '备注为空', { ruleVersion: 'rule-2' }))).not.toBe(warningId(WARNING_NOTE));
     expect(warningId(issue('warning', '备注为空', { source: 'schema' }))).not.toBe(warningId(WARNING_NOTE));
     expect(warningId(issue('warning', '备注为空', { path: '/other' }))).not.toBe(warningId(WARNING_NOTE));
+    const minimal = { severity: 'warning', message: '备注为空' };
     expect(warningId({ severity: 'warning', message: '备注为空' })).toBe(
-      `warn_${sha256Hex(canonicalize({ severity: 'warning', message: '备注为空' })).slice(0, 12)}`,
+      `warn_${createHash('sha256').update(canonicalize(minimal)).digest('hex').slice(0, 12)}`,
     );
   });
 });
@@ -1051,9 +1186,16 @@ describe('执行门禁', () => {
     expectRejected({ record: recordOf(prepare(), { revision: 6 }) }, 'REVISION_CONFLICT');
   });
 
-  it('卡片不在 open 状态返回 SURFACE_EXPIRED', () => {
-    for (const status of READ_ONLY_STATUSES) {
+  it('卡片已关闭或到期时返回 SURFACE_EXPIRED', () => {
+    for (const status of CLOSED_STATUSES) {
       expectRejected({ snapshot: snapshot({ status }) }, 'SURFACE_EXPIRED');
+    }
+  });
+
+  it('卡片在提交中、待核对或已终结时返回 ACTION_UNAVAILABLE 并写明状态', () => {
+    for (const status of UNAVAILABLE_STATUSES) {
+      const error = expectRejected({ snapshot: snapshot({ status }) }, 'ACTION_UNAVAILABLE');
+      expect(error.detail).toContain(`当前状态 ${status}`);
     }
   });
 
@@ -1092,6 +1234,19 @@ describe('执行门禁', () => {
     expectRejected({ request: executeRequest({ input: { selection: [], extra: 1 } }) }, 'INVALID_FIELD', '/input/extra');
   });
 
+  it('执行输入含不可规范化的值时返回 INVALID_FIELD 而不抛错', () => {
+    expectRejected(
+      { request: executeRequest({ input: { selection: [undefined] } }) },
+      'INVALID_FIELD',
+      '/input/selection/0',
+    );
+    expectRejected(
+      { request: executeRequest({ input: { selection: Number.NaN } }) },
+      'INVALID_FIELD',
+      '/input/selection',
+    );
+  });
+
   it('已保存字段在同版本下变化返回 CONFIRMATION_STALE', () => {
     const changed = snapshot({ data: { ...baseData(), order: { ...baseData().order, amount: 101 } } });
     expectRejected({ snapshot: changed }, 'CONFIRMATION_STALE');
@@ -1124,12 +1279,18 @@ describe('执行门禁', () => {
     expectRejected({ record: recordOf(prepare(), { confirmationRef: null }) }, 'CONFIRMATION_STALE');
   });
 
+  it('存量记录的确认引用为空时返回 INVALID_FIELD', () => {
+    const record = reload(recordOf(prepare()));
+    Reflect.set(record, 'confirmationRef', '');
+    expectRejected({ record, request: executeRequest({ confirmationRef: '' }) }, 'INVALID_FIELD', '/confirmationRef');
+  });
+
   it('确认到期（等于到期时刻即失效）返回 CONFIRMATION_STALE', () => {
     const record = recordOf(prepare());
     const expiresAt = Date.parse(record.confirmationExpiresAt ?? '');
     expectRejected({ record, now: expiresAt }, 'CONFIRMATION_STALE');
     expectRejected({ record, now: expiresAt + 1 }, 'CONFIRMATION_STALE');
-    expect(acceptThrough({ record, now: expiresAt - 1 }).gate.ok).toBe(true);
+    expect(accept({ record, now: expiresAt - 1 }).ok).toBe(true);
   });
 
   it('确认到期时间不可解析返回 CONFIRMATION_STALE', () => {
@@ -1142,9 +1303,10 @@ describe('执行门禁', () => {
     expectRejected({ snapshot: current }, 'VALIDATION_BLOCKED');
   });
 
-  it('预检缺失、到期或版本不符返回 VALIDATION_BLOCKED', () => {
+  it('预检缺失、没有期限或版本不符返回 VALIDATION_BLOCKED', () => {
     expectRejected({ snapshot: withoutValidation() }, 'VALIDATION_BLOCKED');
     const stale: Array<[string, ValidationState]> = [
+      ['预检没有期限', withoutExpiry(validationFor())],
       ['预检到期', validationFor({ expiresAt: new Date(NOW).toISOString() })],
       ['预检的数据版本不符', validationFor({ dataRevision: 6 })],
       ['预检的模板指纹不符', validationFor({ templateFingerprint: 'tfp-2' })],
@@ -1153,9 +1315,19 @@ describe('执行门禁', () => {
     ];
     for (const [label, validation] of stale) {
       const current = snapshot({ validation });
-      const { gate, provider } = acceptThrough({ snapshot: current });
-      expectCode(gate, 'VALIDATION_BLOCKED');
-      expect(provider.executeCalls, label).toHaveLength(0);
+      expect(accept({ snapshot: current }).ok, label).toBe(false);
+      expectCode(accept({ snapshot: current }), 'VALIDATION_BLOCKED');
+    }
+  });
+
+  it('预检期限在执行时的边界：到期前一毫秒通过，等于到期时刻及之后拒绝', () => {
+    // 预检一分钟到期，早于确认引用的五分钟：这里只让预检期限起作用。
+    const expiresAtMs = NOW + 60_000;
+    const current = snapshot({ validation: validationFor({ expiresAt: new Date(expiresAtMs).toISOString() }) });
+    const record = recordOf(prepare({ snapshot: current }));
+    expect(accept({ record, snapshot: current, now: expiresAtMs - 1 }).ok).toBe(true);
+    for (const now of [expiresAtMs, expiresAtMs + 1]) {
+      expectRejected({ record, snapshot: current, now }, 'VALIDATION_BLOCKED');
     }
   });
 
@@ -1169,8 +1341,8 @@ describe('执行门禁', () => {
   });
 
   it('缺少警告确认返回 CONFIRMATION_STALE', () => {
-    const record = recordOf(prepare({ validation: validationFor({ issues: [WARNING_NOTE, WARNING_AMOUNT] }) }));
     const current = snapshot({ validation: validationFor({ issues: [WARNING_NOTE, WARNING_AMOUNT] }) });
+    const record = recordOf(prepare({ validation: validationFor({ issues: [WARNING_NOTE, WARNING_AMOUNT] }) }));
     expectRejected(
       { record, snapshot: current, request: executeRequest({ acknowledgedWarningIds: [warningId(WARNING_NOTE)] }) },
       'CONFIRMATION_STALE',
@@ -1182,8 +1354,8 @@ describe('执行门禁', () => {
   });
 
   it('多出警告确认返回 CONFIRMATION_STALE', () => {
-    const record = recordOf(prepare({ validation: validationFor({ issues: [WARNING_NOTE] }) }));
     const current = snapshot({ validation: validationFor({ issues: [WARNING_NOTE] }) });
+    const record = recordOf(prepare({ snapshot: current }));
     expectRejected(
       {
         record,
@@ -1198,7 +1370,7 @@ describe('执行门禁', () => {
   it('警告确认与顺序和重复无关', () => {
     const current = snapshot({ validation: validationFor({ issues: [WARNING_NOTE, WARNING_AMOUNT] }) });
     const record = recordOf(prepare({ snapshot: current }));
-    const { gate, provider } = acceptThrough({
+    const gate = accept({
       record,
       snapshot: current,
       request: executeRequest({
@@ -1206,7 +1378,6 @@ describe('执行门禁', () => {
       }),
     });
     expect(gate.ok).toBe(true);
-    expect(provider.executeCalls).toHaveLength(1);
   });
 
   it('当前预检的警告集合变化返回 CONFIRMATION_STALE', () => {
@@ -1218,41 +1389,84 @@ describe('执行门禁', () => {
     expectRejected({ record, snapshot: cleared, request }, 'CONFIRMATION_STALE');
   });
 
-  it('无需确认的动作不带确认即可通过', () => {
-    const { gate, provider } = explainAccept();
-    expect(gate.ok).toBe(true);
-    expect(provider.executeCalls).toHaveLength(1);
+  it('绑定不要求确认而卡片当前要求确认时，不带确认不能执行', () => {
+    const { record, binding, snapshot: current } = explainPrepared('required');
+    const missing = explainRequest();
+    delete missing.confirmationRef;
+    expectRejected({ record, binding, snapshot: current, request: missing }, 'CONFIRMATION_STALE');
+    expectRejected(
+      { record, binding, snapshot: current, request: explainRequest({ confirmationRef: 'confirm_ffffffffffffffffffffffff' }) },
+      'CONFIRMATION_STALE',
+    );
+    expect(
+      accept({
+        record,
+        binding,
+        snapshot: current,
+        request: explainRequest({ confirmationRef: record.confirmationRef ?? '' }),
+      }).ok,
+    ).toBe(true);
+  });
+
+  it('无需确认的动作不带确认字段即可通过', () => {
+    const { record, binding, snapshot: current } = explainPrepared('none');
+    expect(record.confirmationRef).toBeNull();
+    expect(accept({ record, binding, snapshot: current, request: explainRequest() }).ok).toBe(true);
   });
 
   it('无需确认的动作带了确认引用或警告确认返回 INVALID_FIELD', () => {
-    const withRef = explainAccept({ request: { confirmationRef: CONFIRM_REF } });
-    expectCode(withRef.gate, 'INVALID_FIELD', '/confirmationRef');
-    expect(withRef.provider.executeCalls).toHaveLength(0);
-    const withAcks = explainAccept({ request: { acknowledgedWarningIds: ['warn_0123456789ab'] } });
-    expectCode(withAcks.gate, 'INVALID_FIELD', '/acknowledgedWarningIds');
-    expect(withAcks.provider.executeCalls).toHaveLength(0);
-    expect(explainAccept({ request: { acknowledgedWarningIds: [] } }).provider.executeCalls).toHaveLength(1);
+    const withRef = explainPrepared('none');
+    expectCode(
+      accept({ ...withRef, request: explainRequest({ confirmationRef: CONFIRM_REF }) }),
+      'INVALID_FIELD',
+      '/confirmationRef',
+    );
+    const withAcks = explainPrepared('none');
+    const nonEmpty = explainRequest({ acknowledgedWarningIds: ['warn_0123456789ab'] });
+    expectCode(accept({ ...withAcks, request: nonEmpty }), 'INVALID_FIELD', '/acknowledgedWarningIds');
+    const emptyList = explainPrepared('none');
+    const empty = explainRequest({ acknowledgedWarningIds: [] });
+    expectCode(accept({ ...emptyList, request: empty }), 'INVALID_FIELD', '/acknowledgedWarningIds');
   });
 
   it('无需确认的动作执行时不要求预检新鲜', () => {
+    const { record, binding } = explainPrepared('none');
     const current = withoutValidation({ actions: [explainDescriptor()] });
-    const { gate } = explainAccept({ snapshot: current });
-    expect(gate.ok).toBe(true);
+    expect(accept({ record, binding, snapshot: current, request: explainRequest() }).ok).toBe(true);
   });
 
   it('无需确认的动作保存字段变化同样返回 CONFIRMATION_STALE', () => {
-    const changed = snapshot({ actions: [explainDescriptor()], data: { ...baseData(), note: '不急' } });
-    const { gate, provider } = explainAccept({ snapshot: changed });
-    expectCode(gate, 'CONFIRMATION_STALE');
-    expect(provider.executeCalls).toHaveLength(0);
+    const { record, binding } = explainPrepared('none');
+    const changed = snapshot({
+      actions: [explainDescriptor()],
+      data: { ...baseData(), note: '不急' },
+    });
+    expectRejected({ record, binding, snapshot: changed, request: explainRequest() }, 'CONFIRMATION_STALE');
+  });
+
+  it('存量参数快照与摘要不一致时拒绝', () => {
+    const tampered = reload(recordOf(prepare()));
+    Reflect.set(tampered.params, 'fields', { ...PARAMS.fields, '/order/amount': 999 });
+    expectRejected({ record: tampered }, 'INVALID_FIELD', '/params');
+    const replaced = reload(recordOf(prepare()));
+    Reflect.set(replaced.params, 'fields', '不是对象');
+    expectRejected({ record: replaced }, 'INVALID_FIELD', '/params');
+  });
+
+  it('存量参数快照不可规范化时返回 INVALID_FIELD 而不抛错', () => {
+    const broken = reload(recordOf(prepare()));
+    Reflect.set(broken.params, 'input', { selection: [undefined] });
+    expectRejected({ record: broken }, 'INVALID_FIELD', '/params/input/selection/0');
   });
 });
 
 describe('成功路径', () => {
-  it('门禁全过时返回冻结参数与必需警告', () => {
+  it('门禁全过时返回深冻结的原参数快照与必需警告', () => {
     const current = snapshot({ validation: validationFor({ issues: [WARNING_NOTE] }) });
-    const record = recordOf(prepare({ snapshot: current }));
-    const { gate, provider } = acceptThrough({
+    // 独立构造的重载记录：不绑定对象身份。
+    const record = reload(recordOf(prepare({ snapshot: current })));
+    expect(Object.isFrozen(record.params)).toBe(false);
+    const gate = accept({
       record,
       snapshot: current,
       request: executeRequest({ acknowledgedWarningIds: [warningId(WARNING_NOTE)] }),
@@ -1262,17 +1476,28 @@ describe('成功路径', () => {
       return;
     }
     expect(gate.value.params).toEqual(PARAMS);
-    expect(gate.value.params).toBe(record.params);
+    expect(gate.value.params).not.toBe(record.params);
     expect(Object.isFrozen(gate.value.params)).toBe(true);
+    expect(Object.isFrozen(record.params)).toBe(false);
+    const fields = gate.value.params.fields;
+    if (typeof fields !== 'object' || fields === null) {
+      throw new Error('参数里应当有 fields');
+    }
+    expect(Object.isFrozen(fields)).toBe(true);
+    const input = gate.value.params.input;
+    if (typeof input === 'object' && input !== null && 'selection' in input) {
+      expect(Object.isFrozen(input.selection)).toBe(true);
+    } else {
+      throw new Error('参数里应当有 selection');
+    }
     expect(gate.value.requiredWarningIds).toEqual([warningId(WARNING_NOTE)]);
-    expect(provider.executeCalls).toHaveLength(1);
-    expect(provider.executeCalls[0]?.params).toBe(record.params);
-    expect(provider.executeCalls[0]?.downstreamRequestId).toBe(OPERATION_ID);
+    expect(Object.isFrozen(gate.value.requiredWarningIds)).toBe(true);
+    expect(gate.value.requiredWarningIds).not.toBe(record.requiredWarningIds);
   });
 
   it('执行门禁不消费确认', () => {
     const record = recordOf(prepare());
-    expect(acceptThrough({ record }).gate.ok).toBe(true);
+    expect(accept({ record }).ok).toBe(true);
     expect(record.consumed).toBe(false);
   });
 
@@ -1440,10 +1665,10 @@ describe('不可变', () => {
     expect(canonicalize({ current, binding, scope, input })).toBe(before);
   });
 
-  it('执行门禁不修改传入的快照、绑定、预检、请求与准备记录', () => {
+  it('执行门禁不修改传入的快照、绑定、预检与请求，也不原地冻结重载的记录', () => {
     const current = deepFreeze(snapshot({ validation: validationFor({ issues: [WARNING_NOTE] }) }));
     const binding = deepFreeze(commitBinding());
-    const record = deepFreeze(recordOf(prepare({ snapshot: current })));
+    const record = reload(recordOf(prepare({ snapshot: current })));
     const request = deepFreeze(executeRequest({ acknowledgedWarningIds: [warningId(WARNING_NOTE)] }));
     const scope = deepFreeze({ ...SCOPE });
     const before = canonicalize({ current, binding, record, request, scope });
@@ -1460,11 +1685,13 @@ describe('不可变', () => {
     expect(gate.ok).toBe(true);
     expect(canonicalize({ current, binding, record, request, scope })).toBe(before);
     expect(record.consumed).toBe(false);
+    expect(Object.isFrozen(record)).toBe(false);
+    expect(Object.isFrozen(record.params)).toBe(false);
   });
 
   it('投影不修改快照与绑定', () => {
     const current = deepFreeze(snapshot());
-    const binding = deepFreeze(explainBinding());
+    const binding = deepFreeze(explainBinding({ readPaths: ['/order'] }));
     const before = canonicalize({ current, binding });
     expect(agentProjection(current, binding).ok).toBe(true);
     expect(canonicalize({ current, binding })).toBe(before);

@@ -20,16 +20,20 @@ import {
 } from '@iui/protocol';
 
 import { projectFields } from './actions.js';
-import { deepClone, randomHex } from './catalog.js';
+import { isPlainObject, randomHex } from './catalog.js';
 import {
   type ActionBinding,
+  copyJsonObject,
+  copyJsonValue,
   deepFreeze,
   descriptorProblem,
+  effectivePrepare,
   inputError,
+  isNonEmptyString,
   logicalError,
   scopeComplete,
+  statusProblem,
 } from './ports.js';
-import { isValidationFresh } from './validation.js';
 
 export type SurfaceEvent =
   | 'save'
@@ -66,7 +70,7 @@ export interface PreparedOperation {
   requiredWarningIds: readonly string[];
   warningsDigest: string;
   ruleVersion: string;
-  /** prepare: 'none' 时为 null。 */
+  /** 生效的确认要求为 none 时为 null。 */
   confirmationRef: string | null;
   /** ISO；与 confirmationRef 同空或同非空。 */
   confirmationExpiresAt: string | null;
@@ -87,6 +91,7 @@ export interface PrepareOperationArgs {
   validation: ValidationState | undefined;
   now: number;
   confirmationTtlMs?: number;
+  /** 宿主自备的确认引用；不给则模块签发。 */
   confirmationRef?: string;
 }
 
@@ -175,20 +180,6 @@ function warningSet(validation: ValidationState): WarningSet {
   return { ids, digest: sha256Hex(canonicalize(ids)) };
 }
 
-/** 预检对当前快照是否新鲜：与草稿控制器同一判据（数据版本、模板指纹、来源版本、到期时间）。 */
-function validationFresh(snapshot: SurfaceSnapshot, validation: ValidationState, now: number): boolean {
-  return isValidationFresh({
-    validation,
-    saved: snapshot,
-    validationGeneration: 0,
-    generation: 0,
-    dirty: false,
-    conflict: false,
-    now,
-    currentRuleVersion: undefined,
-  });
-}
-
 function blocked(detail: string, issues: readonly Issue[]): Result<never> {
   return {
     ok: false,
@@ -199,14 +190,35 @@ function blocked(detail: string, issues: readonly Issue[]): Result<never> {
   };
 }
 
-/** 预检门禁（预检存在）：失效时阻断且不带问题；含 error 时阻断并带上问题列表。通过时返回 null。 */
+/**
+ * 操作的预检门禁（预检存在），比草稿的新鲜度更严：三版本必须与卡片对得上，
+ * 必须有可解析的期限且 now < expiresAt（没有期限的预检不能反复用来签发和执行确认），且没有 error。
+ * 失效时阻断且不带问题；含 error 时阻断并带上问题列表。通过时返回 null。
+ */
 function validationProblem(
   snapshot: SurfaceSnapshot,
   validation: ValidationState,
   now: number,
 ): Result<never> | null {
-  if (!validationFresh(snapshot, validation, now)) {
-    return blocked('预检已失效：数据版本、模板指纹或来源版本不匹配，或已到期', []);
+  const origin = snapshot.origin;
+  const versionsMatch =
+    validation.dataRevision === snapshot.revision &&
+    isNonEmptyString(validation.templateFingerprint) &&
+    validation.templateFingerprint === origin?.templateFingerprint &&
+    isNonEmptyString(validation.sourceVersion) &&
+    validation.sourceVersion === origin?.sourceVersion;
+  if (!versionsMatch) {
+    return blocked('预检已失效：数据版本、模板指纹或来源版本与卡片不匹配', []);
+  }
+  if (validation.expiresAt === undefined) {
+    return blocked('预检没有期限', []);
+  }
+  const expiresAtMs = Date.parse(validation.expiresAt);
+  if (Number.isNaN(expiresAtMs)) {
+    return blocked('预检期限不可解析', []);
+  }
+  if (!(now < expiresAtMs)) {
+    return blocked('预检已到期', []);
   }
   if (validation.issues.some((item) => item.severity === 'error')) {
     return blocked('预检存在阻断项', validation.issues);
@@ -214,35 +226,43 @@ function validationProblem(
   return null;
 }
 
-/** 当前快照与输入下的规范化参数；没有来源版本时无法构成参数，返回 null。 */
+/**
+ * 当前快照与输入下的规范化参数。字段值与输入都经过 JSON 边界（copyJsonValue）：
+ * 可接受的值无损复制，不可规范化的值返回带路径的 INVALID_FIELD；没有来源版本时无法构成参数。
+ */
 function buildParams(
   snapshot: SurfaceSnapshot,
   binding: ActionBinding,
   input: Record<string, unknown>,
-): OperationParams | null {
+): Result<OperationParams> {
   const sourceVersion = snapshot.origin?.sourceVersion;
-  if (sourceVersion === undefined || sourceVersion === '') {
-    return null;
+  if (!isNonEmptyString(sourceVersion)) {
+    return blocked('缺少来源版本', []);
+  }
+  const fields = projectFields(snapshot.data, binding, '/params/fields');
+  if (!fields.ok) {
+    return fields;
+  }
+  const copiedInput = copyJsonObject(input, '/input', new Set());
+  if (!copiedInput.ok) {
+    return copiedInput;
   }
   return {
-    fields: projectFields(snapshot.data, binding),
-    input: deepClone(input),
-    bindingVersion: binding.bindingVersion,
-    sourceVersion,
+    ok: true,
+    value: { fields: fields.value, input: copiedInput.value, bindingVersion: binding.bindingVersion, sourceVersion },
   };
 }
 
 /**
- * 准备一次操作：预检门禁、规范化参数与摘要、必需警告、确认引用与到期。
- * 返回的记录整体深冻结；宿主写入操作账时另行加上 consumed。
+ * 准备一次操作：状态与描述符门禁、预检门禁、规范化参数与摘要、必需警告、确认引用与到期。
+ * 生效的确认要求取绑定与卡片当前描述符较严的一侧。返回的记录整体深冻结；
+ * 宿主写入操作账时另行加上 consumed。
  */
 export function prepareOperation(args: PrepareOperationArgs): Result<PreparedOperation> {
   const { scope, snapshot, binding, descriptor, input, validation, now } = args;
-  if (snapshot.status !== 'open') {
-    return {
-      ok: false,
-      error: logicalError('SURFACE_EXPIRED', '卡片不在可操作状态', { detail: `当前状态 ${snapshot.status}` }),
-    };
+  const status = statusProblem(snapshot);
+  if (status !== null) {
+    return { ok: false, error: status };
   }
   if (!scopeComplete(scope)) {
     return { ok: false, error: logicalError('ACCESS_DENIED', '操作范围不完整', { path: '/scope' }) };
@@ -263,8 +283,8 @@ export function prepareOperation(args: PrepareOperationArgs): Result<PreparedOpe
     return { ok: false, error: inputIssue };
   }
   const params = buildParams(snapshot, binding, input);
-  if (params === null) {
-    return blocked('缺少来源版本', []);
+  if (!params.ok) {
+    return params;
   }
   const warnings = warningSet(validation);
   const prepared: PreparedOperation = {
@@ -272,17 +292,24 @@ export function prepareOperation(args: PrepareOperationArgs): Result<PreparedOpe
     surfaceId: snapshot.surfaceId,
     actionId: binding.actionId,
     revision: snapshot.revision,
-    params: deepFreeze(params),
-    paramsDigest: sha256Hex(canonicalize(params)),
+    params: deepFreeze(params.value),
+    paramsDigest: sha256Hex(canonicalize(params.value)),
     requiredWarningIds: deepFreeze(warnings.ids),
     warningsDigest: warnings.digest,
     ruleVersion: validation.ruleVersion,
     confirmationRef: null,
     confirmationExpiresAt: null,
     bindingVersion: binding.bindingVersion,
-    sourceVersion: params.sourceVersion,
+    sourceVersion: params.value.sourceVersion,
   };
-  if (binding.prepare === 'required') {
+  if (effectivePrepare(binding, snapshot) === 'required') {
+    const injectedRef = args.confirmationRef;
+    if (injectedRef !== undefined && !(isNonEmptyString(injectedRef) && injectedRef.trim().length > 0)) {
+      return {
+        ok: false,
+        error: logicalError('INVALID_FIELD', '确认引用必须是非空字符串', { path: '/confirmationRef' }),
+      };
+    }
     const ttlMs = args.confirmationTtlMs ?? DEFAULT_LIMITS.confirmationTtlMs;
     if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
       return {
@@ -297,7 +324,7 @@ export function prepareOperation(args: PrepareOperationArgs): Result<PreparedOpe
     }
     // 宿主只能收紧：确认引用最多 5 分钟。
     const expiresAtMs = now + Math.min(ttlMs, DEFAULT_LIMITS.confirmationTtlMs);
-    prepared.confirmationRef = args.confirmationRef ?? `confirm_${randomHex(12)}`;
+    prepared.confirmationRef = injectedRef ?? `confirm_${randomHex(12)}`;
     prepared.confirmationExpiresAt = new Date(expiresAtMs).toISOString();
   }
   return { ok: true, value: deepFreeze(prepared) };
@@ -305,7 +332,8 @@ export function prepareOperation(args: PrepareOperationArgs): Result<PreparedOpe
 
 /**
  * 受理前的全部本地判定；任一失败都不产生可执行结果，也不消费确认。
- * 通过时返回准备时的冻结参数与必需警告，供宿主写入操作账。
+ * 通过时返回存量参数快照的深冻结副本（先核对它与摘要对应，不从最新草稿重建）与必需警告，
+ * 供宿主写入操作账。生效的确认要求取绑定与卡片当前描述符较严的一侧。
  */
 export function validateExecute(args: ValidateExecuteArgs): Result<ExecutionApproval> {
   const { scope, snapshot, binding, descriptor, prepared, request, validation, now } = args;
@@ -324,11 +352,9 @@ export function validateExecute(args: ValidateExecuteArgs): Result<ExecutionAppr
       }),
     };
   }
-  if (snapshot.status !== 'open') {
-    return {
-      ok: false,
-      error: logicalError('SURFACE_EXPIRED', '卡片不在可操作状态', { detail: `当前状态 ${snapshot.status}` }),
-    };
+  const status = statusProblem(snapshot);
+  if (status !== null) {
+    return { ok: false, error: status };
   }
   const scopeMatches =
     scopeComplete(scope) &&
@@ -348,21 +374,52 @@ export function validateExecute(args: ValidateExecuteArgs): Result<ExecutionAppr
     return { ok: false, error: inputIssue };
   }
   const current = buildParams(snapshot, binding, input);
-  if (current === null || sha256Hex(canonicalize(current)) !== prepared.paramsDigest) {
+  if (!current.ok) {
+    return current;
+  }
+  if (sha256Hex(canonicalize(current.value)) !== prepared.paramsDigest) {
     return {
       ok: false,
       error: logicalError('CONFIRMATION_STALE', '参数与确认时不一致，需要重新准备'),
     };
   }
+  // 受理边界：存量参数快照必须是可规范化的 JSON，并且与它自己记录的摘要对应；改动过就不给执行许可。
+  const stored = copyJsonValue(prepared.params, '/params');
+  if (!stored.ok) {
+    return stored;
+  }
+  if (!isPlainObject(stored.value)) {
+    return {
+      ok: false,
+      error: logicalError('INVALID_FIELD', '存量参数快照不是对象', { path: '/params' }),
+    };
+  }
+  if (sha256Hex(canonicalize(stored.value)) !== prepared.paramsDigest) {
+    return {
+      ok: false,
+      error: logicalError('INVALID_FIELD', '存量参数快照与摘要不一致', { path: '/params' }),
+    };
+  }
+  const requiredWarningIds = prepared.requiredWarningIds;
+  if (!Array.isArray(requiredWarningIds) || requiredWarningIds.some((id) => typeof id !== 'string')) {
+    return {
+      ok: false,
+      error: logicalError('INVALID_FIELD', '存量记录的必需警告不是字符串数组', { path: '/requiredWarningIds' }),
+    };
+  }
+  const approved: ExecutionApproval = {
+    params: deepFreeze(stored.value),
+    requiredWarningIds: deepFreeze([...requiredWarningIds]),
+  };
 
-  if (binding.prepare === 'none') {
+  if (effectivePrepare(binding, snapshot) === 'none') {
     if (request.confirmationRef !== undefined) {
       return {
         ok: false,
         error: logicalError('INVALID_FIELD', '无需确认的动作不能带确认引用', { path: '/confirmationRef' }),
       };
     }
-    if (request.acknowledgedWarningIds !== undefined && request.acknowledgedWarningIds.length > 0) {
+    if (request.acknowledgedWarningIds !== undefined) {
       return {
         ok: false,
         error: logicalError('INVALID_FIELD', '无需确认的动作不能带警告确认', {
@@ -370,9 +427,18 @@ export function validateExecute(args: ValidateExecuteArgs): Result<ExecutionAppr
         }),
       };
     }
-    return { ok: true, value: { params: prepared.params, requiredWarningIds: prepared.requiredWarningIds } };
+    return { ok: true, value: approved };
   }
 
+  if (
+    typeof prepared.confirmationRef === 'string' &&
+    prepared.confirmationRef.trim().length === 0
+  ) {
+    return {
+      ok: false,
+      error: logicalError('INVALID_FIELD', '存量记录的确认引用不能为空', { path: '/confirmationRef' }),
+    };
+  }
   if (prepared.consumed) {
     return { ok: false, error: logicalError('CONFIRMATION_STALE', '确认已被使用') };
   }
@@ -398,15 +464,15 @@ export function validateExecute(args: ValidateExecuteArgs): Result<ExecutionAppr
   }
   const acknowledged = sortedUnique(request.acknowledgedWarningIds ?? []);
   if (
-    acknowledged.length !== prepared.requiredWarningIds.length ||
-    !acknowledged.every((id, index) => id === prepared.requiredWarningIds[index])
+    acknowledged.length !== requiredWarningIds.length ||
+    !acknowledged.every((id, index) => id === requiredWarningIds[index])
   ) {
     return {
       ok: false,
       error: logicalError('CONFIRMATION_STALE', '警告确认与所需集合不一致（缺项或增项），需要重新确认'),
     };
   }
-  return { ok: true, value: { params: prepared.params, requiredWarningIds: prepared.requiredWarningIds } };
+  return { ok: true, value: approved };
 }
 
 /** 卡片状态机：只允许设计 6.2 节的边，其余一律 INVALID_FIELD 并写明当前状态与事件。 */

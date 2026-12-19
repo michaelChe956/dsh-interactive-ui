@@ -1,8 +1,8 @@
 /**
  * 动作绑定、提供方端口与登记表。
  *
- * 只做可证明的本地判定：绑定形状、描述符一致性与输入键白名单。readPaths 是登记的读白名单，
- * 字段级读授权、最终授权与保护裁决由宿主收窄；本模块不发请求、不落库、没有模块级可变状态。
+ * 只做可证明的本地判定：绑定形状、描述符一致性、本地动作白名单与输入键白名单。readPaths 是登记的
+ * 读白名单，字段级读授权、最终授权与保护裁决由宿主收窄；本模块不发请求、不落库、没有模块级可变状态。
  */
 import type { ActionDescriptor, IUIErrorCode, IUIError, Result, Scope, SurfaceSnapshot } from '@iui/protocol';
 
@@ -86,6 +86,19 @@ const ACTION_KINDS: ReadonlySet<unknown> = new Set(['local', 'agent', 'tool']);
 const SIDE_EFFECTS: ReadonlySet<unknown> = new Set(['none', 'read', 'write']);
 const PREPARE_MODES: ReadonlySet<unknown> = new Set(['required', 'none']);
 
+/**
+ * 模型可以申请的本地动作。放在不依赖其他业务模块的底层模块里，登记表、意图构造器与操作门禁
+ * 共用同一份名单；它是冻结的数组，运行时改不了（Set 即使冻结也仍能增删）。
+ */
+export const LOCAL_ACTION_WHITELIST: readonly string[] = Object.freeze([
+  'expand',
+  'collapse',
+  'sort',
+  'locate',
+  'page',
+  'reset',
+]);
+
 export interface ErrorDetails {
   path?: string;
   detail?: string;
@@ -118,7 +131,7 @@ export function deepFreeze<T>(value: T): T {
   return value;
 }
 
-function isNonEmptyString(value: unknown): value is string {
+export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
@@ -131,7 +144,8 @@ export function isRestrictedPointer(value: unknown): value is string {
       .slice(1)
       .split('/')
       .every(
-        (segment) => segment.length > 0 && !segment.includes('~') && !segment.includes('/') && !FORBIDDEN_KEYS.has(segment),
+        (segment) =>
+          segment.length > 0 && !segment.includes('~') && !segment.includes('/') && !FORBIDDEN_KEYS.has(segment),
       )
   );
 }
@@ -173,8 +187,22 @@ function unavailable(message: string, path: string): IUIError {
 }
 
 /**
+ * 卡片不在 open 状态时的统一口径，准备与执行共用：
+ * 已关闭或到期 → SURFACE_EXPIRED；提交中、待核对或已终结 → ACTION_UNAVAILABLE。detail 写当前状态。
+ */
+export function statusProblem(snapshot: SurfaceSnapshot): IUIError | null {
+  if (snapshot.status === 'open') {
+    return null;
+  }
+  const detail = `当前状态 ${snapshot.status}`;
+  return snapshot.status === 'closed' || snapshot.status === 'expired'
+    ? logicalError('SURFACE_EXPIRED', '卡片已关闭或到期', { detail })
+    : logicalError('ACTION_UNAVAILABLE', '卡片当前不受理操作', { detail });
+}
+
+/**
  * 当前快照里该动作的描述符必须存在、可执行，并与绑定同类、同终结标记；
- * 绑定要求确认时描述符也必须要求（可以更严，不能更松）。
+ * 绑定要求确认时描述符也必须要求（可以更严，不能更松）；本地动作必须在白名单内。
  * `claimed` 是调用方手里的描述符，必须属于同一动作。
  */
 export function descriptorProblem(
@@ -191,6 +219,9 @@ export function descriptorProblem(
   if (!descriptor.executable) {
     return unavailable(`动作当前不可执行：${binding.actionId}`, path);
   }
+  if (descriptor.kind === 'local' && !LOCAL_ACTION_WHITELIST.includes(descriptor.id)) {
+    return unavailable(`本地动作不在白名单内：${descriptor.id}`, path);
+  }
   if (descriptor.kind !== binding.kind) {
     return unavailable('动作类别与绑定不一致', path);
   }
@@ -201,6 +232,82 @@ export function descriptorProblem(
     return unavailable('绑定要求确认准备，卡片描述符未要求', path);
   }
   return null;
+}
+
+/**
+ * 生效的确认要求：绑定与卡片当前描述符取较严的一侧。
+ * 宿主给免确认动作启用预览确认后，准备与执行都必须真的要求确认。
+ */
+export function effectivePrepare(binding: ActionBinding, snapshot: SurfaceSnapshot): 'required' | 'none' {
+  const descriptor = snapshot.actions.find((action) => action.id === binding.actionId);
+  return binding.prepare === 'required' || descriptor?.prepare === 'required' ? 'required' : 'none';
+}
+
+function notJson(path: string, reason: string): IUIError {
+  return logicalError('INVALID_FIELD', `${reason}：${path}`, { path });
+}
+
+/**
+ * 普通对象的 JSON 副本。逐键定义自有属性，嵌套对象里 own 的 __proto__、constructor 原样保留
+ * （协议的严格解析器会保留它们）；赋值式克隆会把 __proto__ 当成原型，悄悄丢掉这个值。
+ */
+export function copyJsonObject(
+  record: Record<string, unknown>,
+  path: string,
+  ancestors: Set<object>,
+): Result<Record<string, unknown>> {
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(record)) {
+    const member = copyJsonValue(record[key], `${path}/${key}`, ancestors);
+    if (!member.ok) {
+      return member;
+    }
+    Object.defineProperty(copy, key, { value: member.value, enumerable: true, writable: true, configurable: true });
+  }
+  return { ok: true, value: copy };
+}
+
+function copyJsonElements(items: unknown[], path: string, ancestors: Set<object>): Result<unknown[]> {
+  const copy: unknown[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item = copyJsonValue(items[index], `${path}/${index}`, ancestors);
+    if (!item.ok) {
+      return item;
+    }
+    copy.push(item.value);
+  }
+  return { ok: true, value: copy };
+}
+
+/**
+ * JSON 边界：值必须是可规范化的 JSON（null、字符串、布尔、有限数、数组、普通对象），返回它的无损副本。
+ * 不可规范化的值（undefined、函数、非有限数、循环引用、类实例、稀疏数组）给出带路径的 INVALID_FIELD，不抛错。
+ */
+export function copyJsonValue(value: unknown, path: string, ancestors: Set<object> = new Set()): Result<unknown> {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+    return { ok: true, value };
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? { ok: true, value } : { ok: false, error: notJson(path, '数值不是有限值') };
+  }
+  if (typeof value !== 'object') {
+    return { ok: false, error: notJson(path, '值不是 JSON 可表示的类型') };
+  }
+  if (ancestors.has(value)) {
+    return { ok: false, error: notJson(path, '循环引用') };
+  }
+  ancestors.add(value);
+  const copy = Array.isArray(value)
+    ? copyJsonElements(value, path, ancestors)
+    : isPlainObject(value)
+      ? copyJsonObject(value, path, ancestors)
+      : notAnObject(path);
+  ancestors.delete(value);
+  return copy;
+}
+
+function notAnObject(path: string): Result<unknown> {
+  return { ok: false, error: notJson(path, '值不是普通对象') };
 }
 
 function pointerListProblem(value: unknown, label: string): string | null {
