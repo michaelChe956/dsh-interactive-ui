@@ -66,15 +66,22 @@ export function foldWorkingLayer(
   if (stats !== undefined) {
     stats.workingTreeCopies += 1;
   }
-  const work = deepClone(input.saved);
-  if (input.ownerChanges !== undefined && input.ownerChanges.length > 0) {
-    applyOnto(work, input.ownerChanges, input.initial, stats);
+  // 全量替换前的差量不会进入最终投影，直接复制最后一次替换的初值。
+  const queueReset = input.queue?.findLastIndex((change) => change.op === 'resetAll') ?? -1;
+  const ownerReset = queueReset < 0
+    ? input.ownerChanges?.findLastIndex((change) => change.op === 'resetAll') ?? -1
+    : -1;
+  const work = deepClone(queueReset >= 0 || ownerReset >= 0 ? input.initial : input.saved);
+  if (queueReset < 0) {
+    if (input.ownerChanges !== undefined) {
+      applyOnto(work, input.ownerChanges, ownerReset + 1, input.initial, stats);
+    }
+    if (input.previewPaths !== undefined) {
+      applyPreviewOnto(work, input.previewPaths, input.initial, stats);
+    }
   }
-  if (input.previewPaths !== undefined && input.previewPaths.length > 0) {
-    applyPreviewOnto(work, input.previewPaths, input.initial, stats);
-  }
-  if (input.queue !== undefined && input.queue.length > 0) {
-    applyOnto(work, input.queue, input.initial, stats);
+  if (input.queue !== undefined) {
+    applyOnto(work, input.queue, queueReset + 1, input.initial, stats);
   }
   return work;
 }
@@ -110,20 +117,13 @@ export function isolateWorkingCopy(
 function applyOnto(
   target: Record<string, unknown>,
   changes: readonly Change[],
+  start: number,
   initial: Record<string, unknown>,
   stats?: WorkLayerStats,
 ): void {
-  for (const change of changes) {
-    if (change.op === 'resetAll') {
-      const restored = deepClone(initial);
-      for (const key of Object.keys(target)) {
-        delete target[key];
-      }
-      for (const key of Object.keys(restored)) {
-        target[key] = restored[key];
-      }
-      continue;
-    }
+  for (let index = start; index < changes.length; index += 1) {
+    const change = changes[index];
+    if (change === undefined || change.op === 'resetAll') continue;
     if (change.op === 'reset') {
       const initialValue = readPointer(initial, change.path);
       if (stats !== undefined) {

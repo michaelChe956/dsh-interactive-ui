@@ -106,497 +106,220 @@ export function baseSnapshot(): SurfaceSnapshot {
   };
 }
 
-/** 一次物理调用的闸门。 */
-export interface CallGate<TValue> {
-  /** 调用序号：按进入顺序，从 1 开始。 */
+/** 仅违规响应允许交付未校验的形状；正常响应都走宿主逻辑。 */
+type GateDecision = { kind: 'release' } | { kind: 'raw'; value: unknown };
+
+export interface CallGate<Args> {
   readonly seq: number;
-  /** 是否已经结清。 */
-  settled: boolean;
-  /** 放行这一笔：继续正常处理。 */
+  readonly args: Args;
+  /** 端口已返回或异常退出；不代表控制器已处理结果。 */
+  readonly completed: Promise<void>;
   release(): void;
-  /** 让这一笔以指定错误结束。 */
   fail(reason: unknown): void;
-  /** 让这一笔直接给出指定响应：违规响应不走正常处理，也不落账。 */
-  replyRaw(value: TValue): void;
+  replyRaw(value: unknown): void;
 }
 
-/** 一次物理保存调用的闸门。 */
-export interface SaveCall extends CallGate<SurfaceSnapshot> {
-  /** 请求体的独立副本。 */
-  readonly mutation: Mutation;
+type SaveCall = CallGate<{ surfaceId: SurfaceId; mutation: Mutation }> & { readonly mutation: Mutation };
+type LoadCall = CallGate<{ surfaceId: SurfaceId }> & { readonly surfaceId: SurfaceId };
+type OperationCall = CallGate<{ surfaceId: SurfaceId; operationId: string }> & { readonly operationId: string };
+
+class RequestChannel<Args, Reply> {
+  private readonly calls: CallGate<Args>[] = [];
+  private readonly waiters = new Map<number, (call: CallGate<Args>) => void>();
+  private cursor = 0;
+  active = 0;
+  peak = 0;
+
+  /** 调用前订阅或调用后取记录，都会观测到同一次物理进入。 */
+  entered(): Promise<CallGate<Args>> {
+    const index = this.cursor++;
+    const call = this.calls[index];
+    if (call !== undefined) return Promise.resolve(call);
+    const { promise, resolve } = Promise.withResolvers<CallGate<Args>>();
+    this.waiters.set(index, resolve);
+    return promise;
+  }
+
+  at(index: number): CallGate<Args> {
+    const gate = this.calls[index];
+    if (gate === undefined) throw new Error('这笔请求尚未进入物理端口');
+    return gate;
+  }
+
+  async run(args: Args, hold: boolean, normal: () => Reply | Promise<Reply>): Promise<Reply> {
+    const decision = Promise.withResolvers<GateDecision>();
+    const completed = Promise.withResolvers<void>();
+    const index = this.calls.length;
+    const gate: CallGate<Args> = {
+      seq: index + 1,
+      args,
+      completed: completed.promise,
+      release: () => decision.resolve({ kind: 'release' }),
+      fail: decision.reject,
+      replyRaw: (value) => decision.resolve({ kind: 'raw', value }),
+    };
+    this.active += 1;
+    this.peak = Math.max(this.peak, this.active);
+    this.calls.push(gate);
+    this.waiters.get(index)?.(gate);
+    this.waiters.delete(index);
+    try {
+      // 自动调用也有进入与完成信号，只是不等待放行。
+      if (hold) {
+        const result = await decision.promise;
+        if (result.kind === 'raw') return result.value as Reply;
+      } else {
+        gate.release();
+      }
+      return await normal();
+    } finally {
+      this.active -= 1;
+      completed.resolve();
+    }
+  }
 }
 
-/** 一次卡片读取调用的闸门。 */
-export interface LoadCall extends CallGate<SurfaceSnapshot> {
-  readonly surfaceId: SurfaceId;
-}
-
-/** 一次操作回执读取调用的闸门。 */
-export interface OperationCall extends CallGate<Receipt> {
-  readonly operationId: string;
-}
-
-/** 闸门的结局。 */
-type GateOutcome<TValue> =
-  | { kind: 'release' }
-  | { kind: 'fail'; reason: unknown }
-  | { kind: 'raw'; value: TValue };
-
-/** 宿主替身：可注入延迟、失败、违规响应与事件。 */
+/** 宿主替身：所有正常保存共用条件写和去重账本。 */
 export class FakeHost implements HostPort {
-  /** 物理保存的调用记录：每次进入立即记录独立副本。 */
   readonly saveCalls: Mutation[] = [];
-  /** 卡片读取的调用记录。 */
   readonly loadCalls: SurfaceId[] = [];
-  /** 操作回执读取的调用记录。 */
   readonly operationCalls: string[] = [];
-  /** 物理保存的闸门队列，按进入顺序。 */
-  readonly saveGates: SaveCall[] = [];
-  /** 卡片读取的闸门队列。 */
-  readonly loadGates: LoadCall[] = [];
-  /** 每个操作号一条闸门队列。 */
-  readonly operationGates = new Map<string, OperationCall[]>();
-
-  /** 同时在途的物理写数量与历史峰值。 */
-  activeSaves = 0;
-  maxConcurrentSaves = 0;
-  /** 同时在途的卡片读取数量与历史峰值。 */
-  activeLoads = 0;
-  maxConcurrentLoads = 0;
-  /** 每个操作号各自的在途数量与历史峰值。 */
-  readonly activeOperations = new Map<string, number>();
-  readonly maxConcurrentOperations = new Map<string, number>();
-
-  snapshot: SurfaceSnapshot;
-  /** 本宿主的初值：整卡还原与单项还原按它取值。 */
+  private readonly saves = new RequestChannel<SaveCall['args'], SurfaceSnapshot>();
+  private readonly loads = new RequestChannel<LoadCall['args'], SurfaceSnapshot>();
+  private readonly operations = new Map<string, RequestChannel<OperationCall['args'], Receipt>>();
+  private readonly listeners = new Set<(event: HostEvent) => void>();
+  private readonly byMutationId = new Map<string, { mutation: Mutation; snapshot: SurfaceSnapshot }>();
   readonly initial: Record<string, unknown>;
-
-  /** 挂起物理保存，等放行、失败或违规响应决定结局。 */
   holdSaves = false;
-  /** 挂起卡片读取。 */
   holdLoads = false;
-  /** 挂起操作回执读取。 */
   holdOperations = false;
-  /** 落库成功但回包丢失一次：模拟宿主已受理而响应丢了。 */
   loseNextResponse = false;
-  /** 落库后随快照给出的预检。 */
   nextValidation: ValidationState | null = null;
-  /** 落库成功后对返回快照的合法改写：宿主自己的变化，仍走账本。 */
   transformApplied: ((snapshot: SurfaceSnapshot) => SurfaceSnapshot) | null = null;
-
   saveHandler: ((mutation: Mutation) => Promise<SurfaceSnapshot>) | null = null;
   loadHandler: ((id: SurfaceId) => Promise<SurfaceSnapshot>) | null = null;
   operationHandler: ((id: SurfaceId, operationId: string) => Promise<Receipt>) | null = null;
 
-  /** 同一编号只受理一次：重发同一编号时返回同一结果。 */
-  private readonly byMutationId = new Map<
-    string,
-    { mutation: Mutation; snapshot: SurfaceSnapshot }
-  >();
-  private readonly listeners = new Set<(event: HostEvent) => void>();
-  private saveSeq = 0;
-  private loadSeq = 0;
-  private operationSeq = 0;
-  private saveCursor = 0;
-  private loadCursor = 0;
-  private readonly operationCursors = new Map<string, number>();
-  private readonly saveWaiters: Array<(call: SaveCall) => void> = [];
-  private readonly loadWaiters: Array<(call: LoadCall) => void> = [];
-  private readonly operationWaiters = new Map<string, Array<(call: OperationCall) => void>>();
-
-  constructor(snapshot: SurfaceSnapshot, initial?: Record<string, unknown>) {
-    this.snapshot = snapshot;
-    this.initial = initial === undefined ? deepCopy(initialData()) : deepCopy(initial);
+  constructor(public snapshot: SurfaceSnapshot, initial = initialData()) {
+    this.initial = deepCopy(initial);
   }
 
-  async save(id: SurfaceId, mutation: Mutation): Promise<SurfaceSnapshot> {
-    // 物理调用入口：立即记录独立副本并计数。
-    this.saveCalls.push(deepCopy(mutation));
-    this.activeSaves += 1;
-    this.maxConcurrentSaves = Math.max(this.maxConcurrentSaves, this.activeSaves);
-    try {
-      if (this.saveHandler !== null) {
-        return await this.saveHandler(mutation);
+  get activeSaves(): number { return this.saves.active; }
+  get maxConcurrentSaves(): number { return this.saves.peak; }
+  get activeLoads(): number { return this.loads.active; }
+  get maxConcurrentLoads(): number { return this.loads.peak; }
+
+  operationCounts(operationId: string): { active: number; peak: number } {
+    const channel = this.operations.get(operationId);
+    return { active: channel?.active ?? 0, peak: channel?.peak ?? 0 };
+  }
+
+  save(surfaceId: SurfaceId, mutation: Mutation): Promise<SurfaceSnapshot> {
+    const recorded = deepCopy(mutation);
+    // 闸门的观察参数与实际落库输入分开，测试可安全改写它的观察值。
+    this.saveCalls.push(deepCopy(recorded));
+    return this.saves.run({ surfaceId, mutation: deepCopy(recorded) }, this.holdSaves, () => {
+      if (surfaceId !== this.snapshot.surfaceId) {
+        throw { code: 'INVALID_FIELD', message: '不是本卡的保存' };
       }
-      if (!this.holdSaves) {
-        return this.processSave(mutation);
-      }
-      const outcome = await this.createSaveGate(mutation).promise;
-      if (outcome.kind === 'fail') {
-        throw outcome.reason;
-      }
-      if (outcome.kind === 'raw') {
-        // 违规响应：不走正常处理，也不落账。
-        return outcome.value;
-      }
-      return this.processSave(mutation);
-    } finally {
-      this.activeSaves -= 1;
+      return this.saveHandler === null ? this.apply(recorded) : this.saveHandler(mutation);
+    });
+  }
+
+  load(surfaceId: SurfaceId): Promise<SurfaceSnapshot> {
+    this.loadCalls.push(surfaceId);
+    return this.loads.run({ surfaceId }, this.holdLoads, () =>
+      this.loadHandler === null ? deepCopy(this.snapshot) : this.loadHandler(surfaceId));
+  }
+
+  getOperation(surfaceId: SurfaceId, operationId: string): Promise<Receipt> {
+    this.operationCalls.push(operationId);
+    return this.operationChannel(operationId).run({ surfaceId, operationId }, this.holdOperations, () =>
+      this.operationHandler === null
+        ? { operationId, actionId: 'analyze', status: 'succeeded', statusVersion: 1, revision: this.snapshot.revision }
+        : this.operationHandler(surfaceId, operationId));
+  }
+
+  private operationChannel(operationId: string): RequestChannel<OperationCall['args'], Receipt> {
+    let channel = this.operations.get(operationId);
+    if (channel === undefined) {
+      channel = new RequestChannel();
+      this.operations.set(operationId, channel);
     }
+    return channel;
   }
 
-  async load(id: SurfaceId): Promise<SurfaceSnapshot> {
-    this.loadCalls.push(id);
-    this.activeLoads += 1;
-    this.maxConcurrentLoads = Math.max(this.maxConcurrentLoads, this.activeLoads);
-    try {
-      if (this.loadHandler !== null) {
-        return await this.loadHandler(id);
-      }
-      if (!this.holdLoads) {
-        return this.snapshot;
-      }
-      const outcome = await this.createLoadGate(id).promise;
-      if (outcome.kind === 'fail') {
-        throw outcome.reason;
-      }
-      if (outcome.kind === 'raw') {
-        return outcome.value;
-      }
-      return this.snapshot;
-    } finally {
-      this.activeLoads -= 1;
-    }
+  async waitForSave(): Promise<SaveCall> {
+    const gate = await this.saves.entered();
+    return { ...gate, mutation: gate.args.mutation };
   }
+
+  async waitForLoad(): Promise<LoadCall> {
+    const gate = await this.loads.entered();
+    return { ...gate, surfaceId: gate.args.surfaceId };
+  }
+
+  async waitForOperation(operationId: string): Promise<OperationCall> {
+    const gate = await this.operationChannel(operationId).entered();
+    return { ...gate, operationId: gate.args.operationId };
+  }
+
+  releaseSave(index = 0): void { this.saves.at(index).release(); }
+  rejectSave(index: number, reason: unknown): void { this.saves.at(index).fail(reason); }
+  replySaveRaw(index: number, snapshot: unknown): void { this.saves.at(index).replyRaw(snapshot); }
 
   async dispatch(_id: SurfaceId, _intent: DispatchIntent): Promise<Confirmation | Receipt> {
     throw new Error('未使用的派发入口');
   }
 
-  async getOperation(id: SurfaceId, operationId: string): Promise<Receipt> {
-    this.operationCalls.push(operationId);
-    // 每个操作号各自计数。
-    const active = (this.activeOperations.get(operationId) ?? 0) + 1;
-    this.activeOperations.set(operationId, active);
-    this.maxConcurrentOperations.set(
-      operationId,
-      Math.max(this.maxConcurrentOperations.get(operationId) ?? 0, active),
-    );
-    try {
-      if (this.operationHandler !== null) {
-        return await this.operationHandler(id, operationId);
-      }
-      if (!this.holdOperations) {
-        return this.defaultReceipt(operationId);
-      }
-      const outcome = await this.createOperationGate(operationId).promise;
-      if (outcome.kind === 'fail') {
-        throw outcome.reason;
-      }
-      if (outcome.kind === 'raw') {
-        return outcome.value;
-      }
-      return this.defaultReceipt(operationId);
-    } finally {
-      this.activeOperations.set(operationId, (this.activeOperations.get(operationId) ?? 1) - 1);
-    }
-  }
-
   subscribe(listener: (event: HostEvent) => void): () => void {
     this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
+    return () => { this.listeners.delete(listener); };
   }
 
-  async pickFile(): Promise<FileRef[]> {
-    return [];
-  }
-
-  async openFile(_ref: FileRef): Promise<void> {
-    // 测试替身不需要真实文件。
-  }
+  async pickFile(): Promise<FileRef[]> { return []; }
+  async openFile(_ref: FileRef): Promise<void> {}
 
   emit(event: HostEvent): void {
-    for (const listener of [...this.listeners]) {
-      listener(event);
-    }
+    for (const listener of [...this.listeners]) listener(event);
   }
 
-  /** 等待下一次物理保存进入；已经进入的立即返回。 */
-  waitForSave(): Promise<SaveCall> {
-    const gate = this.saveGates[this.saveCursor];
-    if (gate !== undefined) {
-      this.saveCursor += 1;
-      return Promise.resolve(gate);
-    }
-    return new Promise<SaveCall>((resolve) => {
-      this.saveWaiters.push(resolve);
-    });
-  }
-
-  /** 等待下一次卡片读取进入；已经进入的立即返回。 */
-  waitForLoad(): Promise<LoadCall> {
-    const gate = this.loadGates[this.loadCursor];
-    if (gate !== undefined) {
-      this.loadCursor += 1;
-      return Promise.resolve(gate);
-    }
-    return new Promise<LoadCall>((resolve) => {
-      this.loadWaiters.push(resolve);
-    });
-  }
-
-  /** 等待某个操作号的下一次读取进入；已经进入的立即返回。 */
-  waitForOperation(operationId: string): Promise<OperationCall> {
-    const queue = this.operationGates.get(operationId) ?? [];
-    const cursor = this.operationCursors.get(operationId) ?? 0;
-    const gate = queue[cursor];
-    if (gate !== undefined) {
-      this.operationCursors.set(operationId, cursor + 1);
-      return Promise.resolve(gate);
-    }
-    return new Promise<OperationCall>((resolve) => {
-      const waiters = this.operationWaiters.get(operationId) ?? [];
-      waiters.push(resolve);
-      this.operationWaiters.set(operationId, waiters);
-    });
-  }
-
-  /** 放行一笔挂起的保存：继续走正常处理并记账。 */
-  releaseSave(index = 0): void {
-    const gate = this.saveGates[index];
-    if (gate === undefined) {
-      throw new Error('没有待结清的在途保存');
-    }
-    gate.release();
-  }
-
-  /** 让一笔挂起的保存以指定错误结束。 */
-  rejectSave(index = 0, reason: unknown): void {
-    const gate = this.saveGates[index];
-    if (gate === undefined) {
-      throw new Error('没有待结清的在途保存');
-    }
-    gate.fail(reason);
-  }
-
-  /** 让一笔挂起的保存直接给出违规响应：不落账。 */
-  replySaveRaw(index: number, snapshot: SurfaceSnapshot): void {
-    const gate = this.saveGates[index];
-    if (gate === undefined) {
-      throw new Error('没有待结清的在途保存');
-    }
-    gate.replyRaw(snapshot);
-  }
-
-  /** 放行一笔挂起的卡片读取。 */
-  releaseLoad(index = 0): void {
-    const gate = this.loadGates[index];
-    if (gate === undefined) {
-      throw new Error('没有待结清的在途读取');
-    }
-    gate.release();
-  }
-
-  /** 让一笔挂起的卡片读取以指定错误结束。 */
-  rejectLoad(index = 0, reason: unknown): void {
-    const gate = this.loadGates[index];
-    if (gate === undefined) {
-      throw new Error('没有待结清的在途读取');
-    }
-    gate.fail(reason);
-  }
-
-  /** 宿主侧的落库：应用差量、更新版本、登记人工保护。 */
+  /** 供注入行为在正常路径上继续处理，仍先去重，再检查基线。 */
   apply(mutation: Mutation): SurfaceSnapshot {
-    const data = applyHostChanges(this.snapshot.data, mutation.changes, this.initial);
-    const protectedPaths = new Set(this.snapshot.protected ?? []);
-    let resetAll = false;
-    for (const change of mutation.changes) {
-      if (change.op === 'resetAll') {
-        resetAll = true;
-        continue;
+    const key = JSON.stringify([this.snapshot.surfaceId, mutation.mutationId]);
+    const known = this.byMutationId.get(key);
+    if (known !== undefined) {
+      if (JSON.stringify(known.mutation) !== JSON.stringify(mutation)) {
+        throw { code: 'REVISION_CONFLICT', message: '同一编号的请求体不同' };
       }
-      if (change.op === 'set') {
-        protectedPaths.add(change.path);
-        continue;
-      }
-      protectedPaths.delete(change.path);
+      return deepCopy(known.snapshot);
     }
-    if (resetAll) {
-      protectedPaths.clear();
+    if (mutation.baseRevision !== this.snapshot.revision) {
+      throw { code: 'REVISION_CONFLICT', message: '基线版本落后' };
+    }
+    const protectedPaths = new Set(this.snapshot.protected ?? []);
+    for (const change of mutation.changes) {
+      if (change.op === 'resetAll') protectedPaths.clear();
+      else if (change.op === 'set') protectedPaths.add(change.path);
+      else protectedPaths.delete(change.path);
     }
     const next: SurfaceSnapshot = {
       ...this.snapshot,
       revision: this.snapshot.revision + 1,
-      data,
+      data: applyHostChanges(this.snapshot.data, mutation.changes, this.initial),
       protected: [...protectedPaths],
     };
     if (this.nextValidation !== null) {
       next.validation = { ...this.nextValidation, dataRevision: next.revision };
       this.nextValidation = null;
     }
-    this.snapshot = next;
-    return this.snapshot;
-  }
-
-  /** 正常处理：同号同包返回历史结果；新号检查 CAS、一次应用并记账。 */
-  private processSave(mutation: Mutation): SurfaceSnapshot {
-    const known = this.byMutationId.get(mutation.mutationId);
-    if (known !== undefined) {
-      if (JSON.stringify(known.mutation) === JSON.stringify(mutation)) {
-        // 同号同包：返回同一结果，不再增版本。
-        return known.snapshot;
-      }
-      throw { code: 'REVISION_CONFLICT', message: '同一编号的请求体不同' };
-    }
-    if (mutation.baseRevision !== this.snapshot.revision) {
-      // 条件写：基线版本必须与当前版本一致。
-      throw { code: 'REVISION_CONFLICT', message: '基线版本落后' };
-    }
-    const applied = this.apply(mutation);
-    const response = this.transformApplied === null ? applied : this.transformApplied(applied);
-    this.byMutationId.set(mutation.mutationId, {
-      mutation: deepCopy(mutation),
-      snapshot: response,
-    });
+    this.snapshot = this.transformApplied?.(next) ?? next;
+    this.byMutationId.set(key, { mutation: deepCopy(mutation), snapshot: deepCopy(this.snapshot) });
     if (this.loseNextResponse) {
       this.loseNextResponse = false;
       throw { code: 'TIMEOUT', message: '回包丢失' };
     }
-    return response;
-  }
-
-  private defaultReceipt(operationId: string): Receipt {
-    return {
-      operationId,
-      actionId: 'analyze',
-      status: 'succeeded',
-      statusVersion: 1,
-      revision: this.snapshot.revision,
-    };
-  }
-
-  private createSaveGate(mutation: Mutation): SaveCall & { promise: Promise<GateOutcome<SurfaceSnapshot>> } {
-    const seq = ++this.saveSeq;
-    let settle: (outcome: GateOutcome<SurfaceSnapshot>) => void = () => undefined;
-    const promise = new Promise<GateOutcome<SurfaceSnapshot>>((resolve) => {
-      settle = resolve;
-    });
-    const gate: SaveCall & { promise: Promise<GateOutcome<SurfaceSnapshot>> } = {
-      seq,
-      settled: false,
-      mutation: deepCopy(mutation),
-      promise,
-      release: () => {
-        if (gate.settled) {
-          return;
-        }
-        gate.settled = true;
-        settle({ kind: 'release' });
-      },
-      fail: (reason: unknown) => {
-        if (gate.settled) {
-          return;
-        }
-        gate.settled = true;
-        settle({ kind: 'fail', reason });
-      },
-      replyRaw: (value: SurfaceSnapshot) => {
-        if (gate.settled) {
-          return;
-        }
-        gate.settled = true;
-        settle({ kind: 'raw', value });
-      },
-    };
-    this.saveGates.push(gate);
-    const waiter = this.saveWaiters.shift();
-    if (waiter !== undefined) {
-      this.saveCursor += 1;
-      waiter(gate);
-    }
-    return gate;
-  }
-
-  private createLoadGate(id: SurfaceId): LoadCall & { promise: Promise<GateOutcome<SurfaceSnapshot>> } {
-    const seq = ++this.loadSeq;
-    let settle: (outcome: GateOutcome<SurfaceSnapshot>) => void = () => undefined;
-    const promise = new Promise<GateOutcome<SurfaceSnapshot>>((resolve) => {
-      settle = resolve;
-    });
-    const gate: LoadCall & { promise: Promise<GateOutcome<SurfaceSnapshot>> } = {
-      seq,
-      settled: false,
-      surfaceId: id,
-      promise,
-      release: () => {
-        if (gate.settled) {
-          return;
-        }
-        gate.settled = true;
-        settle({ kind: 'release' });
-      },
-      fail: (reason: unknown) => {
-        if (gate.settled) {
-          return;
-        }
-        gate.settled = true;
-        settle({ kind: 'fail', reason });
-      },
-      replyRaw: (value: SurfaceSnapshot) => {
-        if (gate.settled) {
-          return;
-        }
-        gate.settled = true;
-        settle({ kind: 'raw', value });
-      },
-    };
-    this.loadGates.push(gate);
-    const waiter = this.loadWaiters.shift();
-    if (waiter !== undefined) {
-      this.loadCursor += 1;
-      waiter(gate);
-    }
-    return gate;
-  }
-
-  private createOperationGate(
-    operationId: string,
-  ): OperationCall & { promise: Promise<GateOutcome<Receipt>> } {
-    const seq = ++this.operationSeq;
-    let settle: (outcome: GateOutcome<Receipt>) => void = () => undefined;
-    const promise = new Promise<GateOutcome<Receipt>>((resolve) => {
-      settle = resolve;
-    });
-    const gate: OperationCall & { promise: Promise<GateOutcome<Receipt>> } = {
-      seq,
-      settled: false,
-      operationId,
-      promise,
-      release: () => {
-        if (gate.settled) {
-          return;
-        }
-        gate.settled = true;
-        settle({ kind: 'release' });
-      },
-      fail: (reason: unknown) => {
-        if (gate.settled) {
-          return;
-        }
-        gate.settled = true;
-        settle({ kind: 'fail', reason });
-      },
-      replyRaw: (value: Receipt) => {
-        if (gate.settled) {
-          return;
-        }
-        gate.settled = true;
-        settle({ kind: 'raw', value });
-      },
-    };
-    const queue = this.operationGates.get(operationId) ?? [];
-    queue.push(gate);
-    this.operationGates.set(operationId, queue);
-    const waiters = this.operationWaiters.get(operationId) ?? [];
-    const waiter = waiters.shift();
-    if (waiter !== undefined) {
-      this.operationCursors.set(operationId, (this.operationCursors.get(operationId) ?? 0) + 1);
-      waiter(gate);
-    }
-    return gate;
+    return deepCopy(this.snapshot);
   }
 }
 
