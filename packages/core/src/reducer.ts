@@ -53,43 +53,47 @@ export function applyChanges(
 ): Record<string, unknown> {
   return foldWorkingLayer({ saved: data, ownerChanges: changes, initial });
 }
-
 /**
  * 折叠工作层：saved → owner.changes → queue。
  *
- * 只建一份可写整树，整卡预览与后队列在其上连续应用；对外隔离副本另行计数。
+ * 只建一份可写整树：整卡预览与后队列在其上连续应用，对外隔离副本另行计数。
+ *
+ * 提供预览路径时以 saved 为基线，只把预览清单内的路径还原成初值；
+ * 只有不带预览路径的全量替换入口才复制整份初值。
  */
 export function foldWorkingLayer(
   input: WorkingLayerInput,
   stats?: WorkLayerStats,
 ): Record<string, unknown> {
-  if (stats !== undefined) {
-    stats.workingTreeCopies += 1;
+  const ownerChanges = input.ownerChanges ?? [];
+  const ownerReset = ownerChanges.findLastIndex((change) => change.op === 'resetAll');
+  const preview = input.previewPaths !== undefined;
+  const base = preview ? input.saved : ownerReset >= 0 ? input.initial : input.saved;
+  const work = cloneTree(base, stats);
+  if (preview) {
+    applyRange(work, ownerChanges, 0, ownerReset + 1, input.initial, stats);
+    applyPreviewOnto(work, input.previewPaths ?? [], input.initial, stats);
+    applyRange(work, ownerChanges, ownerReset + 1, ownerChanges.length, input.initial, stats);
+  } else {
+    applyRange(
+      work,
+      ownerChanges,
+      ownerReset >= 0 ? ownerReset + 1 : 0,
+      ownerChanges.length,
+      input.initial,
+      stats,
+    );
   }
-  // 全量替换前的差量不会进入最终投影，直接复制最后一次替换的初值。
-  const queueReset = input.queue?.findLastIndex((change) => change.op === 'resetAll') ?? -1;
-  const ownerReset = queueReset < 0
-    ? input.ownerChanges?.findLastIndex((change) => change.op === 'resetAll') ?? -1
-    : -1;
-  const work = deepClone(queueReset >= 0 || ownerReset >= 0 ? input.initial : input.saved);
-  if (queueReset < 0) {
-    if (input.ownerChanges !== undefined) {
-      applyOnto(work, input.ownerChanges, ownerReset + 1, input.initial, stats);
-    }
-    if (input.previewPaths !== undefined) {
-      applyPreviewOnto(work, input.previewPaths, input.initial, stats);
-    }
-  }
-  if (input.queue !== undefined) {
-    applyOnto(work, input.queue, queueReset + 1, input.initial, stats);
-  }
+  const queue = input.queue ?? [];
+  const queueReset = queue.findLastIndex((change) => change.op === 'resetAll');
+  applyRange(work, queue, queueReset >= 0 ? queueReset + 1 : 0, queue.length, input.initial, stats);
   return work;
 }
 
 /**
  * 读工作层：缓存命中时不重建内部副本。
  *
- * 缓存的失效由调用方在状态变化时决定（把 `cache.data` 置空）。
+ * 缓存的失效由调用方在状态变化时决定（把 cache.data 置空）。
  */
 export function readWorkingLayer(
   cache: WorkingCache,
@@ -113,15 +117,27 @@ export function isolateWorkingCopy(
   return deepClone(value);
 }
 
-/** 在自有副本上就地应用一批差量。 */
-function applyOnto(
+/** 唯一的带统计整树克隆入口：工作层的整树副本都从这里产生。 */
+function cloneTree(
+  source: Record<string, unknown>,
+  stats?: WorkLayerStats,
+): Record<string, unknown> {
+  if (stats !== undefined) {
+    stats.workingTreeCopies += 1;
+  }
+  return deepClone(source);
+}
+
+/** 在自有副本上就地应用一段差量。 */
+function applyRange(
   target: Record<string, unknown>,
   changes: readonly Change[],
   start: number,
+  end: number,
   initial: Record<string, unknown>,
   stats?: WorkLayerStats,
 ): void {
-  for (let index = start; index < changes.length; index += 1) {
+  for (let index = start; index < end; index += 1) {
     const change = changes[index];
     if (change === undefined || change.op === 'resetAll') continue;
     if (change.op === 'reset') {
@@ -167,6 +183,7 @@ export function applyResetAllPreview(
 ): Record<string, unknown> {
   return foldWorkingLayer({ saved: data, previewPaths: resettable, initial });
 }
+
 
 /** 同路径后写覆盖先写；reset 与 set 互相覆盖；resetAll 独占整批。 */
 export function mergeChanges(queue: readonly Change[], change: Change): Change[] {

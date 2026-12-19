@@ -196,9 +196,10 @@ export class FakeHost implements HostPort {
   loseNextResponse = false;
   nextValidation: ValidationState | null = null;
   transformApplied: ((snapshot: SurfaceSnapshot) => SurfaceSnapshot) | null = null;
-  saveHandler: ((mutation: Mutation) => Promise<SurfaceSnapshot>) | null = null;
-  loadHandler: ((id: SurfaceId) => Promise<SurfaceSnapshot>) | null = null;
-  operationHandler: ((id: SurfaceId, operationId: string) => Promise<Receipt>) | null = null;
+  /** 读端口的脚本化结果：只影响读取，不参与保存账本。 */
+  nextReceipt: ((operationId: string) => Receipt) | null = null;
+  /** 端口收到请求时的观察钩子：拿到实际入参，可改写但不影响账本判定。 */
+  onSaveReceived: ((mutation: Mutation) => void) | null = null;
 
   constructor(public snapshot: SurfaceSnapshot, initial = initialData()) {
     this.initial = deepCopy(initial);
@@ -216,28 +217,28 @@ export class FakeHost implements HostPort {
 
   save(surfaceId: SurfaceId, mutation: Mutation): Promise<SurfaceSnapshot> {
     const recorded = deepCopy(mutation);
-    // 闸门的观察参数与实际落库输入分开，测试可安全改写它的观察值。
     this.saveCalls.push(deepCopy(recorded));
+    this.onSaveReceived?.(mutation);
     return this.saves.run({ surfaceId, mutation: deepCopy(recorded) }, this.holdSaves, () => {
       if (surfaceId !== this.snapshot.surfaceId) {
         throw { code: 'INVALID_FIELD', message: '不是本卡的保存' };
       }
-      return this.saveHandler === null ? this.apply(recorded) : this.saveHandler(mutation);
+      // 正常保存固定进入私有账本：条件写、一次应用并记账。
+      return this.apply(recorded);
     });
   }
 
   load(surfaceId: SurfaceId): Promise<SurfaceSnapshot> {
     this.loadCalls.push(surfaceId);
-    return this.loads.run({ surfaceId }, this.holdLoads, () =>
-      this.loadHandler === null ? deepCopy(this.snapshot) : this.loadHandler(surfaceId));
+    return this.loads.run({ surfaceId }, this.holdLoads, () => deepCopy(this.snapshot));
   }
 
   getOperation(surfaceId: SurfaceId, operationId: string): Promise<Receipt> {
     this.operationCalls.push(operationId);
     return this.operationChannel(operationId).run({ surfaceId, operationId }, this.holdOperations, () =>
-      this.operationHandler === null
-        ? { operationId, actionId: 'analyze', status: 'succeeded', statusVersion: 1, revision: this.snapshot.revision }
-        : this.operationHandler(surfaceId, operationId));
+      this.nextReceipt?.(operationId) ?? {
+        operationId, actionId: 'analyze', status: 'succeeded', statusVersion: 1, revision: this.snapshot.revision,
+      });
   }
 
   private operationChannel(operationId: string): RequestChannel<OperationCall['args'], Receipt> {

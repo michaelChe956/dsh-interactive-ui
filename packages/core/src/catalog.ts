@@ -84,9 +84,16 @@ export type RepresentableValue =
   | { ok: true; value: unknown }
   | { ok: false; error: IUIError };
 
-/** 按展开后的值计数，也限制接下来要交给递归协议函数字段的深度。 */
-const MAX_VALUE_NODES = 10_000;
+/**
+ * 值边界的两个预算。
+ *
+ * 深度上限防递归栈溢出：值随后要交给协议里的递归校验函数，深度必须有界。
+ * 字节上限用协议默认的展开字节预算：宽数组本身是合法 JSON，不按节点数拒绝。
+ */
 const MAX_VALUE_DEPTH = 512;
+
+/** 展开字节预算：与协议默认限额一致，宿主可再收紧。 */
+const MAX_VALUE_BYTES = DEFAULT_LIMITS.expandedBytes;
 
 type JsonContainer = Record<string, unknown> | unknown[];
 
@@ -111,37 +118,35 @@ function inspectValue(root: unknown, path: string, copy: boolean): Representable
   const ancestors = new Set<object>();
   const stack: ValueFrame[] = [];
   const owned = copy ? new Map<object, JsonContainer>() : undefined;
-  let remaining = MAX_VALUE_NODES;
 
   const visit = (value: unknown): unknown => {
-    if (--remaining < 0 || stack.length > MAX_VALUE_DEPTH) {
-      throw new Error('值规模或嵌套超过检查上限');
+    if (stack.length > MAX_VALUE_DEPTH) {
+      throw new ValueBudgetError('valueDepth', '值的嵌套深度超过检查上限');
     }
     if (value === null || typeof value === 'boolean') return value;
     if (typeof value === 'number' && Number.isFinite(value)) return value;
     if (typeof value === 'string' && value.isWellFormed()) return value;
-    if (typeof value !== 'object') throw new Error('值不是合法的 JSON 标量');
-    if (ancestors.has(value)) throw new Error('值包含循环引用');
+    if (typeof value !== 'object') throw new ValueShapeError('值不是合法的 JSON 标量');
+    if (ancestors.has(value)) throw new ValueShapeError('值包含循环引用');
 
     const array = Array.isArray(value);
-    if (!array && !isPlainObject(value)) throw new Error('值不是普通 JSON 对象');
+    if (!array && !isPlainObject(value)) throw new ValueShapeError('值不是普通 JSON 对象');
     const length = array ? Object.getOwnPropertyDescriptor(value, 'length')?.value : undefined;
-    if (array && (typeof length !== 'number' || length > remaining)) {
-      throw new Error('数组长度超过检查上限');
+    if (array && typeof length !== 'number') {
+      throw new ValueShapeError('数组长度不可读');
     }
     const keys: string[] = [];
     for (const key of Reflect.ownKeys(value)) {
       if (array && key === 'length') continue;
       if (typeof key !== 'string' || !key.isWellFormed()) {
-        throw new Error('值包含不能表示的自有键');
+        throw new ValueShapeError('值包含不能表示的自有键');
       }
-      if (array && (!isArrayIndex(key) || Number(key) >= length)) {
-        throw new Error('数组含有额外属性');
+      if (array && (!isArrayIndex(key) || Number(key) >= (length as number))) {
+        throw new ValueShapeError('数组含有额外属性');
       }
       keys.push(key);
     }
-    if (array && keys.length !== length) throw new Error('数组含有空位');
-    if (keys.length > remaining) throw new Error('值规模超过检查上限');
+    if (array && keys.length !== length) throw new ValueShapeError('数组含有空位');
     let target: JsonContainer | undefined;
     if (owned !== undefined) {
       target = owned.get(value);
@@ -172,19 +177,44 @@ function inspectValue(root: unknown, path: string, copy: boolean): Representable
       }
       const descriptor = Object.getOwnPropertyDescriptor(frame.source, key);
       if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) {
-        throw new Error('值包含访问器或非枚举属性');
+        throw new ValueShapeError('值包含访问器或非枚举属性');
       }
       const child = visit(descriptor.value);
       if (frame.target !== undefined) assignOwn(frame.target, key, child);
     }
+    // 规范文本长度是受信预算：宽但浅的值按字节判定，不按节点数拒绝。
+    if (canonicalByteLength(root) > MAX_VALUE_BYTES) {
+      throw new ValueBudgetError('expandedBytes', '值的规范文本超过展开字节预算');
+    }
     return { ok: true, value: copy ? result : root };
-  } catch {
+  } catch (cause) {
+    if (cause instanceof ValueBudgetError) {
+      return {
+        ok: false,
+        error: {
+          code: 'LIMIT_EXCEEDED',
+          message: cause.message,
+          path,
+          data: { limit: cause.limit },
+        },
+      };
+    }
     return {
       ok: false,
       error: { code: 'INVALID_FIELD', message: '值不能安全表示为 JSON', path },
     };
   }
 }
+
+/** 预算超限：与「不可表示」区分开。 */
+class ValueBudgetError extends Error {
+  constructor(readonly limit: string, message: string) {
+    super(message);
+  }
+}
+
+/** 值形状不合法：循环引用、访问器、稀疏数组等。 */
+class ValueShapeError extends Error {}
 
 /** 数组下标段：规范十进制，不接受前导零与负号。 */
 export function isArrayIndex(segment: string): boolean {

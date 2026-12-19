@@ -8,7 +8,7 @@
  * 端口、时钟与调度器都是注入的内存替身，测试不碰网络、文件与真实时间。
  */
 import { describe, expect, it } from 'vitest';
-import { canonicalize } from '@iui/protocol';
+import { DEFAULT_LIMITS, canonicalize } from '@iui/protocol';
 import type { Capabilities, Change, SurfaceSnapshot } from '@iui/protocol';
 
 import { SurfaceController, type ControllerOptions, type SaveResult } from '../src/index.js';
@@ -93,9 +93,20 @@ function setup(params: {
   initialData?: Record<string, unknown>;
 } = {}): Harness {
   const clock = new FakeClock();
-  const initial = params.initialData ?? initialData();
-  // 宿主与控制器共用同一份初值：整卡还原与单项还原按它取值。
-  const host = params.host ?? new FakeHost(baseSnapshot(), initial);
+  // 有现成宿主时以它的初值为默认来源；无宿主时用用例的初值构造宿主。
+  const initial = params.initialData ?? params.host?.initial ?? initialData();
+  const snapshot = params.snapshot ?? params.host?.snapshot ?? baseSnapshot();
+  const host = params.host ?? new FakeHost(snapshot, initial);
+  if (params.host !== undefined) {
+    // 夹具失配必须显式：宿主与控制器必须共享同一份基线与初值。
+    if (params.snapshot !== undefined && params.snapshot !== params.host.snapshot) {
+      throw new Error('夹具失配：宿主与用例的快照不是同一份');
+    }
+    if (params.initialData !== undefined &&
+      JSON.stringify(params.initialData) !== JSON.stringify(params.host.initial)) {
+      throw new Error('夹具失配：宿主与用例的初值不是同一份');
+    }
+  }
   const options: ControllerOptions = {
     initialData: initial,
     now: clock.now,
@@ -107,7 +118,7 @@ function setup(params: {
   if (params.currentRuleVersion !== undefined) {
     options.currentRuleVersion = params.currentRuleVersion;
   }
-  const controller = new SurfaceController(host, params.snapshot ?? host.snapshot, options);
+  const controller = new SurfaceController(host, snapshot, options);
   return { controller, host, clock };
 }
 
@@ -124,6 +135,88 @@ function observeState(controller: SurfaceController, matches: () => boolean): Pr
 }
 
 describe('草稿控制器', () => {
+  it('T0-闸门：账本按同号同包、同号异包与新号过旧判定', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const mutation = {
+      baseRevision: 7,
+      mutationId: 'mut_manual',
+      changes: [{ op: 'set' as const, path: '/note', value: '甲' }],
+    };
+
+    // 手动放行：正常落库一次并记账。
+    host.holdSaves = true;
+    const landing = host.save('sf_1', mutation);
+    const call = await host.waitForSave();
+    call.release();
+    const landed = await landing;
+    expect(landed.revision).toBe(8);
+    expect(host.snapshot.revision).toBe(8);
+    host.holdSaves = false;
+
+    // 自动路径：同号同包命中历史结果，不再增版。
+    const replay = await host.save('sf_1', mutation);
+    expect(replay.revision).toBe(8);
+    expect(host.snapshot.revision).toBe(8);
+
+    // 同号异包：按冲突拒绝。
+    await expect(
+      host.save('sf_1', { ...mutation, changes: [{ op: 'set', path: '/note', value: '乙' }] }),
+    ).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+
+    // 新号带旧基线：按冲突拒绝。
+    await expect(host.save('sf_1', { ...mutation, mutationId: 'mut_new' })).rejects.toMatchObject({
+      code: 'REVISION_CONFLICT',
+    });
+    expect(host.snapshot.revision).toBe(8);
+  });
+
+  it('T0-闸门：卡片读取与两个操作号各自独立且互不阻塞', async () => {
+    const host = new FakeHost(baseSnapshot());
+    host.holdLoads = true;
+    host.holdOperations = true;
+
+    const load = host.load('sf_1');
+    const first = host.getOperation('sf_1', 'op_1');
+    const second = host.getOperation('sf_1', 'op_2');
+
+    const loadGate = await host.waitForLoad();
+    const opOne = await host.waitForOperation('op_1');
+    const opTwo = await host.waitForOperation('op_2');
+    expect(loadGate.seq).toBe(1);
+    expect(opOne.seq).toBe(1);
+    expect(opTwo.seq).toBe(1);
+    expect(host.activeLoads).toBe(1);
+    expect(host.maxConcurrentLoads).toBe(1);
+    expect(host.operationCounts('op_1')).toEqual({ active: 1, peak: 1 });
+    expect(host.operationCounts('op_2')).toEqual({ active: 1, peak: 1 });
+
+    // 各自独立放行，互不阻塞。
+    opOne.release();
+    opTwo.release();
+    loadGate.release();
+    await Promise.all([load, first, second]);
+    expect(host.activeLoads).toBe(0);
+    expect(host.maxConcurrentLoads).toBe(1);
+    expect(host.operationCounts('op_1')).toEqual({ active: 0, peak: 1 });
+    expect(host.operationCounts('op_2')).toEqual({ active: 0, peak: 1 });
+  });
+
+  it('夹具：宿主与控制器共享初值与基线，失配直接报错', async () => {
+    const host = new FakeHost(baseSnapshot());
+    expect(() => setup({ host, initialData: { ...initialData(), note: '别的初值' } })).toThrow(/初值/);
+
+    // 正常还原按用例指定的初值落库。
+    const initial = { ...initialData(), note: '指定初值' };
+    const snapshot = snapshotWith({ data: { ...initialData(), note: '现值' } });
+    const scoped = setup({ snapshot, initialData: initial });
+    scoped.controller.edit('/note', '改过的');
+    await scoped.controller.flush();
+    expect(scoped.host.snapshot.data.note).toBe('改过的');
+    const request = scoped.controller.requestResetAll();
+    await scoped.controller.confirmResetAll(request);
+    expect(scoped.host.snapshot.data.note).toBe('指定初值');
+  });
+
   it('T0-闸门：进入才计数，放行后走正常处理并记账，失败可注入', async () => {
     const { controller, host } = setup();
     host.holdSaves = true;
@@ -209,6 +302,43 @@ describe('草稿控制器', () => {
     operation.release();
     await operation.completed;
     expect(host.operationCounts('op_1')).toEqual({ active: 0, peak: 1 });
+  });
+
+  it('N11-不可信值：宽数组按规范字节预算判定而不是节点总数', () => {
+    const wide = new Array<number>(20_000).fill(0);
+    const checked = checkRepresentable(wide, '/form/tags');
+    expect(checked.ok).toBe(true);
+    const cloned = cloneRepresentable(wide, '/form/tags');
+    expect(cloned.ok).toBe(true);
+    if (!cloned.ok) {
+      throw new Error('期望可表示');
+    }
+    expect((cloned.value as number[])).toHaveLength(20_000);
+  });
+
+  it('N11-不可信值：极深值按深度预算返回 LIMIT_EXCEEDED', () => {
+    let deep: Record<string, unknown> = { leaf: true };
+    for (let index = 0; index < 600; index += 1) {
+      deep = { nested: deep };
+    }
+    const checked = checkRepresentable(deep, '/form/meta');
+    expect(checked.ok).toBe(false);
+    if (checked.ok) {
+      throw new Error('期望超预算');
+    }
+    expect(checked.error.code).toBe('LIMIT_EXCEEDED');
+    expect(checked.error.data).toMatchObject({ limit: 'valueDepth' });
+  });
+
+  it('N11-不可信值：规范文本超过展开字节预算返回 LIMIT_EXCEEDED', () => {
+    const huge = '长'.repeat(DEFAULT_LIMITS.expandedBytes);
+    const checked = checkRepresentable(huge, '/note');
+    expect(checked.ok).toBe(false);
+    if (checked.ok) {
+      throw new Error('期望超预算');
+    }
+    expect(checked.error.code).toBe('LIMIT_EXCEEDED');
+    expect(checked.error.data).toMatchObject({ limit: 'expandedBytes' });
   });
 
   it('N11-不可信值：自引用、互引用、非法数值、稀疏数组与孤立代理项都判不可表示', () => {
@@ -327,6 +457,57 @@ describe('草稿控制器', () => {
     expect(work).toEqual({ ['__proto__']: { retained: true }, count: 2 });
   });
 
+  it('M02-工作层：整卡 owner 的实际 resetAll 与预览同时表达时以 saved 为基线', () => {
+    const saved = { note: '现值', locked: '只读现值', count: 1 };
+    const initial = { note: '初值', locked: '只读初值', count: 9 };
+    const work = foldWorkingLayer({
+      saved,
+      initial,
+      ownerChanges: [{ op: 'resetAll' }],
+      previewPaths: ['/note'],
+      queue: [{ op: 'set', path: '/count', value: 2 }],
+    });
+    // 预览清单内的路径按初值还原，禁改内容不动，后队列在同一副本上继续。
+    expect(work).toEqual({ note: '初值', locked: '只读现值', count: 2 });
+  });
+
+  it('M02-工作层：整树复制次数与实际克隆次数一致', () => {
+    let reads = 0;
+    const saved = {
+      get untouched() {
+        reads += 1;
+        return { deep: { value: 1 } };
+      },
+      other: 1,
+    };
+    const stats: WorkLayerStats = { workingTreeCopies: 0, isolatedCopies: 0, valueCopies: 0 };
+    foldWorkingLayer(
+      { saved, initial: {}, ownerChanges: [{ op: 'set', path: '/other', value: 2 }] },
+      stats,
+    );
+    // 一次折叠只克隆一次整树：未改子树的读取次数与克隆次数相同。
+    expect(stats.workingTreeCopies).toBe(1);
+    expect(reads).toBe(stats.workingTreeCopies);
+
+    const cache: WorkingCache = { data: null };
+    const input = {
+      saved,
+      initial: {},
+      ownerChanges: [{ op: 'set', path: '/other', value: 2 }] as Change[],
+    };
+    readWorkingLayer(cache, input, stats);
+    const afterFirst = reads;
+    readWorkingLayer(cache, input, stats);
+    expect(reads).toBe(afterFirst);
+    expect(stats.workingTreeCopies).toBe(2);
+
+    const publicCopy = isolateWorkingCopy(cache.data as Record<string, unknown>, stats);
+    expect(stats.isolatedCopies).toBe(1);
+    // 对外副本复制的是工作副本，不再读取原件。
+    expect(reads).toBe(afterFirst);
+    expect(publicCopy).not.toBe(cache.data);
+  });
+
   it('M02-工作层：整卡预览与后队列共用一份副本，缓存命中无内部重建', () => {
     const stats: WorkLayerStats = {
       workingTreeCopies: 0,
@@ -410,18 +591,12 @@ describe('草稿控制器', () => {
 
   it('2-结果不明：不自动重试不换号，flush 用原号原包核对后才发下一批', async () => {
     const { controller, host, clock } = setup();
-    let calls = 0;
-    host.saveHandler = async (mutation) => {
-      calls += 1;
-      if (calls === 1) {
-        throw { code: 'TIMEOUT', message: '结果不明' };
-      }
-      return host.apply(mutation);
-    };
+    host.holdSaves = true;
 
     controller.edit('/note', '甲');
     clock.advance(500);
     const firstCall = await host.waitForSave();
+    firstCall.fail({ code: 'TIMEOUT', message: '结果不明' });
     await firstCall.completed;
     await drain();
     expect(host.saveCalls).toHaveLength(1);
@@ -436,15 +611,20 @@ describe('草稿控制器', () => {
     expect(controller.pending).toEqual([{ op: 'set', path: '/count', value: 2 }]);
 
     // 显式 flush：用原编号与原请求体核对。
-    await controller.flush();
-    await host.waitForSave();
+    const checking = controller.flush();
+    const secondCall = await host.waitForSave();
+    secondCall.release();
+    await checking;
     expect(host.saveCalls).toHaveLength(2);
     expect(host.saveCalls[1]?.mutationId).toBe(host.saveCalls[0]?.mutationId);
     expect(host.saveCalls[1]?.changes).toEqual(host.saveCalls[0]?.changes);
 
     // 前批结论明确后才发下一批，且换新编号。
     clock.advance(500);
-    await host.waitForSave();
+    const thirdCall = await host.waitForSave();
+    thirdCall.release();
+    await thirdCall.completed;
+    await drain();
     expect(host.saveCalls).toHaveLength(3);
     expect(host.saveCalls[2]?.mutationId).not.toBe(host.saveCalls[1]?.mutationId);
     expect(host.saveCalls[2]?.changes).toEqual([{ op: 'set', path: '/count', value: 2 }]);
@@ -460,20 +640,14 @@ describe('草稿控制器', () => {
     await controllerA.flush();
     expect(hostA.snapshot.revision).toBe(8);
 
-    let bCalls = 0;
-    hostB.saveHandler = async (mutation) => {
-      bCalls += 1;
-      if (bCalls === 1) {
-        throw { code: 'REVISION_CONFLICT', message: '版本落后' };
-      }
-      return hostB.apply(mutation);
-    };
+    // 宿主已到 v8：B 的首包基线仍是 v7，由条件写自然产生冲突。
     hostB.snapshot = hostA.snapshot;
 
     controllerB.edit('/note', '乙');
     const result = await controllerB.flush();
     expect(result.ok).toBe(false);
     expect(result.error?.code).toBe('REVISION_CONFLICT');
+    expect(hostB.saveCalls[0]?.baseRevision).toBe(7);
     expect(controllerB.conflict).not.toBeNull();
     expect(controllerB.conflict?.remote?.revision).toBe(8);
     expect(controllerB.data.note).toBe('乙');
@@ -491,9 +665,6 @@ describe('草稿控制器', () => {
   it('3-两标签冲突：discard 后与远端一致', async () => {
     const host = new FakeHost(baseSnapshot());
     const controller = new SurfaceController(host, host.snapshot, { initialData: initialData() });
-    host.saveHandler = async () => {
-      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
-    };
     host.snapshot = snapshotWith({ revision: 8, data: { ...initialData(), note: '远端值' } });
 
     controller.edit('/note', '本地值');
@@ -510,9 +681,6 @@ describe('草稿控制器', () => {
   it('3-两标签冲突：reapply 有一条失效时保留冲突与全部差量，零发送', async () => {
     const host = new FakeHost(baseSnapshot());
     const controller = new SurfaceController(host, host.snapshot, { initialData: initialData() });
-    host.saveHandler = async () => {
-      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
-    };
     // 远端把 /form/qty 从视图里拿掉：该差量在新基线下不再合法。
     const remote = snapshotWith({ revision: 8 });
     for (const component of remote.view.components ?? []) {
@@ -767,12 +935,13 @@ describe('草稿控制器', () => {
 
   it('6-全量还原：失败时旧差量仍在，确认后的新编辑保留', async () => {
     const { controller, host } = setup();
-    host.saveHandler = async () => {
-      throw { code: 'INVALID_FIELD', message: '整卡还原不被允许' };
-    };
+    host.holdSaves = true;
     controller.edit('/note', '甲');
     const request = controller.requestResetAll();
-    const failed = await controller.confirmResetAll(request);
+    const confirming = controller.confirmResetAll(request);
+    const call = await host.waitForSave();
+    call.fail({ code: 'INVALID_FIELD', message: '整卡还原不被允许' });
+    const failed = await confirming;
     expect(failed.ok).toBe(false);
     expect(controller.pending).toEqual([{ op: 'set', path: '/note', value: '甲' }]);
     expect(controller.unsaved).toBe(true);
@@ -1021,11 +1190,12 @@ describe('草稿控制器', () => {
   it('14-终止：宿主撤权后私有内容不可回读，迟到成功不复活', async () => {
     const host = new FakeHost(baseSnapshot());
     const { controller } = setup({ host });
-    host.saveHandler = async () => {
-      throw { code: 'ACCESS_DENIED', message: '无权访问' };
-    };
+    host.holdSaves = true;
     controller.edit('/note', '甲');
-    await controller.flush();
+    const flushing = controller.flush();
+    const call = await host.waitForSave();
+    call.fail({ code: 'ACCESS_DENIED', message: '无权访问' });
+    await flushing;
     expect(controller.revoked).toBe(true);
     expect(controller.data).toEqual({});
     expect(controller.pending).toEqual([]);
@@ -1044,19 +1214,19 @@ describe('草稿控制器', () => {
   it('14-终止：读操作撤权同样终止，普通临时加载失败保持状态', async () => {
     const host = new FakeHost(baseSnapshot());
     const { controller } = setup({ host });
-    host.loadHandler = async () => {
-      throw { code: 'SURFACE_EXPIRED', message: '卡片已过期' };
-    };
+    host.holdLoads = true;
     const observed = observeState(controller, () => controller.revoked);
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 8 });
+    const read = await host.waitForLoad();
+    read.fail({ code: 'SURFACE_EXPIRED', message: '卡片已过期' });
     await observed;
     expect(controller.revoked).toBe(true);
 
     const temporary = setup();
-    temporary.host.loadHandler = async () => {
-      throw { code: 'HOST_UNAVAILABLE', message: '临时不可用' };
-    };
+    temporary.host.holdLoads = true;
     temporary.host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 8 });
+    const temporaryRead = await temporary.host.waitForLoad();
+    temporaryRead.fail({ code: 'HOST_UNAVAILABLE', message: '临时不可用' });
     await drain();
     expect(temporary.controller.revoked).toBe(false);
     expect(temporary.controller.data.note).toBe('原始备注');
@@ -1064,31 +1234,33 @@ describe('草稿控制器', () => {
 
   it('15-宿主事件：只处理本卡，旧事件被拒，落后快照会再拉一次', async () => {
     const { controller, host } = setup();
-    let loads = 0;
-    host.loadHandler = async () => {
-      loads += 1;
-      if (loads === 1) {
-        return snapshotWith({ revision: 7, data: { ...initialData(), note: '落后值' } });
-      }
-      return snapshotWith({ revision: 8, data: { ...initialData(), note: '最新值' } });
-    };
+    host.holdLoads = true;
 
     const observed = observeState(controller, () => controller.snapshot.revision === 8);
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 8 });
+    const firstRead = await host.waitForLoad();
+    expect(host.loadCalls).toHaveLength(1);
+    // 第一次落后：按目标水位补拉一次。
+    host.snapshot = snapshotWith({ revision: 7, data: { ...initialData(), note: '落后值' } });
+    firstRead.release();
+    await drain();
+    const secondRead = await host.waitForLoad();
+    expect(host.loadCalls).toHaveLength(2);
+    host.snapshot = snapshotWith({ revision: 8, data: { ...initialData(), note: '最新值' } });
+    secondRead.release();
     await observed;
-    expect(loads).toBe(2);
     expect(controller.data.note).toBe('最新值');
 
-    const before = loads;
+    const before = host.loadCalls.length;
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 6 });
     host.emit({ type: 'ui_updated', surfaceId: 'sf_other', revision: 9 });
     await drain();
-    expect(loads).toBe(before);
+    expect(host.loadCalls).toHaveLength(before);
   });
 
   it('15-宿主事件：操作回执按状态版本更新', async () => {
     const { controller, host } = setup();
-    host.operationHandler = async (_id, operationId) => ({
+    host.nextReceipt = (operationId) => ({
       operationId,
       actionId: 'analyze',
       status: 'succeeded',
@@ -1237,11 +1409,12 @@ describe('草稿控制器', () => {
 
   it('20-冲突：存在结果不明的在途批次时拒绝重新应用', async () => {
     const { controller, host } = setup();
-    host.saveHandler = async () => {
-      throw { code: 'HOST_UNAVAILABLE', message: '结果不明' };
-    };
+    host.holdSaves = true;
     controller.edit('/note', '甲');
-    await controller.flush();
+    const flushing = controller.flush();
+    const call = await host.waitForSave();
+    call.fail({ code: 'HOST_UNAVAILABLE', message: '结果不明' });
+    await flushing;
     controller.applyRemote(snapshotWith({ revision: 30, data: { ...initialData(), note: '远端值' } }));
     expect(controller.conflict).not.toBeNull();
 
@@ -1457,11 +1630,12 @@ describe('草稿控制器', () => {
   it('12-错误分类：继承属性名不是协议拒绝，未知码保留原包可核对', async () => {
     for (const code of ['constructor', 'toString', '不存在的码']) {
       const local = setup();
-      local.host.saveHandler = async () => {
-        throw { code, message: '未知错误' };
-      };
+      local.host.holdSaves = true;
       local.controller.edit('/note', '甲');
-      const result = await local.controller.flush();
+      const flushing = local.controller.flush();
+      const call = await local.host.waitForSave();
+      call.fail({ code, message: '未知错误' });
+      const result = await flushing;
       expect(result.ok).toBe(false);
       expect(local.controller.inFlight).not.toBeNull();
       expect(local.controller.unsaved).toBe(true);
@@ -1470,11 +1644,12 @@ describe('草稿控制器', () => {
 
     // 对照：明确拒绝的差量回到队列，批次结清。
     const rejected = setup();
-    rejected.host.saveHandler = async () => {
-      throw { code: 'INVALID_FIELD', message: '不合法' };
-    };
+    rejected.host.holdSaves = true;
     rejected.controller.edit('/note', '甲');
-    await rejected.controller.flush();
+    const flushing = rejected.controller.flush();
+    const call = await rejected.host.waitForSave();
+    call.fail({ code: 'INVALID_FIELD', message: '不合法' });
+    await flushing;
     expect(rejected.controller.pending).toEqual([{ op: 'set', path: '/note', value: '甲' }]);
     expect(rejected.controller.inFlight).toBeNull();
     expect(rejected.controller.revoked).toBe(false);
@@ -1556,11 +1731,11 @@ describe('草稿控制器', () => {
     const flushing = controller.flush();
     await host.waitForSave();
 
-    host.loadHandler = async () => {
-      throw { code: 'ACCESS_DENIED', message: '无权访问' };
-    };
+    host.holdLoads = true;
     const observed = observeState(controller, () => controller.revoked);
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 30 });
+    const read = await host.waitForLoad();
+    read.fail({ code: 'ACCESS_DENIED', message: '无权访问' });
     await observed;
     expect(controller.revoked).toBe(true);
     const loadsBefore = host.loadCalls.length;
@@ -1588,11 +1763,11 @@ describe('草稿控制器', () => {
     const flushing = controller.flush();
     await host.waitForSave();
 
-    host.loadHandler = async () => {
-      throw { code: 'SURFACE_EXPIRED', message: '卡片已过期' };
-    };
+    host.holdLoads = true;
     const observed = observeState(controller, () => controller.revoked);
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 30 });
+    const read = await host.waitForLoad();
+    read.fail({ code: 'SURFACE_EXPIRED', message: '卡片已过期' });
     await observed;
     expect(controller.revoked).toBe(true);
     const loadsBefore = host.loadCalls.length;
@@ -1613,16 +1788,12 @@ describe('草稿控制器', () => {
   it('14-终止：读取悬挂时释放，迟到的终止码不改状态', async () => {
     const host = new FakeHost(baseSnapshot());
     const { controller } = setup({ host });
-    const gate = Promise.withResolvers<void>();
-    host.loadHandler = async () => {
-      await gate.promise;
-      throw { code: 'SURFACE_EXPIRED', message: '卡片已过期' };
-    };
+    host.holdLoads = true;
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 30 });
     const read = await host.waitForLoad();
 
     controller.dispose();
-    gate.resolve();
+    read.fail({ code: 'SURFACE_EXPIRED', message: '卡片已过期' });
     await read.completed;
     await drain();
     expect(controller.revoked).toBe(false);
@@ -1632,9 +1803,6 @@ describe('草稿控制器', () => {
   it('4-重放：远端收回写权时保留全部差量与冲突且零发送', async () => {
     const host = new FakeHost(baseSnapshot());
     const { controller } = setup({ host });
-    host.saveHandler = async () => {
-      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
-    };
     host.snapshot = patchComponent(snapshotWith({ revision: 8 }), 'note', { writable: 'ai' });
 
     controller.edit('/note', '本地值');
@@ -1661,9 +1829,6 @@ describe('草稿控制器', () => {
   it('4-重放：远端只读时不换基线也不发送', async () => {
     const host = new FakeHost(baseSnapshot());
     const { controller } = setup({ host });
-    host.saveHandler = async () => {
-      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
-    };
     host.snapshot = snapshotWith({ revision: 8, status: 'closed' });
 
     controller.edit('/note', '本地值');
@@ -1687,9 +1852,6 @@ describe('草稿控制器', () => {
       host,
       capabilities: { ...CAPS, limits: { expandedBytes: savedBytes + 64 } },
     });
-    host.saveHandler = async () => {
-      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
-    };
     host.snapshot = snapshotWith({
       revision: 8,
       data: { ...initialData(), note: '长'.repeat(2000) },
@@ -1711,12 +1873,6 @@ describe('草稿控制器', () => {
   it('4-重放：远端仍然可写时换新编号并以远端为基线', async () => {
     const host = new FakeHost(baseSnapshot());
     const { controller } = setup({ host });
-    host.saveHandler = async (mutation) => {
-      if (host.saveCalls.length === 1) {
-        throw { code: 'REVISION_CONFLICT', message: '版本落后' };
-      }
-      return host.apply(mutation);
-    };
     host.snapshot = snapshotWith({ revision: 8 });
 
     controller.edit('/note', '本地值');
@@ -1762,7 +1918,7 @@ describe('草稿控制器', () => {
     const initial = { ...initialData(), note: longNote };
     const snapshot = snapshotWith({ data: { ...initialData(), note: '短' } });
     const savedBytes = new TextEncoder().encode(canonicalize(snapshot)).length;
-    const host = new FakeHost(snapshot);
+    const host = new FakeHost(snapshot, initial);
     const { controller } = setup({
       host,
       snapshot,
@@ -1841,10 +1997,6 @@ describe('草稿控制器', () => {
     // 保护基线里有一条视图之外的路径：候选归一化会把它丢掉。
     const host = new FakeHost(snapshotWith({ protected: ['/视图外'] }));
     const { controller } = setup({ host, capabilities: CAPS });
-    host.saveHandler = async () => {
-      throw { code: 'INVALID_FIELD', message: '不合法' };
-    };
-
     controller.edit('/count', 5);
     const failed = await controller.flush();
     expect(failed.ok).toBe(false);
@@ -1899,11 +2051,12 @@ describe('草稿控制器', () => {
 
   it('8-令牌：第一次整卡被拒后同一凭据不能再用', async () => {
     const { controller, host } = setup();
-    host.saveHandler = async () => {
-      throw { code: 'INVALID_FIELD', message: '整卡还原不被允许' };
-    };
+    host.holdSaves = true;
     const request = controller.requestResetAll();
-    const first = await controller.confirmResetAll(request);
+    const confirming = controller.confirmResetAll(request);
+    const call = await host.waitForSave();
+    call.fail({ code: 'INVALID_FIELD', message: '整卡还原不被允许' });
+    const first = await confirming;
     expect(first.ok).toBe(false);
     expect(host.saveCalls).toHaveLength(1);
 
@@ -1940,19 +2093,20 @@ describe('草稿控制器', () => {
   it('3-冲突锁：错误里只有摘要时先锁后取，未取回前不能写', async () => {
     const host = new FakeHost(baseSnapshot());
     const { controller } = setup({ host });
-    const gate = Promise.withResolvers<SurfaceSnapshot>();
-    host.saveHandler = async () => {
-      // 宿主只给出标识与版本的摘要，不是完整快照。
-      throw {
-        code: 'REVISION_CONFLICT',
-        message: '版本落后',
-        data: { snapshot: { surfaceId: 'sf_1', revision: 8 } },
-      };
-    };
-    host.loadHandler = async () => gate.promise;
+    host.holdSaves = true;
+    host.holdLoads = true;
+    host.snapshot = snapshotWith({ revision: 8, data: { ...initialData(), note: '远端值' } });
 
     controller.edit('/note', '本地值');
-    const result = await controller.flush();
+    const flushing = controller.flush();
+    const call = await host.waitForSave();
+    // 宿主只给出标识与版本的摘要，不是完整快照。
+    call.fail({
+      code: 'REVISION_CONFLICT',
+      message: '版本落后',
+      data: { snapshot: { surfaceId: 'sf_1', revision: 8 } },
+    });
+    const result = await flushing;
     expect(result.ok).toBe(false);
     expect(result.error?.code).toBe('REVISION_CONFLICT');
     // 冲突先锁：远端还没有取回。
@@ -1975,14 +2129,15 @@ describe('草稿控制器', () => {
   it('3-冲突锁：迟到的旧远端不覆盖已见的新远端', async () => {
     const host = new FakeHost(baseSnapshot());
     const { controller } = setup({ host });
-    const gate = Promise.withResolvers<SurfaceSnapshot>();
-    host.saveHandler = async () => {
-      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
-    };
-    host.loadHandler = async () => gate.promise;
+    host.holdSaves = true;
+    host.holdLoads = true;
+    host.snapshot = snapshotWith({ revision: 8, data: { ...initialData(), note: '迟到值' } });
 
     controller.edit('/note', '本地值');
-    await controller.flush();
+    const flushing = controller.flush();
+    const call = await host.waitForSave();
+    call.fail({ code: 'REVISION_CONFLICT', message: '版本落后' });
+    await flushing;
     expect(controller.conflict?.remote).toBeNull();
 
     // 先注入更高版本的远端。
@@ -1992,7 +2147,9 @@ describe('草稿控制器', () => {
     expect(controller.conflict?.remote?.revision).toBe(9);
 
     // 旧回源随后才回：落后版本不采用，已有远端不被盖掉。
-    gate.resolve(snapshotWith({ revision: 8, data: { ...initialData(), note: '迟到值' } }));
+    const read = await host.waitForLoad();
+    read.release();
+    await read.completed;
     await drain();
     expect(controller.conflict?.remote?.revision).toBe(9);
     expect(controller.conflict?.remote?.data.note).toBe('远端值');
@@ -2001,14 +2158,15 @@ describe('草稿控制器', () => {
   it('3-冲突锁：别卡与同版本快照都不解除冲突', async () => {
     const host = new FakeHost(baseSnapshot());
     const { controller } = setup({ host });
-    const gate = Promise.withResolvers<SurfaceSnapshot>();
-    host.saveHandler = async () => {
-      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
-    };
-    host.loadHandler = async () => gate.promise;
+    host.holdSaves = true;
+    host.holdLoads = true;
+    host.snapshot = snapshotWith({ revision: 8, data: { ...initialData(), note: '远端值' } });
 
     controller.edit('/note', '本地值');
-    await controller.flush();
+    const flushing = controller.flush();
+    const call = await host.waitForSave();
+    call.fail({ code: 'REVISION_CONFLICT', message: '版本落后' });
+    await flushing;
     expect(controller.conflict).not.toBeNull();
 
     controller.applyRemote(snapshotWith({ surfaceId: 'sf_other', revision: 9 }));
@@ -2022,33 +2180,29 @@ describe('草稿控制器', () => {
   it('13-合并读取：突发通知只拉一条链，落后只补拉一次', async () => {
     const host = new FakeHost(baseSnapshot());
     const { controller } = setup({ host });
-    const gate = Promise.withResolvers<SurfaceSnapshot>();
-    let loads = 0;
-    host.loadHandler = async () => {
-      loads += 1;
-      if (loads === 1) {
-        return gate.promise;
-      }
-      return snapshotWith({ revision: 10, data: { ...initialData(), note: '最新值' } });
-    };
+    host.holdLoads = true;
 
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 8 });
-    await host.waitForLoad();
-    expect(loads).toBe(1);
+    const firstRead = await host.waitForLoad();
+    expect(host.loadCalls).toHaveLength(1);
 
     // 突发通知只抬高目标，不再并发拉取。
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 9 });
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 10 });
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 10 });
     await drain();
-    expect(loads).toBe(1);
+    expect(host.loadCalls).toHaveLength(1);
     expect(controller.data.note).toBe('原始备注');
 
     // 落后的返回只补拉一次，拿到最高版本才更新。
     const observed = observeState(controller, () => controller.snapshot.revision === 10);
-    gate.resolve(snapshotWith({ revision: 8, data: { ...initialData(), note: '落后值' } }));
+    host.snapshot = snapshotWith({ revision: 8, data: { ...initialData(), note: '落后值' } });
+    firstRead.release();
+    const secondRead = await host.waitForLoad();
+    expect(host.loadCalls).toHaveLength(2);
+    host.snapshot = snapshotWith({ revision: 10, data: { ...initialData(), note: '最新值' } });
+    secondRead.release();
     await observed;
-    expect(loads).toBe(2);
     expect(controller.data.note).toBe('最新值');
     expect(controller.snapshot.revision).toBe(10);
   });
@@ -2062,10 +2216,11 @@ describe('草稿控制器', () => {
     );
     expect(controller.conflict).not.toBeNull();
 
-    host.loadHandler = async () => {
-      throw { code: 'HOST_UNAVAILABLE', message: '临时不可用' };
-    };
+    host.holdLoads = true;
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 12 });
+    const read = await host.waitForLoad();
+    read.fail({ code: 'HOST_UNAVAILABLE', message: '临时不可用' });
+    await read.completed;
     await drain();
     expect(controller.data.note).toBe('本地值');
     expect(controller.conflict).not.toBeNull();
@@ -2176,9 +2331,6 @@ describe('草稿控制器', () => {
 
   it('11-预检：舍弃到自带新鲜预检的远端后立即恢复新鲜', async () => {
     const { controller, host } = setup();
-    host.saveHandler = async () => {
-      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
-    };
     host.snapshot = snapshotWith({
       revision: 8,
       validation: {
@@ -2203,7 +2355,7 @@ describe('草稿控制器', () => {
 
   it('12-回执：公开快照投影合并后的回执且状态版本不回退', async () => {
     const { controller, host } = setup();
-    host.operationHandler = async (_id, operationId) => ({
+    host.nextReceipt = (operationId) => ({
       operationId,
       actionId: 'analyze',
       status: 'succeeded',
@@ -2287,7 +2439,7 @@ describe('草稿控制器', () => {
 
   it('12-回执：查询返回错号时不入表', async () => {
     const { controller, host } = setup();
-    host.operationHandler = async () => ({
+    host.nextReceipt = () => ({
       operationId: 'op_别的',
       actionId: 'analyze',
       status: 'succeeded',
@@ -2553,22 +2705,29 @@ describe('草稿控制器', () => {
 
   it('7-值所有权：端口改收到的请求体不改变原号核对载荷', async () => {
     const { controller, host } = setup();
-    host.saveHandler = async (mutation) => {
+    host.holdSaves = true;
+    // 端口改收到的请求体：只观察实际收到的入参。
+    host.onSaveReceived = (mutation) => {
       const change = mutation.changes[0];
       if (change !== undefined && change.op === 'set') {
         const value = asRecord(change.value);
         value.tag = '端口改';
         asRecord(value.nested).deep = 77;
       }
-      throw { code: 'TIMEOUT', message: '结果不明' };
     };
 
     controller.edit('/form/meta', { tag: '甲', nested: { deep: 1 } });
-    const first = await controller.flush();
-    expect(first.ok).toBe(false);
+    const flushing = controller.flush();
+    const first = await host.waitForSave();
+    first.fail({ code: 'TIMEOUT', message: '结果不明' });
+    const firstResult = await flushing;
+    expect(firstResult.ok).toBe(false);
     expect(controller.inFlight).not.toBeNull();
 
-    await controller.flush();
+    const checking = controller.flush();
+    const second = await host.waitForSave();
+    second.release();
+    await checking;
     expect(host.saveCalls).toHaveLength(2);
     expect(host.saveCalls[1]?.mutationId).toBe(host.saveCalls[0]?.mutationId);
     expect(host.saveCalls[1]?.baseRevision).toBe(host.saveCalls[0]?.baseRevision);
@@ -2584,11 +2743,11 @@ describe('草稿控制器', () => {
     controller.edit('/note', '甲');
     const flushing = controller.flush();
     await host.waitForSave();
-    host.loadHandler = async () => {
-      throw { code: 'ACCESS_DENIED', message: '无权访问' };
-    };
+    host.holdLoads = true;
     const observed = observeState(controller, () => controller.revoked);
     host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 30 });
+    const read = await host.waitForLoad();
+    read.fail({ code: 'ACCESS_DENIED', message: '无权访问' });
     await observed;
     expect(controller.revoked).toBe(true);
 
