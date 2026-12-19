@@ -28,6 +28,7 @@ import {
   deepFreeze,
   descriptorProblem,
   effectivePrepare,
+  escapeSegment,
   inputError,
   isNonEmptyString,
   logicalError,
@@ -193,6 +194,7 @@ function blocked(detail: string, issues: readonly Issue[]): Result<never> {
 /**
  * 操作的预检门禁（预检存在），比草稿的新鲜度更严：三版本必须与卡片对得上，
  * 必须有可解析的期限且 now < expiresAt（没有期限的预检不能反复用来签发和执行确认），且没有 error。
+ * 预检里的字符串先过 JSON 边界（警告 ID 的摘要材料取自这里，含孤立代理项就不能规范化）→ INVALID_FIELD。
  * 失效时阻断且不带问题；含 error 时阻断并带上问题列表。通过时返回 null。
  */
 function validationProblem(
@@ -200,6 +202,10 @@ function validationProblem(
   validation: ValidationState,
   now: number,
 ): Result<never> | null {
+  const checked = copyJsonValue(validation, '/validation');
+  if (!checked.ok) {
+    return { ok: false, error: checked.error };
+  }
   const origin = snapshot.origin;
   const versionsMatch =
     validation.dataRevision === snapshot.revision &&
@@ -227,8 +233,9 @@ function validationProblem(
 }
 
 /**
- * 当前快照与输入下的规范化参数。字段值与输入都经过 JSON 边界（copyJsonValue）：
+ * 当前快照与输入下的规范化参数。字段值、输入与版本字符串都经过 JSON 边界（copyJsonValue）：
  * 可接受的值无损复制，不可规范化的值返回带路径的 INVALID_FIELD；没有来源版本时无法构成参数。
+ * 字段值在参数里的键是读路径本身，诊断路径里它是 /params/fields 之下一个转义过的段。
  */
 function buildParams(
   snapshot: SurfaceSnapshot,
@@ -239,7 +246,11 @@ function buildParams(
   if (!isNonEmptyString(sourceVersion)) {
     return blocked('缺少来源版本', []);
   }
-  const fields = projectFields(snapshot.data, binding, '/params/fields');
+  const fields = projectFields(
+    snapshot.data,
+    binding,
+    (pointer) => `/params/fields/${escapeSegment(pointer)}`,
+  );
   if (!fields.ok) {
     return fields;
   }
@@ -247,10 +258,15 @@ function buildParams(
   if (!copiedInput.ok) {
     return copiedInput;
   }
-  return {
-    ok: true,
-    value: { fields: fields.value, input: copiedInput.value, bindingVersion: binding.bindingVersion, sourceVersion },
+  const value: OperationParams = {
+    fields: fields.value,
+    input: copiedInput.value,
+    bindingVersion: binding.bindingVersion,
+    sourceVersion,
   };
+  // 绑定版本与来源版本也要进规范化与摘要：整份材料再过一次边界。
+  const checked = copyJsonValue(value, '/params');
+  return checked.ok ? { ok: true, value } : checked;
 }
 
 /**
@@ -327,6 +343,11 @@ export function prepareOperation(args: PrepareOperationArgs): Result<PreparedOpe
     prepared.confirmationRef = injectedRef ?? `confirm_${randomHex(12)}`;
     prepared.confirmationExpiresAt = new Date(expiresAtMs).toISOString();
   }
+  // 记录里的其余字符串（范围、卡片、动作、规则版本、确认引用）也过同一条边界，保证整份记录可以规范化。
+  const checked = copyJsonValue(prepared, '');
+  if (!checked.ok) {
+    return checked;
+  }
   return { ok: true, value: deepFreeze(prepared) };
 }
 
@@ -348,7 +369,7 @@ export function validateExecute(args: ValidateExecuteArgs): Result<ExecutionAppr
     return {
       ok: false,
       error: logicalError('REVISION_CONFLICT', '请求与卡片的动作或版本不一致，需刷新后重试', {
-        detail: `请求 ${request.actionId}@${String(request.baseRevision)}，卡片 ${snapshot.revision}，准备记录 ${prepared.actionId}@${prepared.revision}`,
+        detail: `请求 ${request.actionId.toWellFormed()}@${String(request.baseRevision)}，卡片 ${snapshot.revision}，准备记录 ${prepared.actionId.toWellFormed()}@${prepared.revision}`,
       }),
     };
   }
@@ -401,7 +422,7 @@ export function validateExecute(args: ValidateExecuteArgs): Result<ExecutionAppr
     };
   }
   const requiredWarningIds = prepared.requiredWarningIds;
-  if (!Array.isArray(requiredWarningIds) || requiredWarningIds.some((id) => typeof id !== 'string')) {
+  if (!Array.isArray(requiredWarningIds) || requiredWarningIds.some((id) => !isNonEmptyString(id) || !id.isWellFormed())) {
     return {
       ok: false,
       error: logicalError('INVALID_FIELD', '存量记录的必需警告不是字符串数组', { path: '/requiredWarningIds' }),
@@ -452,12 +473,12 @@ export function validateExecute(args: ValidateExecuteArgs): Result<ExecutionAppr
   if (validation === undefined) {
     return blocked('预检缺失', []);
   }
-  if (validation.ruleVersion !== prepared.ruleVersion) {
-    return blocked('规则版本已变化，需要重新预检', []);
-  }
   const gate = validationProblem(snapshot, validation, now);
   if (gate !== null) {
     return gate;
+  }
+  if (validation.ruleVersion !== prepared.ruleVersion) {
+    return blocked('规则版本已变化，需要重新预检', []);
   }
   if (warningSet(validation).digest !== prepared.warningsDigest) {
     return { ok: false, error: logicalError('CONFIRMATION_STALE', '需要确认的警告集合已变化') };

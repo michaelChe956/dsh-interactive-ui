@@ -135,10 +135,49 @@ export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
-/** 受限 JSON Pointer（与协议同口径）：以 / 开头，每一段非空、不含 ~ 与 /、不是原型链字段。 */
+/** 合法的 Unicode 文本：不含孤立的 UTF-16 代理项。规范化会拒绝孤立代理项，JSON 与严格解析器却都能读出它。 */
+function isWellFormedText(value: unknown): value is string {
+  return typeof value === 'string' && value.isWellFormed();
+}
+
+/** 诊断路径里的一个段：按 JSON Pointer 转义（~ → ~0，/ → ~1），解析回去能命中实际的键。 */
+export function escapeSegment(key: string): string {
+  return key.replace(/~/g, '~0').replace(/\//g, '~1');
+}
+
+/** 键里孤立代理项的码元，按 U+XXXX 列出；合法的一对不算。 */
+function loneSurrogateUnits(text: string): string[] {
+  const units: string[] = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    const next = text.charCodeAt(index + 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1;
+        continue;
+      }
+      units.push(`U+${code.toString(16).toUpperCase().padStart(4, '0')}`);
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      units.push(`U+${code.toString(16).toUpperCase().padStart(4, '0')}`);
+    }
+  }
+  return units;
+}
+
+/** 键名含孤立代理项：键本身不能进路径，路径指向所在对象，detail 写明第几个键与出问题的码元。 */
+function loneKeyProblem(path: string, index: number, key: string): IUIError {
+  return logicalError('INVALID_FIELD', '对象键名含孤立代理项', {
+    path,
+    detail: `第 ${index + 1} 个自有键含孤立代理项（${loneSurrogateUnits(key).join('、')}）`,
+  });
+}
+
+/** 受限 JSON Pointer（与协议同口径，另要求是合法 Unicode）：以 / 开头，每段非空、不含 ~ 与 /、不是原型链字段。 */
 export function isRestrictedPointer(value: unknown): value is string {
   return (
-    typeof value === 'string' &&
+    isWellFormedText(value) &&
     value.startsWith('/') &&
     value
       .slice(1)
@@ -170,13 +209,17 @@ export function inputError(binding: ActionBinding, input: unknown): IUIError | n
     return logicalError('INVALID_FIELD', '动作输入必须是普通对象', { path: '/input' });
   }
   const whitelist = inputWhitelist(binding);
-  for (const key of Object.keys(input)) {
-    const path = `/input/${key}`;
+  for (const [index, key] of Object.keys(input).entries()) {
     if (FORBIDDEN_KEYS.has(key)) {
-      return logicalError('INVALID_FIELD', `动作输入含禁止的键：${key}`, { path });
+      return logicalError('INVALID_FIELD', `动作输入含禁止的键：${key}`, { path: `/input/${key}` });
+    }
+    if (!key.isWellFormed()) {
+      return loneKeyProblem('/input', index, key);
     }
     if (!whitelist.has(key)) {
-      return logicalError('INVALID_FIELD', `动作输入含白名单外的键：${key}`, { path });
+      return logicalError('INVALID_FIELD', `动作输入含白名单外的键：${key.toWellFormed()}`, {
+        path: `/input/${escapeSegment(key)}`,
+      });
     }
   }
   return null;
@@ -194,7 +237,7 @@ export function statusProblem(snapshot: SurfaceSnapshot): IUIError | null {
   if (snapshot.status === 'open') {
     return null;
   }
-  const detail = `当前状态 ${snapshot.status}`;
+  const detail = `当前状态 ${snapshot.status.toWellFormed()}`;
   return snapshot.status === 'closed' || snapshot.status === 'expired'
     ? logicalError('SURFACE_EXPIRED', '卡片已关闭或到期', { detail })
     : logicalError('ACTION_UNAVAILABLE', '卡片当前不受理操作', { detail });
@@ -210,17 +253,18 @@ export function descriptorProblem(
   snapshot: SurfaceSnapshot,
   claimed?: ActionDescriptor,
 ): IUIError | null {
+  const actionId = binding.actionId.toWellFormed();
   const index = snapshot.actions.findIndex((action) => action.id === binding.actionId);
   const descriptor = snapshot.actions[index];
   if (index < 0 || descriptor === undefined || (claimed !== undefined && claimed.id !== binding.actionId)) {
-    return unavailable(`卡片未声明该动作：${binding.actionId}`, '/actionId');
+    return unavailable(`卡片未声明该动作：${actionId}`, '/actionId');
   }
   const path = `/actions/${index}/id`;
   if (!descriptor.executable) {
-    return unavailable(`动作当前不可执行：${binding.actionId}`, path);
+    return unavailable(`动作当前不可执行：${actionId}`, path);
   }
   if (descriptor.kind === 'local' && !LOCAL_ACTION_WHITELIST.includes(descriptor.id)) {
-    return unavailable(`本地动作不在白名单内：${descriptor.id}`, path);
+    return unavailable(`本地动作不在白名单内：${descriptor.id.toWellFormed()}`, path);
   }
   if (descriptor.kind !== binding.kind) {
     return unavailable('动作类别与绑定不一致', path);
@@ -247,25 +291,39 @@ function notJson(path: string, reason: string): IUIError {
   return logicalError('INVALID_FIELD', `${reason}：${path}`, { path });
 }
 
+/** 进入下一层时要继续脱敏的相对路径：去掉已经匹配的第一段，只留下多于一段的。 */
+function descend(redactions: readonly (readonly string[])[], key: string): string[][] {
+  return redactions
+    .filter((segments) => segments.length > 1 && segments[0] === key)
+    .map((segments) => segments.slice(1));
+}
+
 /**
  * 普通对象的 JSON 副本。自有键名出现 __proto__、constructor、prototype 时拒绝（与协议的数据值同一口径，
- * 递归生效）：协议的严格解析器会保留这样的嵌套自有属性，交给提供方有原型污染风险。
- * 其余自有属性逐键定义、原样保留，不改变任何值的结构。
+ * 递归生效）；键名含孤立代理项也拒绝，路径指向所在对象并在 detail 里写明第几个键。
+ * 命中脱敏路径的成员直接略过：不校验、不复制。其余自有属性逐键定义、原样保留，不改变任何值的结构。
  */
 export function copyJsonObject(
   record: Record<string, unknown>,
   path: string,
   ancestors: Set<object>,
+  redactions: readonly (readonly string[])[] = [],
 ): Result<Record<string, unknown>> {
   const copy: Record<string, unknown> = {};
-  for (const key of Object.keys(record)) {
+  for (const [index, key] of Object.keys(record).entries()) {
     if (FORBIDDEN_KEYS.has(key)) {
       return {
         ok: false,
-        error: logicalError('INVALID_FIELD', `对象含原型链字段名：${key}`, { path: `${path}/${key}` }),
+        error: logicalError('INVALID_FIELD', `对象含原型链字段名：${key}`, { path: `${path}/${escapeSegment(key)}` }),
       };
     }
-    const member = copyJsonValue(record[key], `${path}/${key}`, ancestors);
+    if (!key.isWellFormed()) {
+      return { ok: false, error: loneKeyProblem(path, index, key) };
+    }
+    if (redactions.some((segments) => segments.length === 1 && segments[0] === key)) {
+      continue;
+    }
+    const member = copyJsonValue(record[key], `${path}/${escapeSegment(key)}`, ancestors, descend(redactions, key));
     if (!member.ok) {
       return member;
     }
@@ -274,10 +332,21 @@ export function copyJsonObject(
   return { ok: true, value: copy };
 }
 
-function copyJsonElements(items: unknown[], path: string, ancestors: Set<object>): Result<unknown[]> {
+/** 数组的 JSON 副本；命中脱敏路径的元素留 null 占位，不校验、不复制，下标不变。 */
+function copyJsonElements(
+  items: unknown[],
+  path: string,
+  ancestors: Set<object>,
+  redactions: readonly (readonly string[])[],
+): Result<unknown[]> {
   const copy: unknown[] = [];
   for (let index = 0; index < items.length; index += 1) {
-    const item = copyJsonValue(items[index], `${path}/${index}`, ancestors);
+    const key = String(index);
+    if (redactions.some((segments) => segments.length === 1 && segments[0] === key)) {
+      copy.push(null);
+      continue;
+    }
+    const item = copyJsonValue(items[index], `${path}/${key}`, ancestors, descend(redactions, key));
     if (!item.ok) {
       return item;
     }
@@ -288,11 +357,21 @@ function copyJsonElements(items: unknown[], path: string, ancestors: Set<object>
 
 /**
  * JSON 边界：值必须是可规范化的 JSON（null、字符串、布尔、有限数、数组、普通对象），返回它的无损副本。
- * 不可规范化的值（undefined、函数、非有限数、循环引用、类实例、稀疏数组）给出带路径的 INVALID_FIELD，不抛错；
- * 对象自有键名（含嵌套对象与数组元素）出现 __proto__、constructor、prototype 时同样拒绝。
+ * 不可规范化的值（undefined、函数、非有限数、循环引用、类实例、稀疏数组、含孤立代理项的字符串）
+ * 给出带路径的 INVALID_FIELD，不抛错；对象自有键名（含嵌套对象与数组元素）出现 __proto__、
+ * constructor、prototype 或孤立代理项时同样拒绝。诊断路径的每一段都按 JSON Pointer 转义。
+ * `redactions` 是相对当前值的脱敏路径，命中的成员在复制时略过。
  */
-export function copyJsonValue(value: unknown, path: string, ancestors: Set<object> = new Set()): Result<unknown> {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+export function copyJsonValue(
+  value: unknown,
+  path: string,
+  ancestors: Set<object> = new Set(),
+  redactions: readonly (readonly string[])[] = [],
+): Result<unknown> {
+  if (typeof value === 'string') {
+    return value.isWellFormed() ? { ok: true, value } : { ok: false, error: notJson(path, '字符串含孤立代理项') };
+  }
+  if (value === null || typeof value === 'boolean') {
     return { ok: true, value };
   }
   if (typeof value === 'number') {
@@ -306,9 +385,9 @@ export function copyJsonValue(value: unknown, path: string, ancestors: Set<objec
   }
   ancestors.add(value);
   const copy = Array.isArray(value)
-    ? copyJsonElements(value, path, ancestors)
+    ? copyJsonElements(value, path, ancestors, redactions)
     : isPlainObject(value)
-      ? copyJsonObject(value, path, ancestors)
+      ? copyJsonObject(value, path, ancestors, redactions)
       : notAnObject(path);
   ancestors.delete(value);
   return copy;
@@ -324,7 +403,7 @@ function pointerListProblem(value: unknown, label: string): string | null {
   }
   for (const pointer of value) {
     if (!isRestrictedPointer(pointer)) {
-      return `${label}不是受限指针或含禁段：${String(pointer)}`;
+      return `${label}不是受限指针或含禁段：${String(pointer).toWellFormed()}`;
     }
   }
   return null;
@@ -358,15 +437,18 @@ function registrationProblem(
   if (!isNonEmptyString(actionId)) {
     return '动作 ID（actionId）必须是非空字符串';
   }
+  if (!actionId.isWellFormed()) {
+    return '动作 ID（actionId）含孤立代理项';
+  }
   if (!ACTION_KINDS.has(candidate.kind)) {
-    return `动作类别不合法：${String(candidate.kind)}`;
+    return `动作类别不合法：${String(candidate.kind).toWellFormed()}`;
   }
   const isTool = candidate.kind === 'tool';
-  if (typeof candidate.providerId !== 'string') {
-    return '提供方 ID（providerId）必须是字符串';
+  if (!isWellFormedText(candidate.providerId)) {
+    return '提供方 ID（providerId）必须是合法的 Unicode 字符串';
   }
-  if (typeof candidate.operation !== 'string') {
-    return '操作名（operation）必须是字符串';
+  if (!isWellFormedText(candidate.operation)) {
+    return '操作名（operation）必须是合法的 Unicode 字符串';
   }
   if (isTool && candidate.providerId === '') {
     return 'tool 动作的提供方 ID（providerId）不能为空';
@@ -385,7 +467,7 @@ function registrationProblem(
     }
   }
   if (!SIDE_EFFECTS.has(candidate.sideEffect)) {
-    return `副作用类型不合法：${String(candidate.sideEffect)}`;
+    return `副作用类型不合法：${String(candidate.sideEffect).toWellFormed()}`;
   }
   for (const key of ['terminal', 'idempotent', 'reconcilable']) {
     if (typeof candidate[key] !== 'boolean') {
@@ -393,10 +475,10 @@ function registrationProblem(
     }
   }
   if (!PREPARE_MODES.has(candidate.prepare)) {
-    return `确认准备要求不合法：${String(candidate.prepare)}`;
+    return `确认准备要求不合法：${String(candidate.prepare).toWellFormed()}`;
   }
-  if (!isNonEmptyString(candidate.bindingVersion)) {
-    return '绑定版本（bindingVersion）必须是非空字符串';
+  if (!isNonEmptyString(candidate.bindingVersion) || !candidate.bindingVersion.isWellFormed()) {
+    return '绑定版本（bindingVersion）必须是非空的合法 Unicode 字符串';
   }
   const validationTtlMs = candidate.validationTtlMs;
   if (
@@ -451,7 +533,7 @@ export function createProviderRegistry(): ProviderRegistry {
       }
       const registration = registrations.get(actionId);
       if (registration === undefined) {
-        return { ok: false, error: unavailable(`未登记的动作：${actionId}`, '/actionId') };
+        return { ok: false, error: unavailable(`未登记的动作：${actionId.toWellFormed()}`, '/actionId') };
       }
       const problem =
         descriptorProblem(registration.binding, snapshot) ?? inputError(registration.binding, input);
@@ -460,7 +542,7 @@ export function createProviderRegistry(): ProviderRegistry {
       }
       const descriptor = snapshot.actions.find((action) => action.id === actionId);
       return descriptor === undefined
-        ? { ok: false, error: unavailable(`卡片未声明该动作：${actionId}`, '/actionId') }
+        ? { ok: false, error: unavailable(`卡片未声明该动作：${actionId.toWellFormed()}`, '/actionId') }
         : { ok: true, value: { binding: registration.binding, descriptor } };
     },
   };

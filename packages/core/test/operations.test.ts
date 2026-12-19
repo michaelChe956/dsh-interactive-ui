@@ -240,6 +240,15 @@ function nodeDigest(value: unknown): string {
   return createHash('sha256').update(canonicalize(value)).digest('hex');
 }
 
+/** 按 JSON Pointer 规则还原路径里从第 from 段开始的键。 */
+function decodeSegments(path: string, from: number): string[] {
+  return path.split('/').slice(from).map((segment) => segment.replace(/~1/g, '/').replace(/~0/g, '~'));
+}
+
+/** 孤立的 UTF-16 代理项：JSON 与协议的严格解析器都能读出它，但规范化会拒绝。 */
+const LONE_HIGH = '\ud83d';
+const LONE_LOW = '\ude00';
+
 function prepare(overrides: Partial<PrepareOperationArgs> = {}): Result<PreparedOperation> {
   const current = overrides.snapshot ?? snapshot();
   const binding = overrides.binding ?? commitBinding();
@@ -430,6 +439,9 @@ describe('登记', () => {
     expect(() => registry.register(malformed({ validationTtlMs: 0 }), toolProvider())).toThrow(/validationTtlMs/);
     expect(() => registry.register(malformed({ validationTtlMs: -1 }), toolProvider())).toThrow(/validationTtlMs/);
     expect(() => registry.register(malformed({ validationTtlMs: Number.NaN }), toolProvider())).toThrow(/validationTtlMs/);
+    expect(() => registry.register(malformed({ bindingVersion: 'b\ud83d' }), toolProvider())).toThrow(/bindingVersion/);
+    expect(() => registry.register(malformed({ actionId: 'a\ud83d' }), toolProvider())).toThrow(/actionId/);
+    expect(() => registry.register(malformed({ readPaths: ['/a\ud83d'] }), toolProvider())).toThrow(/指针/);
     expect(registry.list()).toHaveLength(0);
   });
 
@@ -595,6 +607,22 @@ describe('授权', () => {
     );
   });
 
+
+  it('白名单外输入键的诊断路径按段转义，能解析回实际的键', () => {
+    const binding = commitBinding({
+      inputSchema: { type: 'object', properties: { 'a/b': { type: 'string' }, ok: { type: 'string' } } },
+    });
+    const registry = registryWith(binding);
+    const input = { 'x/y': 1 };
+    const error = expectCode(registry.authorize(SCOPE, snapshot(), 'commit', input), 'INVALID_FIELD', '/input/x~1y');
+    expect(decodeSegments(error.path ?? '', 2)).toEqual(['x/y']);
+    expect(Object.hasOwn(input, decodeSegments(error.path ?? '', 2)[0] ?? '')).toBe(true);
+    // 键名自身含孤立代理项时不能进路径，错误指向所在对象并在 detail 里写明第几个键。
+    const tainted = { ok: 1, ['a\ud83db']: 1 };
+    const keyError = expectCode(registry.authorize(SCOPE, snapshot(), 'commit', tainted), 'INVALID_FIELD', '/input');
+    expect(keyError.detail).toContain('第 2 个自有键');
+    expect(() => canonicalize(keyError)).not.toThrow();
+  });
   it('合法输入通过并返回登记的绑定与卡片描述符', () => {
     const registry = registryWith();
     const current = snapshot();
@@ -845,6 +873,39 @@ describe('agent 投影', () => {
     current.data.note = undefined;
     expectCode(agentProjection(current, explainBinding({ readPaths: ['/note'] })), 'INVALID_FIELD', '/data/note');
   });
+
+  it('字符串里的合法代理对原样保留', () => {
+    const current = snapshot();
+    current.data.note = '加急😀';
+    const projection = agentProjection(current, explainBinding({ readPaths: ['/note'] }));
+    expect(projection).toEqual({ ok: true, value: { '/note': '加急😀' } });
+    expect(canonicalize(projection.ok ? projection.value : null)).toBe(canonicalize({ '/note': '加急😀' }));
+  });
+
+  it('可见字段含孤立代理项时返回错误而不是成功', () => {
+    for (const note of [LONE_HIGH, LONE_LOW, `加急${LONE_HIGH}`, `${LONE_LOW}${LONE_HIGH}`]) {
+      const current = snapshot();
+      current.data.note = note;
+      const error = expectCode(
+        agentProjection(current, explainBinding({ readPaths: ['/note'] })),
+        'INVALID_FIELD',
+        '/data/note',
+      );
+      expect(() => canonicalize(error)).not.toThrow();
+    }
+  });
+
+  it('脱敏分支里的不可规范化值被略过，放在可见分支才报错', () => {
+    const current = snapshot();
+    current.data.order = { ...baseData().order, secret: undefined };
+    const redacted = explainBinding({ readPaths: ['/order'], redactPaths: ['/order/secret'] });
+    expect(agentProjection(current, redacted)).toEqual({
+      ok: true,
+      value: { '/order': { id: 'o-1', amount: 100, buyer: { name: '张三', phone: '13800000000' } } },
+    });
+    const visible = explainBinding({ readPaths: ['/order'], redactPaths: ['/order/nothing'] });
+    expectCode(agentProjection(current, visible), 'INVALID_FIELD', '/data/order/secret');
+  });
 });
 
 describe('准备', () => {
@@ -1045,7 +1106,109 @@ describe('准备', () => {
   it('读到的字段值不是可规范化的 JSON 时返回 INVALID_FIELD', () => {
     const current = snapshot();
     current.data.note = undefined;
-    expectCode(prepare({ snapshot: current }), 'INVALID_FIELD', '/params/fields/note');
+    expectCode(prepare({ snapshot: current }), 'INVALID_FIELD', '/params/fields/~1note');
+  });
+
+  it('诊断路径按段转义：参数里的字段键是指针，作为一个段', () => {
+    const current = snapshot();
+    current.data.note = undefined;
+    expectCode(prepare({ snapshot: current }), 'INVALID_FIELD', '/params/fields/~1note');
+    current.data.note = '加急';
+    current.data.order = { ...baseData().order, secret: undefined };
+    const whole = commitBinding({ readPaths: ['/order'] });
+    expectCode(prepare({ snapshot: current, binding: whole }), 'INVALID_FIELD', '/params/fields/~1order/secret');
+  });
+
+  it('诊断路径按段转义，能解析回实际的输入键', () => {
+    const binding = commitBinding({
+      inputSchema: {
+        type: 'object',
+        properties: { 'a/b': { type: 'string' }, 'c~d': { type: 'string' }, 'a~1b': { type: 'string' } },
+      },
+    });
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ 'a/b': [1, undefined] }, '/input/a~1b/1'],
+      [{ 'c~d': undefined }, '/input/c~0d'],
+      [{ 'a~1b': [undefined] }, '/input/a~01b/0'],
+    ];
+    for (const [input, path] of cases) {
+      const error = expectCode(prepare({ binding, input }), 'INVALID_FIELD', path);
+      // 去掉开头的空段与 input，下一段就是键本身；解析回去能命中那个键。
+      const [key] = decodeSegments(error.path ?? '', 2);
+      expect(Object.hasOwn(input, key ?? '')).toBe(true);
+    }
+  });
+
+  it('字符串里的合法代理对原样进入参数并参与摘要', () => {
+    const input = { selection: ['😀', 'a🙂b', `e\u0301`, LONE_HIGH + LONE_LOW] };
+    const prepared = prepare({ input });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) {
+      return;
+    }
+    expect(canonicalize(prepared.value.params.input)).toBe(canonicalize(input));
+    expect(prepared.value.paramsDigest).toBe(
+      nodeDigest({ fields: PARAMS.fields, input, bindingVersion: 'commit-b1', sourceVersion: 'src-1' }),
+    );
+  });
+
+  it('字符串含孤立代理项时返回 INVALID_FIELD 而不抛错', () => {
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['孤立的高位代理', { selection: [LONE_HIGH] }, '/input/selection/0'],
+      ['孤立的低位代理', { selection: [LONE_LOW] }, '/input/selection/0'],
+      ['高位后面还是高位', { selection: [`a${LONE_HIGH}${LONE_HIGH}b`] }, '/input/selection/0'],
+      ['低位在前的高位在后', { selection: [`${LONE_LOW}${LONE_HIGH}`] }, '/input/selection/0'],
+      ['嵌套对象里的字符串', { selection: [], comment: `x${LONE_LOW}` }, '/input/comment'],
+    ];
+    for (const [label, input, path] of cases) {
+      const error = expectCode(prepare({ input }), 'INVALID_FIELD', path);
+      expect(prepare({ input }).ok, label).toBe(false);
+      expect(() => canonicalize(error)).not.toThrow();
+    }
+  });
+
+  it('键名含孤立代理项时返回 INVALID_FIELD，错误指向所在对象', () => {
+    const input = { selection: [{ ok: 1, ['a\ud83db']: 1 }] };
+    const error = expectCode(prepare({ input }), 'INVALID_FIELD', '/input/selection/0');
+    expect(error.detail).toContain('第 2 个自有键');
+    expect(() => canonicalize(error)).not.toThrow();
+  });
+
+  it('版本字符串含孤立代理项时返回 INVALID_FIELD 而不抛错', () => {
+    expectCode(prepare({ binding: commitBinding({ bindingVersion: `commit${LONE_HIGH}-b1` }) }), 'INVALID_FIELD', '/params/bindingVersion');
+    // 预检的来源版本必须与卡片一致，所以两处同时带孤立代理项；预检先过边界，错误指向预检里的那一处。
+    const source = snapshot({
+      origin: { templateFingerprint: 'tfp-1', sourceVersion: `src${LONE_LOW}-1` },
+      validation: validationFor({ sourceVersion: `src${LONE_LOW}-1` }),
+    });
+    expectCode(prepare({ snapshot: source }), 'INVALID_FIELD', '/validation/sourceVersion');
+    const rule = snapshot({ validation: validationFor({ ruleVersion: `rule${LONE_HIGH}-1` }) });
+    expectCode(prepare({ snapshot: rule }), 'INVALID_FIELD', '/validation/ruleVersion');
+    const message = snapshot({ validation: validationFor({ issues: [issue('warning', `备注${LONE_LOW}`)] }) });
+    expectCode(prepare({ snapshot: message }), 'INVALID_FIELD', '/validation/issues/0/message');
+    expectCode(
+      prepare({ scope: { tenantId: 'tenant-1', actorId: `actor${LONE_HIGH}`, sessionId: 'session-1' } }),
+      'INVALID_FIELD',
+      '/scope/actorId',
+    );
+  });
+
+  it('脱敏分支里的不可规范化值被略过，放在可见分支才报错', () => {
+    const current = snapshot();
+    current.data.order = { ...baseData().order, secret: undefined };
+    const redacted = prepare({
+      snapshot: current,
+      binding: commitBinding({ readPaths: ['/order', '/note'], redactPaths: ['/order/secret'] }),
+    });
+    expect(redacted.ok).toBe(true);
+    if (redacted.ok) {
+      expect(redacted.value.params.fields).toEqual({
+        '/order': { id: 'o-1', amount: 100, buyer: { name: '张三', phone: '13800000000' } },
+        '/note': '加急',
+      });
+    }
+    const visible = commitBinding({ readPaths: ['/order', '/note'], redactPaths: ['/order/nothing'] });
+    expectCode(prepare({ snapshot: current, binding: visible }), 'INVALID_FIELD', '/params/fields/~1order/secret');
   });
 
   it('警告 ID 排序去重，与预检里的顺序和重复无关', () => {
@@ -1268,6 +1431,19 @@ describe('执行门禁', () => {
     );
   });
 
+
+  it('执行输入含孤立代理项时返回 INVALID_FIELD 而不抛错', () => {
+    expectRejected(
+      { request: executeRequest({ input: { selection: [LONE_HIGH] } }) },
+      'INVALID_FIELD',
+      '/input/selection/0',
+    );
+  });
+
+  it('预检里的字符串含孤立代理项时返回 INVALID_FIELD 而不抛错', () => {
+    const current = snapshot({ validation: validationFor({ ruleVersion: `rule${LONE_LOW}-1` }) });
+    expectRejected({ snapshot: current }, 'INVALID_FIELD', '/validation/ruleVersion');
+  });
   it('执行输入值内部带原型链字段名返回 INVALID_FIELD', () => {
     expectRejected(
       { request: executeRequest({ input: { selection: [{ constructor: 'x' }] } }) },
@@ -1488,8 +1664,21 @@ describe('执行门禁', () => {
     expectRejected({ record: broken }, 'INVALID_FIELD', '/params/input/selection/0');
     const tainted = reload(recordOf(prepare()));
     Reflect.set(tainted.params, 'fields', { ...PARAMS.fields, '/note': { prototype: 'x' } });
-    const error = expectRejected({ record: tainted }, 'INVALID_FIELD');
-    expect(error.path).toMatch(/^\/params\//);
+    // 字段键是指针：在诊断路径里是一个转义过的段，解析回去能命中那个键。
+    const error = expectRejected({ record: tainted }, 'INVALID_FIELD', '/params/fields/~1note/prototype');
+    // 去掉开头的空段、params、fields，下一段解析回字段键，再下一段是成员。
+    expect(decodeSegments(error.path ?? '', 3)).toEqual(['/note', 'prototype']);
+  });
+
+  it('存量快照含孤立代理项时在受理边界被拒而不是抛异常', () => {
+    const record = reload(recordOf(prepare()));
+    Reflect.set(record.params, 'fields', { ...PARAMS.fields, '/note': `加急${LONE_HIGH}` });
+    expectRejected({ record }, 'INVALID_FIELD', '/params/fields/~1note');
+    const keyRecord = reload(recordOf(prepare()));
+    Reflect.set(keyRecord.params, 'input', { selection: [{ ['a\ud83db']: 1 }] });
+    const error = expectRejected({ record: keyRecord }, 'INVALID_FIELD', '/params/input/selection/0');
+    expect(error.detail).toContain('第 1 个自有键');
+    expect(() => canonicalize(error)).not.toThrow();
   });
 });
 
