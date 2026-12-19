@@ -1954,6 +1954,141 @@ describe('草稿控制器', () => {
     expect(first.host.saveCalls).toHaveLength(0);
   });
 
+  it('3-冲突锁：错误里只有摘要时先锁后取，未取回前不能写', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    const gate = Promise.withResolvers<SurfaceSnapshot>();
+    host.saveHandler = async () => {
+      // 宿主只给出标识与版本的摘要，不是完整快照。
+      throw {
+        code: 'REVISION_CONFLICT',
+        message: '版本落后',
+        data: { snapshot: { surfaceId: 'sf_1', revision: 8 } },
+      };
+    };
+    host.loadHandler = async () => gate.promise;
+
+    controller.edit('/note', '本地值');
+    const result = await controller.flush();
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('REVISION_CONFLICT');
+    // 冲突先锁：远端还没有取回。
+    expect(controller.conflict).not.toBeNull();
+    expect(controller.conflict?.remote).toBeNull();
+
+    // 未取回远端之前不写宿主，也不丢本地差量。
+    const before = host.saveCalls.length;
+    const flushed = await controller.flush();
+    expect(flushed.ok).toBe(false);
+    expect(flushed.error?.code).toBe('REVISION_CONFLICT');
+    const discarded = await controller.resolveConflict('discard');
+    expect(discarded.ok).toBe(false);
+    expect(discarded.error?.code).toBe('REVISION_CONFLICT');
+    expect(host.saveCalls).toHaveLength(before);
+    expect(controller.pending).toEqual([{ op: 'set', path: '/note', value: '本地值' }]);
+    expect(controller.data.note).toBe('本地值');
+  });
+
+  it('3-冲突锁：迟到的旧远端不覆盖已见的新远端', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    const gate = Promise.withResolvers<SurfaceSnapshot>();
+    host.saveHandler = async () => {
+      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
+    };
+    host.loadHandler = async () => gate.promise;
+
+    controller.edit('/note', '本地值');
+    await controller.flush();
+    expect(controller.conflict?.remote).toBeNull();
+
+    // 先注入更高版本的远端。
+    controller.applyRemote(
+      snapshotWith({ revision: 9, data: { ...initialData(), note: '远端值' } }),
+    );
+    expect(controller.conflict?.remote?.revision).toBe(9);
+
+    // 旧回源随后才回：落后版本不采用，已有远端不被盖掉。
+    gate.resolve(snapshotWith({ revision: 8, data: { ...initialData(), note: '迟到值' } }));
+    await settle();
+    expect(controller.conflict?.remote?.revision).toBe(9);
+    expect(controller.conflict?.remote?.data.note).toBe('远端值');
+  });
+
+  it('3-冲突锁：别卡与同版本快照都不解除冲突', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    const gate = Promise.withResolvers<SurfaceSnapshot>();
+    host.saveHandler = async () => {
+      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
+    };
+    host.loadHandler = async () => gate.promise;
+
+    controller.edit('/note', '本地值');
+    await controller.flush();
+    expect(controller.conflict).not.toBeNull();
+
+    controller.applyRemote(snapshotWith({ surfaceId: 'sf_other', revision: 9 }));
+    expect(controller.conflict?.remote).toBeNull();
+    controller.applyRemote(snapshotWith({ revision: 7, data: { ...initialData(), note: '同版本' } }));
+    expect(controller.conflict?.remote).toBeNull();
+    expect(controller.conflict).not.toBeNull();
+    expect(controller.data.note).toBe('本地值');
+  });
+
+  it('13-合并读取：突发通知只拉一条链，落后只补拉一次', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    const gate = Promise.withResolvers<SurfaceSnapshot>();
+    let loads = 0;
+    host.loadHandler = async () => {
+      loads += 1;
+      if (loads === 1) {
+        return gate.promise;
+      }
+      return snapshotWith({ revision: 10, data: { ...initialData(), note: '最新值' } });
+    };
+
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 8 });
+    await settle();
+    expect(loads).toBe(1);
+
+    // 突发通知只抬高目标，不再并发拉取。
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 9 });
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 10 });
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 10 });
+    await settle();
+    expect(loads).toBe(1);
+    expect(controller.data.note).toBe('原始备注');
+
+    // 落后的返回只补拉一次，拿到最高版本才更新。
+    gate.resolve(snapshotWith({ revision: 8, data: { ...initialData(), note: '落后值' } }));
+    await settle();
+    expect(loads).toBe(2);
+    expect(controller.data.note).toBe('最新值');
+    expect(controller.snapshot.revision).toBe(10);
+  });
+
+  it('13-合并读取：补拉失败保留本地数据与已有冲突', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    controller.edit('/note', '本地值');
+    controller.applyRemote(
+      snapshotWith({ revision: 9, data: { ...initialData(), note: '远端值' } }),
+    );
+    expect(controller.conflict).not.toBeNull();
+
+    host.loadHandler = async () => {
+      throw { code: 'HOST_UNAVAILABLE', message: '临时不可用' };
+    };
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 12 });
+    await settle();
+    expect(controller.data.note).toBe('本地值');
+    expect(controller.conflict).not.toBeNull();
+    expect(controller.conflict?.remote?.revision).toBe(9);
+    expect(controller.revoked).toBe(false);
+  });
+
   it('7-值所有权：入队值与公开 getter 不共享可变引用', () => {
     const { controller } = setup();
     const original = { tag: '甲', nested: { deep: 1 } };

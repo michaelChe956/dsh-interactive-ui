@@ -50,6 +50,11 @@ import {
   type BatchOwner,
 } from './save-batch.js';
 import {
+  authoritativeSnapshot,
+  isCompleteSnapshot,
+  ReceiptLedger,
+} from './remote-state.js';
+import {
   batchError,
   isValidationFresh,
   overlapError,
@@ -129,6 +134,11 @@ interface SaveTimer {
   cancel: () => void;
 }
 
+/** 一次回源流程的身份：只有一条流程在跑，旧流程不删后继流程。 */
+interface LoadFlow {
+  id: number;
+}
+
 /** 全量还原的签发记录：凭据只认记录，不认调用方传回的值。 */
 interface ResetTokenRecord {
   token: string;
@@ -170,24 +180,6 @@ function isTerminal(error: IUIError): boolean {
   return error.code === 'ACCESS_DENIED' || error.code === 'SURFACE_EXPIRED';
 }
 
-/** 冲突错误里可能带宿主当前快照；只认宿主明确约定的 `data.snapshot`。 */
-function snapshotFromError(error: IUIError): SurfaceSnapshot | null {
-  const data = error.data;
-  if (data === undefined || typeof data !== 'object' || data === null) {
-    return null;
-  }
-  const value = (data as Record<string, unknown>).snapshot;
-  if (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as SurfaceSnapshot).surfaceId === 'string' &&
-    typeof (value as SurfaceSnapshot).revision === 'number'
-  ) {
-    return value as SurfaceSnapshot;
-  }
-  return null;
-}
-
 /** 宿主无关的草稿控制器。 */
 export class SurfaceController {
   /** 本卡标识。 */
@@ -215,10 +207,14 @@ export class SurfaceController {
   private validation: ValidationState | null = null;
   private validationGeneration = 0;
   private knownRevision: number;
+  /** 回源流程：同一时刻只有一条，异步期间只抬高目标水位。 */
+  private loadFlow: LoadFlow | null = null;
+  private loadTarget = 0;
+  private loadSeq = 0;
   private conflictState: ConflictState | null = null;
   private compositionPath: string | null = null;
   private compositionText: string | null = null;
-  private readonly receipts = new Map<string, Receipt>();
+  private readonly receipts = new ReceiptLedger();
   private revokedFlag = false;
   /** 存活代号：终止或释放都让它失效，迟到的异步结果据此被丢弃。 */
   private lifeToken = 0;
@@ -254,9 +250,7 @@ export class SurfaceController {
     this.knownRevision = snapshot.revision;
     this.validation = snapshot.validation ?? null;
     this.validationGeneration = 0;
-    for (const receipt of snapshot.receipts ?? []) {
-      this.mergeReceipt(receipt);
-    }
+    this.receipts.mergeAll(snapshot.receipts);
     this.surfaceId = snapshot.surfaceId;
     this.unsubscribe = port.subscribe((event) => {
       this.onHostEvent(event);
@@ -692,10 +686,23 @@ export class SurfaceController {
 
   /** 采用远端快照。 */
   applyRemote(snapshot: SurfaceSnapshot): void {
+    this.acceptRemote(snapshot);
+  }
+
+  /**
+   * 统一入口：事件、冲突回源与迟到补拉都走这里。
+   *
+   * 不同卡与低于水位的入参不改状态；同版本只合并回执与预检；
+   * 更高版本在没有未决与冲突时采纳，否则在锁内更新完整远端。
+   */
+  private acceptRemote(snapshot: SurfaceSnapshot): void {
     if (this.disposedFlag || this.revokedFlag) {
       return;
     }
     if (snapshot.surfaceId !== this.surfaceId) {
+      return;
+    }
+    if (!isCompleteSnapshot(snapshot, this.surfaceId)) {
       return;
     }
     if (snapshot.revision < this.knownRevision) {
@@ -708,7 +715,7 @@ export class SurfaceController {
       this.emit();
       return;
     }
-    if (this.owner !== null || this.queue.length > 0) {
+    if (this.owner !== null || this.queue.length > 0 || this.conflictState !== null) {
       this.mergeReceipts(snapshot.receipts);
       this.enterConflict(snapshot);
       this.emit();
@@ -1146,7 +1153,7 @@ export class SurfaceController {
 
   /** 已知的公开回执：按状态版本合并后的结果。 */
   private knownReceipts(): Receipt[] {
-    return [...this.receipts.values()];
+    return this.receipts.project();
   }
 
   /** 调用宿主保存。 */
@@ -1192,7 +1199,7 @@ export class SurfaceController {
       // 晚到的旧版本回执：只结清本批，不改已保存值、不清冲突，随后重新拉取。
       this.invalidateCache();
       this.emit();
-      void this.reloadFromHost(this.knownRevision);
+      this.requestReload(this.knownRevision);
       return { ok: true };
     }
     this.adoptSnapshot(snapshot);
@@ -1253,7 +1260,7 @@ export class SurfaceController {
       this.invalidateCache();
       this.enterConflict(null);
       this.emit();
-      void this.loadRemoteForConflict(error);
+      this.loadRemoteForConflict(error);
       return { ok: false, error };
     }
     if (outcome === 'unknown') {
@@ -1287,34 +1294,28 @@ export class SurfaceController {
     }
   }
 
-  /** 冲突时取宿主当前快照：错误里带了就用，否则回源拉取。 */
-  private async loadRemoteForConflict(error: IUIError): Promise<void> {
-    const token = this.lifeToken;
-    let remote: SurfaceSnapshot | null = snapshotFromError(error);
-    if (remote === null) {
-      try {
-        remote = await this.port.load(this.surfaceId);
-      } catch (cause) {
-        const issue = toIUIError(cause);
-        if (token !== this.lifeToken) {
-          return;
-        }
-        if (isTerminal(issue)) {
-          this.revoke();
-          return;
-        }
-        remote = null;
-      }
-    }
-    if (token !== this.lifeToken) {
+  /**
+   * 冲突时取宿主当前快照。
+   *
+   * 只认宿主明确约定的权威快照；没有就走本卡的回源流程，
+   * 取回的版本按水位判定，失败时保持锁定而不把已有远端盖成空。
+   */
+  private loadRemoteForConflict(error: IUIError): void {
+    const remote = authoritativeSnapshot(error, this.surfaceId);
+    if (remote !== null) {
+      this.acceptConflictRemote(remote);
+      this.emit();
       return;
     }
-    if (remote === null || remote.surfaceId !== this.surfaceId) {
-      // 拉取失败：保持锁定，不把已有的远端盖成空。
+    this.requestReload(this.knownRevision + 1);
+  }
+
+  /** 冲突远端：只接受同卡且不低于水位的完整快照。 */
+  private acceptConflictRemote(remote: SurfaceSnapshot): void {
+    if (remote.revision < this.knownRevision) {
       return;
     }
     this.enterConflict(remote);
-    this.emit();
   }
 
   /** 进入冲突：保留全部本地工作值。 */
@@ -1385,17 +1386,7 @@ export class SurfaceController {
 
   /** 合并回执：同一操作取状态版本较大者。 */
   private mergeReceipts(receipts: readonly Receipt[] | undefined): void {
-    for (const receipt of receipts ?? []) {
-      this.mergeReceipt(receipt);
-    }
-  }
-
-  private mergeReceipt(receipt: Receipt): void {
-    const known = this.receipts.get(receipt.operationId);
-    if (known !== undefined && known.statusVersion >= receipt.statusVersion) {
-      return;
-    }
-    this.receipts.set(receipt.operationId, deepClone(receipt));
+    this.receipts.mergeAll(receipts);
   }
 
   /** 宿主事件：只是通知，不改数据。 */
@@ -1411,9 +1402,9 @@ export class SurfaceController {
       if (operationId === undefined) {
         return;
       }
-      const known = this.receipts.get(operationId);
+      const known = this.receipts.statusVersion(operationId);
       const statusVersion = event.statusVersion ?? 0;
-      if (known !== undefined && known.statusVersion >= statusVersion) {
+      if (known !== undefined && known >= statusVersion) {
         return;
       }
       void this.refreshOperation(operationId);
@@ -1423,36 +1414,78 @@ export class SurfaceController {
       return;
     }
     this.knownRevision = Math.max(this.knownRevision, event.revision);
-    void this.reloadFromHost(event.revision);
+    this.requestReload(event.revision);
   }
 
-  /** 拉取宿主快照；落后于通知版本时再拉一次。 */
-  private async reloadFromHost(notifiedRevision: number): Promise<void> {
-    const token = this.lifeToken;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      let snapshot: SurfaceSnapshot;
-      try {
-        snapshot = await this.port.load(this.surfaceId);
-      } catch (cause) {
-        const issue = toIUIError(cause);
-        if (token !== this.lifeToken) {
-          // 终止或释放之后才到的读取结果：不再改状态。
-          return;
-        }
-        if (isTerminal(issue)) {
-          this.revoke();
-        }
-        return;
-      }
-      if (token !== this.lifeToken) {
-        return;
-      }
-      if (snapshot.revision < notifiedRevision && attempt < 2) {
-        continue;
-      }
-      this.applyRemote(snapshot);
+  /** 抬高目标水位并启动回源；已有流程时只抬高目标，不再并发。 */
+  private requestReload(targetRevision: number): void {
+    if (targetRevision > this.loadTarget) {
+      this.loadTarget = targetRevision;
+    }
+    if (this.loadFlow !== null) {
       return;
     }
+    void this.runLoadFlow();
+  }
+
+  /**
+   * 本卡的回源流程：同一时刻只有一条。
+   *
+   * 返回的快照与此刻的目标水位比较：落后就补拉，落后且目标不再前进就保留本地状态。
+   */
+  private async runLoadFlow(): Promise<void> {
+    const flow: LoadFlow = { id: ++this.loadSeq };
+    this.loadFlow = flow;
+    try {
+      let attempts = 0;
+      let lastTarget = -1;
+      for (;;) {
+        const snapshot = await this.loadOnce(flow);
+        if (snapshot === null) {
+          return;
+        }
+        // 与此刻的水位比较，而不是本次启动时的通知值。
+        const target = Math.max(this.loadTarget, this.knownRevision);
+        if (target > snapshot.revision) {
+          attempts += 1;
+          const grew = target > lastTarget;
+          lastTarget = target;
+          if (attempts >= 4 || (!grew && attempts >= 2)) {
+            // 同一目标不得无界空转：保留本地状态与已有冲突。
+            return;
+          }
+          continue;
+        }
+        this.acceptRemote(snapshot);
+        return;
+      }
+    } finally {
+      if (this.loadFlow === flow) {
+        this.loadFlow = null;
+      }
+    }
+  }
+
+  /** 一次读取：只由本流程自己释放位置，后继流程不受影响。 */
+  private async loadOnce(flow: LoadFlow): Promise<SurfaceSnapshot | null> {
+    const token = this.lifeToken;
+    let snapshot: SurfaceSnapshot;
+    try {
+      snapshot = await this.port.load(this.surfaceId);
+    } catch (cause) {
+      const issue = toIUIError(cause);
+      if (token !== this.lifeToken) {
+        return null;
+      }
+      if (isTerminal(issue)) {
+        this.revoke();
+      }
+      return null;
+    }
+    if (token !== this.lifeToken || this.loadFlow !== flow) {
+      return null;
+    }
+    return snapshot;
   }
 
   /** 拉取操作回执。 */
@@ -1463,7 +1496,7 @@ export class SurfaceController {
       if (token !== this.lifeToken) {
         return;
       }
-      this.mergeReceipt(receipt);
+      this.receipts.merge(receipt);
       this.emit();
     } catch (cause) {
       const issue = toIUIError(cause);
