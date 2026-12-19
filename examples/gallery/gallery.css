@@ -1,0 +1,47 @@
+:root {
+  --gallery-background: #f3f5f9;
+  --gallery-card: #fff;
+  --gallery-line: #e3e6ee;
+  --gallery-ink: #1f2430;
+  --gallery-muted: #4a5265;
+  --gallery-link: #2f5ce6;
+}
+
+body {
+  margin: 0;
+  background: var(--gallery-background);
+  color: var(--gallery-ink);
+  font: 14px/1.5 "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.gallery {
+  display: grid;
+  gap: 12px;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 24px 16px;
+}
+
+.gallery-header, .gallery-directory {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.gallery-header { justify-content: space-between; }
+.gallery-header h1 { margin: 0; font-size: 24px; }
+.gallery-directory a { color: var(--gallery-link); }
+.gallery-section, .gallery > .iui-surface {
+  border: 1px solid var(--gallery-line);
+  border-radius: 9px;
+}
+
+.gallery-section {
+  padding: 12px 16px;
+  background: var(--gallery-card);
+  scroll-margin-top: 12px;
+}
+
+.gallery-section h2 { margin: 0; font-size: 16px; }
+.gallery-section p { margin: 4px 0 0; color: var(--gallery-muted); }

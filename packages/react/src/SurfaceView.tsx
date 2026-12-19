@@ -7,6 +7,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useReducer,
   useRef,
@@ -93,7 +94,7 @@ function describeChange(before: SurfaceFlags, after: SurfaceFlags): string {
   if (after.saving && !before.saving) {
     messages.push('正在保存修改');
   }
-  if (after.unsaved !== before.unsaved) {
+  if (after.unsaved !== before.unsaved || (before.saving && !after.saving && after.unsaved)) {
     messages.push(after.unsaved ? '有未保存的修改' : '修改已保存');
   }
   // 预检的提示只在没有待保存修改时才有意义：编辑本身就会让旧预检失效。
@@ -133,8 +134,8 @@ function useLiveRegion(flags: SurfaceFlags): readonly [Announcement, (message: s
 }
 
 const textOf = (value: unknown): string => (typeof value === 'string' ? value : '');
-/** ID 片段：只保留字母、数字、下划线与连字符。 */
-const idToken = (value: string): string => value.replace(/[^A-Za-z0-9_-]/g, '_');
+/** 转义分隔符与特殊字符，避免不同的协议 ID 归一成相同的 HTML ID。 */
+const idToken = (value: string): string => value.replace(/[^A-Za-z0-9-]/g, (char) => `_${char.charCodeAt(0).toString(16)}_`);
 const NO_ANCESTORS: ReadonlySet<string> = new Set();
 
 /** 组件索引：只收形状合法的组件；重复 ID 取第一个，与「唯一根、单父」的校验方向一致。 */
@@ -209,6 +210,7 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
   const title = textOf(snapshot.title);
   const surfaceId = textOf(snapshot.surfaceId);
   const flags = readFlags(controller);
+  const instanceId = useId();
   const [announcement, announce] = useLiveRegion(flags);
   const requestClose = useCallback(() => controller.closeView(), [controller]);
   const fullscreen = mode === 'fullscreen';
@@ -223,7 +225,7 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
     controller,
     mode,
     theme: resolved,
-    idPrefix: `iui-${idToken(surfaceId)}`,
+    idPrefix: `iui-${idToken(instanceId)}`,
     announce,
     emitLocal: (actionId, payload) => onLocalIntent?.(actionId, payload),
     editable: true,
@@ -250,7 +252,7 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
 
   if (fullscreen) {
     return (
-      <Overlay className={resolved.className} style={resolved.style} title={title} onClose={requestClose}>
+      <Overlay key={surfaceId} className={resolved.className} style={resolved.style} title={title} onClose={requestClose}>
         {content}
       </Overlay>
     );

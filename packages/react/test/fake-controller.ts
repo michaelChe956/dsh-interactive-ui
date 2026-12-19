@@ -37,8 +37,6 @@ export class FakeSurfaceController {
   private readonly listeners = new Set<() => void>();
   /** closeView() 的调用次数。 */
   closeViewCalls = 0;
-  /** 关闭请求的旁路：宿主据此收起全屏实例，真实宿主通过订阅得到同一信号。 */
-  onCloseView: (() => void) | undefined;
 
   constructor(snapshot: SurfaceSnapshot, flags: Partial<FakeFlags> = {}) {
     this.current = snapshot;
@@ -87,7 +85,6 @@ export class FakeSurfaceController {
 
   closeView(): void {
     this.closeViewCalls += 1;
-    this.onCloseView?.();
   }
 
   subscribe(listener: () => void): () => void {

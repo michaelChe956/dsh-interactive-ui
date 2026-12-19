@@ -4,7 +4,7 @@
  * 焦点进入并留在对话框内；Esc 与关闭按钮只向控制器发出 closeView()，再把焦点还给触发器；
  * 点击遮罩不关闭，与原型一致。
  */
-import { useId, useLayoutEffect, useRef, type CSSProperties, type KeyboardEvent, type ReactElement, type ReactNode } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactElement, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 export interface OverlayProps {
@@ -27,43 +27,40 @@ function focusableWithin(root: HTMLElement): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
     (element) =>
       element.tabIndex >= 0 &&
+      !element.matches(':disabled, input[type="hidden"]') &&
       element.closest('[hidden], [inert]') === null &&
       (!laidOut || element.getClientRects().length > 0),
   );
 }
 
-export function Overlay({ className, style, title, onClose, children }: OverlayProps): ReactElement {
-  const rootRef = useRef<HTMLDivElement>(null);
+export function Overlay({ className, style, title, onClose, children }: OverlayProps): ReactElement | null {
   const panelRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
+  const [dismissed, setDismissed] = useState(false);
 
   useLayoutEffect(() => {
-    const root = rootRef.current;
     const panel = panelRef.current;
-    if (root === null || panel === null) {
-      return;
-    }
-    // 触发器：打开全屏那一刻持有焦点的元素。
-    triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (dismissed || panel === null) return;
+    const trigger = document.activeElement;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    const first = focusableWithin(root)[0];
-    (first ?? panel).focus();
+    (focusableWithin(panel)[0] ?? panel).focus();
     return () => {
       document.body.style.overflow = previousOverflow;
-      if (panel.contains(document.activeElement)) {
-        triggerRef.current?.focus();
+      const focused = document.activeElement;
+      if (trigger instanceof HTMLElement && trigger.isConnected && (focused === document.body || panel.contains(focused))) {
+        trigger.focus({ preventScroll: true });
       }
     };
-  }, []);
+  }, [dismissed]);
 
   const requestClose = (): void => {
+    setDismissed(true);
     onClose();
-    triggerRef.current?.focus();
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       requestClose();
@@ -90,8 +87,10 @@ export function Overlay({ className, style, title, onClose, children }: OverlayP
     }
   };
 
+  if (dismissed) return null;
+
   return createPortal(
-    <div ref={rootRef} className={className} style={style} onKeyDown={onKeyDown}>
+    <div className={className} style={style} onKeyDown={onKeyDown}>
       <div
         ref={panelRef}
         className="iui-surface__panel"

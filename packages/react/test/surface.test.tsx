@@ -6,7 +6,7 @@
  * 渲染器在 beforeAll 里各登记一次：同一 type 重复登记会抛错，用例之间共享同一份定义。
  */
 import { readFileSync } from 'node:fs';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ConflictState } from '@iui/core';
@@ -132,14 +132,11 @@ function customProperty(element: HTMLElement, name: string): string {
 
 const live = (): HTMLElement => document.querySelector('.iui-surface__live') as HTMLElement;
 
-/** 可展开全屏的宿主：触发器在卡片外，收到关闭请求后收起全屏实例。 */
+/** 宿主只提供打开入口；关闭不能依赖控制器发出契约外通知。 */
 function fullscreenHost(components: Component[], flags: Partial<FakeFlags> = {}) {
   const fake = new FakeSurfaceController(snapshot(components), flags);
   function Host() {
     const [open, setOpen] = useState(false);
-    useEffect(() => {
-      fake.onCloseView = () => setOpen(false);
-    }, []);
     return (
       <>
         <button type="button" onClick={() => setOpen(true)}>
@@ -270,6 +267,19 @@ describe('渲染器登记', () => {
     expect(labels()).toEqual(['甲', '乙']);
     expect(container.querySelector('[data-iui-id="b"] input')).toBe(typed);
     expect(typed.value).toBe('你好');
+  });
+
+  it('含特殊字符的组件 ID 不会生成重复的表单 ID', () => {
+    const fake = inline([
+      { id: 'g', type: 'Group', children: ['a/b', 'a_b'] },
+      input('a/b', '第一项'),
+      input('a_b', '第二项'),
+    ]);
+    const { container } = render(<SurfaceView controller={asController(fake)} mode="inline" />);
+    const [first, second] = container.querySelectorAll('input');
+    expect(first?.id).toBeTruthy();
+    expect(second?.id).toBeTruthy();
+    expect(first?.id).not.toBe(second?.id);
   });
 
   it('本人不可写的组件只走只读回退', () => {

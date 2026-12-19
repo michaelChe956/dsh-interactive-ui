@@ -5,7 +5,7 @@
  * 都落成安全文本：不执行、不向外抛。渲染器只拿到 RendererContext 的只读能力，
  * 拿不到网络、凭据、全局状态或原始端口。
  */
-import { Component as ReactComponent, type ErrorInfo, type ReactElement, type ReactNode } from 'react';
+import { Component as ReactComponent, type ReactElement, type ReactNode } from 'react';
 import { COMPONENT_TYPES, type Component, type ComponentType, type ViewMode, type Writable } from '@iui/protocol';
 import type { SurfaceController } from '@iui/core';
 import type { Theme } from './theme.js';
@@ -148,11 +148,6 @@ class RendererBoundary extends ReactComponent<BoundaryProps, BoundaryState> {
 
   static getDerivedStateFromProps(props: BoundaryProps, state: BoundaryState): Partial<BoundaryState> | null {
     return state.resetKey === props.resetKey ? null : { resetKey: props.resetKey, failed: false };
-  }
-
-  override componentDidCatch(error: unknown, info: ErrorInfo): void {
-    // 生产构建里 React 不代为记录被捕获的异常；只带组件类型与 ID，不带字段值。
-    console.error(`[iui] 渲染器抛错：${this.props.resetKey.type}#${this.props.resetKey.id}`, error, info.componentStack);
   }
 
   override render(): ReactNode {
