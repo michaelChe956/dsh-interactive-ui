@@ -737,6 +737,8 @@ export function issueSourceRef(
   }
   const registeredActions = new Map(template.value.actions.map((action) => [action.id, action]));
   const seenActionIds = new Set<string>();
+  // 已通过登记核对的来源请求及其登记上界，供有效动作按 ID 比对。
+  const declaredActions = new Map<string, { request: ActionRequest; registered: ActionDescriptor }>();
   for (const action of input.actions) {
     if (seenActionIds.has(action.id)) {
       return {
@@ -760,6 +762,7 @@ export function issueSourceRef(
         },
       };
     }
+    declaredActions.set(action.id, { request: action, registered });
     if (registered.kind !== action.kind) {
       return {
         ok: false,
@@ -858,9 +861,9 @@ export function issueSourceRef(
       };
     }
   }
-  for (const descriptor of input.actionDescriptors) {
-    const request = input.actions.find((action) => action.id === descriptor.id);
-    if (!request) {
+  for (const [index, descriptor] of input.actionDescriptors.entries()) {
+    const bound = declaredActions.get(descriptor.id);
+    if (!bound) {
       return {
         ok: false,
         error: {
@@ -870,7 +873,7 @@ export function issueSourceRef(
         },
       };
     }
-    if (request.kind !== descriptor.kind) {
+    if (bound.request.kind !== descriptor.kind) {
       return {
         ok: false,
         error: {
@@ -881,7 +884,7 @@ export function issueSourceRef(
       };
     }
     for (const key of ['read', 'write'] as const) {
-      const declared = request[key];
+      const declared = bound.request[key];
       const effective = descriptor[key] ?? [];
       if (declared === undefined) {
         if (effective.length > 0) {
@@ -908,6 +911,38 @@ export function issueSourceRef(
           };
         }
       }
+    }
+    // 登记动作是上界：签发只能追加确认或禁用，不得取消确认、放宽可执行或改写终结语义。
+    // 标志只取签发值，不从来源请求补；真实授权仍由宿主执行。
+    if (bound.registered.prepare === 'required' && descriptor.prepare === 'none') {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_FIELD',
+          message: `有效动作不得取消登记的确认要求：${descriptor.id}`,
+          path: `/actionDescriptors/${index}/prepare`,
+        },
+      };
+    }
+    if (!bound.registered.executable && descriptor.executable) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_FIELD',
+          message: `有效动作不得把登记的禁用动作改为可执行：${descriptor.id}`,
+          path: `/actionDescriptors/${index}/executable`,
+        },
+      };
+    }
+    if (bound.registered.terminal !== descriptor.terminal) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_FIELD',
+          message: `有效动作的终结标记必须与登记一致：${descriptor.id}`,
+          path: `/actionDescriptors/${index}/terminal`,
+        },
+      };
     }
   }
   const expiresAtMs = input.now.getTime() + 900000;

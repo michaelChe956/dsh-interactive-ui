@@ -2455,6 +2455,109 @@ describe('来源动作一致性与数组行权限', () => {
     );
   });
 
+  /** 登记动作是上界：每项只翻转一个标志，其余与登记相同。 */
+  const FLAG_RELAXATIONS: {
+    name: string;
+    registered: ActionDescriptor;
+    issued: ActionDescriptor;
+    field: string;
+  }[] = [
+    {
+      name: 'required 改成 none',
+      registered: { id: 'commit', kind: 'tool', prepare: 'required', executable: false, terminal: true },
+      issued: { id: 'commit', kind: 'tool', prepare: 'none', executable: false, terminal: true },
+      field: 'prepare',
+    },
+    {
+      name: '不可执行改成可执行',
+      registered: { id: 'commit', kind: 'tool', prepare: 'required', executable: false, terminal: true },
+      issued: { id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true },
+      field: 'executable',
+    },
+    {
+      name: '终结由真改假',
+      registered: { id: 'commit', kind: 'tool', prepare: 'required', executable: false, terminal: true },
+      issued: { id: 'commit', kind: 'tool', prepare: 'required', executable: false, terminal: false },
+      field: 'terminal',
+    },
+    {
+      name: '终结由假改真',
+      registered: { id: 'commit', kind: 'tool', prepare: 'none', executable: true, terminal: false },
+      issued: { id: 'commit', kind: 'tool', prepare: 'none', executable: true, terminal: true },
+      field: 'terminal',
+    },
+  ];
+
+  /** 允许的收窄：追加确认、禁用，或与登记完全相同。 */
+  const FLAG_NARROWINGS: { name: string; registered: ActionDescriptor; issued: ActionDescriptor }[] = [
+    {
+      name: '追加确认',
+      registered: { id: 'commit', kind: 'tool', prepare: 'none', executable: true, terminal: true },
+      issued: { id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true },
+    },
+    {
+      name: '禁用',
+      registered: { id: 'commit', kind: 'tool', prepare: 'none', executable: true, terminal: true },
+      issued: { id: 'commit', kind: 'tool', prepare: 'none', executable: false, terminal: true },
+    },
+    {
+      name: '同时追加确认并禁用',
+      registered: { id: 'commit', kind: 'tool', prepare: 'none', executable: true, terminal: true },
+      issued: { id: 'commit', kind: 'tool', prepare: 'required', executable: false, terminal: true },
+    },
+    {
+      name: '三标志与登记相同',
+      registered: { id: 'commit', kind: 'tool', prepare: 'required', executable: false, terminal: true },
+      issued: { id: 'commit', kind: 'tool', prepare: 'required', executable: false, terminal: true },
+    },
+  ];
+
+  it.each(FLAG_RELAXATIONS)('来源动作不得放宽三标志：$name', ({ registered, issued, field }) => {
+    const registry = createSourceRegistry();
+    expect(registry.register({ ...template(), actions: [registered] }).ok).toBe(true);
+    const result = issue(registry, { actionDescriptors: [issued] });
+    const error = expectCode(result, 'INVALID_FIELD');
+    expect(error.path).toBe(`/actionDescriptors/0/${field}`);
+    expect('value' in result).toBe(false);
+  });
+
+  it('来源动作的三标志按登记 ID 比对并指向签发位置', () => {
+    const registry = createSourceRegistry();
+    const registered = template();
+    registered.components[0]?.children?.push('preview');
+    registered.components.push({ id: 'preview', type: 'Button', actionId: 'preview' });
+    registered.actions.push({ id: 'preview', kind: 'local', prepare: 'none', executable: true, terminal: false });
+    expect(registry.register(registered).ok).toBe(true);
+
+    // 签发顺序与登记相反：越界的是第 2 项 commit 的确认要求；按下标比对会误报成 preview 的终结标记。
+    const error = expectCode(
+      issue(registry, {
+        actions: [
+          { id: 'preview', kind: 'local' },
+          { id: 'commit', kind: 'tool' },
+        ],
+        actionDescriptors: [
+          { id: 'preview', kind: 'local', prepare: 'none', executable: true, terminal: false },
+          { id: 'commit', kind: 'tool', prepare: 'none', executable: false, terminal: true },
+        ],
+      }),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toBe('/actionDescriptors/1/prepare');
+  });
+
+  it.each(FLAG_NARROWINGS)('来源动作允许追加确认或禁用：$name', ({ registered, issued }) => {
+    const registry = createSourceRegistry();
+    expect(registry.register({ ...template(), actions: [registered] }).ok).toBe(true);
+    const now = new Date('2026-12-18T08:00:00.000Z');
+    const { ref } = expectOk(issue(registry, { actionDescriptors: [issued] }));
+
+    // 标志保留签发时的收窄值，不用登记值回填；收窄后的来源照常展开。
+    const source = expectOk(resolveSource(registry, { scope: SCOPE, now }, ref));
+    expect(source.actionDescriptors).toEqual([issued]);
+    expect(expand(source).actions).toEqual([issued]);
+  });
+
   it('宿主动作描述符直接当作来源请求也能展开成合法快照', () => {
     const registry = createSourceRegistry();
     expect(registry.register(template()).ok).toBe(true);
