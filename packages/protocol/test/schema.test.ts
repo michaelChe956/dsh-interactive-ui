@@ -4858,6 +4858,21 @@ describe('声明索引回归', () => {
         expect(validateSnapshot(pure, CAPS).ok, `${name}（校验器）`).toBe(true);
       }
     });
+
+    it('未知版本的快照先判定版本，不被当前版的专用字段清单定性', () => {
+      const unknowns: Record<string, Record<string, unknown>> = {
+        未知主版本: snapshotWith({ protocol: 'iui/2.0' }),
+        未知目录版本: snapshotWith({ catalog: 'base/2' }),
+      };
+      for (const [name, unknown] of Object.entries(unknowns)) {
+        for (const field of INTENT_ONLY) {
+          const label = `${name} 带 ${field}`;
+          const error = expectErr(validateSnapshot({ ...unknown, [field]: SAMPLE[field] }, CAPS));
+          expect(error.code, label).toBe('UNSUPPORTED_VERSION');
+          expect(error.safeSummary, label).toEqual({ title: '选择对比范围', summary: '选择时间范围后继续分析。' });
+        }
+      }
+    });
   });
 
   describe('F03 记录清空后同样归一化', () => {

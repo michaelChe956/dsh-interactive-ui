@@ -2424,11 +2424,6 @@ export function validateSnapshot(
   if (precheck.error) {
     return { ok: false, error: precheck.error };
   }
-  // 根分派互斥排在各项限额之后：超限仍一律返回 LIMIT_EXCEEDED。
-  const foreignField = rejectForeignFields(raw, INTENT_ONLY_FIELDS, '快照');
-  if (foreignField) {
-    return { ok: false, error: foreignField };
-  }
   if (raw.protocol !== 'iui/1.0' || !caps.protocolMajors.includes('1')) {
     return {
       ok: false,
@@ -2444,6 +2439,11 @@ export function validateSnapshot(
         safeSummary: buildSafeSummary(raw),
       }),
     };
+  }
+  // 根分派互斥排在各项限额与版本识别之后：超限仍一律返回 LIMIT_EXCEEDED，识别不了的版本保留安全摘要。
+  const foreignField = rejectForeignFields(raw, INTENT_ONLY_FIELDS, '快照');
+  if (foreignField) {
+    return { ok: false, error: foreignField };
   }
   const surfaceId = raw.surfaceId;
   const revision = raw.revision;
