@@ -782,9 +782,8 @@ describe('agent 投影', () => {
     expect(agentProjection(snapshot(), binding)).toEqual({ ok: true, value: { '/rows/1/id': 'r2' } });
   });
 
-  it('嵌套的自有属性原样保留', () => {
-    // 协议的严格解析器会保留嵌套对象里 own 的 __proto__、constructor。
-    const parsed = JSON.parse('{"meta": {"__proto__": {"x": 1}, "constructor": "c", "ok": [true, null]}}');
+  it('嵌套的普通自有属性原样保留', () => {
+    const parsed = JSON.parse('{"meta": {"deep": {"k": 1}, "list": [true, null, {"n": 1.5}], "u": "é😀"}}');
     const current: SurfaceSnapshot = { ...snapshot(), data: parsed };
     const projection = agentProjection(current, explainBinding({ readPaths: ['/meta'] }));
     expect(projection.ok).toBe(true);
@@ -795,8 +794,19 @@ describe('agent 投影', () => {
     if (typeof meta !== 'object' || meta === null) {
       throw new Error('投影里应当有 meta');
     }
-    expect(Object.keys(meta)).toEqual(['__proto__', 'constructor', 'ok']);
+    expect(Object.keys(meta)).toEqual(['deep', 'list', 'u']);
     expect(canonicalize(meta)).toBe(canonicalize(parsed.meta));
+  });
+
+  it('读到的值内部带原型链字段名时返回 INVALID_FIELD', () => {
+    // 协议的严格解析器会保留嵌套对象里 own 的 __proto__；与操作输入同一口径，值内部也禁止。
+    const parsed = JSON.parse('{"meta": {"__proto__": {"x": 1}}}');
+    const current: SurfaceSnapshot = { ...snapshot(), data: parsed };
+    expectCode(
+      agentProjection(current, explainBinding({ readPaths: ['/meta'] })),
+      'INVALID_FIELD',
+      '/data/meta/__proto__',
+    );
   });
 
   it('不包含保护列表与回执，且是与快照数据无关的新对象', () => {
@@ -974,10 +984,10 @@ describe('准备', () => {
     }
   });
 
-  it('输入里嵌套的自有属性原样进入参数并参与摘要', () => {
-    // 白名单键 comment 下的值形状由提供方校验；协议的严格解析器会保留嵌套对象里 own 的 __proto__。
+  it('输入里嵌套的普通自有属性原样进入参数并参与摘要', () => {
+    // 白名单键 comment 下的值形状由提供方校验；嵌套的普通自有属性原样保留。
     const parsed = JSON.parse(
-      '{"selection": ["r1"], "comment": {"__proto__": {"x": 1}, "constructor": "c", "deep": [{"k": null}], "n": 1.5, "u": "é😀", "t": true, "f": false}}',
+      '{"selection": ["r1"], "comment": {"deep": [{"k": null}], "n": 1.5, "u": "é😀", "t": true, "f": false, "e": {}}}',
     );
     const prepared = prepare({ input: parsed });
     expect(prepared.ok).toBe(true);
@@ -989,17 +999,28 @@ describe('准备', () => {
       throw new Error('参数里应当有 input');
     }
     expect(canonicalize(input)).toBe(canonicalize(parsed));
-    expect(Object.keys(Reflect.get(input, 'comment'))).toEqual([
-      '__proto__',
-      'constructor',
-      'deep',
-      'n',
-      'u',
-      't',
-      'f',
-    ]);
+    expect(Object.keys(Reflect.get(input, 'comment'))).toEqual(['deep', 'n', 'u', 't', 'f', 'e']);
     const expected = { fields: PARAMS.fields, input: parsed, bindingVersion: 'commit-b1', sourceVersion: 'src-1' };
     expect(prepared.value.paramsDigest).toBe(nodeDigest(expected));
+  });
+
+  it('输入值内部带 __proto__ 的对象返回 INVALID_FIELD', () => {
+    // 协议的严格解析器会保留嵌套对象里 own 的 __proto__；操作输入在值内部同样禁止。
+    const parsed = JSON.parse('{"selection": [{"ok": true, "__proto__": {"x": 1}}]}');
+    expectCode(prepare({ input: parsed }), 'INVALID_FIELD', '/input/selection/0/__proto__');
+  });
+
+  it('输入值内部带 constructor 的数组元素返回 INVALID_FIELD', () => {
+    expectCode(
+      prepare({ input: { selection: [{ constructor: 'x' }] } }),
+      'INVALID_FIELD',
+      '/input/selection/0/constructor',
+    );
+    expectCode(
+      prepare({ input: { selection: [{ nested: { prototype: 'x' } }] } }),
+      'INVALID_FIELD',
+      '/input/selection/0/nested/prototype',
+    );
   });
 
   it('输入含不可规范化的值时返回 INVALID_FIELD 而不抛错', () => {
@@ -1247,6 +1268,14 @@ describe('执行门禁', () => {
     );
   });
 
+  it('执行输入值内部带原型链字段名返回 INVALID_FIELD', () => {
+    expectRejected(
+      { request: executeRequest({ input: { selection: [{ constructor: 'x' }] } }) },
+      'INVALID_FIELD',
+      '/input/selection/0/constructor',
+    );
+  });
+
   it('已保存字段在同版本下变化返回 CONFIRMATION_STALE', () => {
     const changed = snapshot({ data: { ...baseData(), order: { ...baseData().order, amount: 101 } } });
     expectRejected({ snapshot: changed }, 'CONFIRMATION_STALE');
@@ -1457,6 +1486,10 @@ describe('执行门禁', () => {
     const broken = reload(recordOf(prepare()));
     Reflect.set(broken.params, 'input', { selection: [undefined] });
     expectRejected({ record: broken }, 'INVALID_FIELD', '/params/input/selection/0');
+    const tainted = reload(recordOf(prepare()));
+    Reflect.set(tainted.params, 'fields', { ...PARAMS.fields, '/note': { prototype: 'x' } });
+    const error = expectRejected({ record: tainted }, 'INVALID_FIELD');
+    expect(error.path).toMatch(/^\/params\//);
   });
 });
 

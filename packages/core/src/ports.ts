@@ -248,8 +248,9 @@ function notJson(path: string, reason: string): IUIError {
 }
 
 /**
- * 普通对象的 JSON 副本。逐键定义自有属性，嵌套对象里 own 的 __proto__、constructor 原样保留
- * （协议的严格解析器会保留它们）；赋值式克隆会把 __proto__ 当成原型，悄悄丢掉这个值。
+ * 普通对象的 JSON 副本。自有键名出现 __proto__、constructor、prototype 时拒绝（与协议的数据值同一口径，
+ * 递归生效）：协议的严格解析器会保留这样的嵌套自有属性，交给提供方有原型污染风险。
+ * 其余自有属性逐键定义、原样保留，不改变任何值的结构。
  */
 export function copyJsonObject(
   record: Record<string, unknown>,
@@ -258,6 +259,12 @@ export function copyJsonObject(
 ): Result<Record<string, unknown>> {
   const copy: Record<string, unknown> = {};
   for (const key of Object.keys(record)) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      return {
+        ok: false,
+        error: logicalError('INVALID_FIELD', `对象含原型链字段名：${key}`, { path: `${path}/${key}` }),
+      };
+    }
     const member = copyJsonValue(record[key], `${path}/${key}`, ancestors);
     if (!member.ok) {
       return member;
@@ -281,7 +288,8 @@ function copyJsonElements(items: unknown[], path: string, ancestors: Set<object>
 
 /**
  * JSON 边界：值必须是可规范化的 JSON（null、字符串、布尔、有限数、数组、普通对象），返回它的无损副本。
- * 不可规范化的值（undefined、函数、非有限数、循环引用、类实例、稀疏数组）给出带路径的 INVALID_FIELD，不抛错。
+ * 不可规范化的值（undefined、函数、非有限数、循环引用、类实例、稀疏数组）给出带路径的 INVALID_FIELD，不抛错；
+ * 对象自有键名（含嵌套对象与数组元素）出现 __proto__、constructor、prototype 时同样拒绝。
  */
 export function copyJsonValue(value: unknown, path: string, ancestors: Set<object> = new Set()): Result<unknown> {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') {
