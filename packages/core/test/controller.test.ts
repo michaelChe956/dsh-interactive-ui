@@ -21,6 +21,7 @@ import type {
   Receipt,
   SurfaceId,
   SurfaceSnapshot,
+  ValidationState,
 } from '@iui/protocol';
 
 import { SurfaceController, type ControllerOptions, type SaveResult } from '../src/index.js';
@@ -83,6 +84,7 @@ function initialData(): Record<string, unknown> {
       note: '初始备注',
       meta: { tag: '初值', nested: { deep: 1 } },
       tags: ['初始'],
+      flag: true,
     },
     note: '原始备注',
     count: 1,
@@ -119,6 +121,7 @@ function baseSnapshot(): SurfaceSnapshot {
               note: { type: 'string' },
               meta: { type: 'object' },
               tags: { type: 'array' },
+              flag: { type: 'boolean' },
             },
           },
           fieldMeta: [{ path: '/form/note', label: '表单备注', writable: 'ai' }],
@@ -165,6 +168,15 @@ class FakeHost implements HostPort {
   maxConcurrentSaves = 0;
   snapshot: SurfaceSnapshot;
   manualSave = false;
+  /** 落库成功但回包丢失一次：模拟宿主已受理而响应丢了。 */
+  loseNextResponse = false;
+  /** 落库后随快照给出的预检。 */
+  nextValidation: ValidationState | null = null;
+  /** 同一编号只受理一次：重发同一编号时返回同一结果。 */
+  private readonly byMutationId = new Map<
+    string,
+    { mutation: Mutation; snapshot: SurfaceSnapshot }
+  >();
   saveHandler: ((mutation: Mutation) => Promise<SurfaceSnapshot>) | null = null;
   loadHandler: ((id: SurfaceId) => Promise<SurfaceSnapshot>) | null = null;
   operationHandler: ((id: SurfaceId, operationId: string) => Promise<Receipt>) | null = null;
@@ -193,7 +205,28 @@ class FakeHost implements HostPort {
         this.manualSaves.push({ mutation, resolve, reject });
         return await promise;
       }
-      return this.apply(mutation);
+      const known = this.byMutationId.get(mutation.mutationId);
+      if (known !== undefined) {
+        // 同号同包：返回同一结果，不再增版本；同号异包按冲突拒绝。
+        if (JSON.stringify(known.mutation) === JSON.stringify(mutation)) {
+          return known.snapshot;
+        }
+        throw { code: 'REVISION_CONFLICT', message: '同一编号的请求体不同' };
+      }
+      // 条件写：基线版本必须与当前版本一致。
+      if (mutation.baseRevision !== this.snapshot.revision) {
+        throw { code: 'REVISION_CONFLICT', message: '基线版本落后' };
+      }
+      const next = this.apply(mutation);
+      this.byMutationId.set(mutation.mutationId, {
+        mutation: deepCopy(mutation),
+        snapshot: next,
+      });
+      if (this.loseNextResponse) {
+        this.loseNextResponse = false;
+        throw { code: 'TIMEOUT', message: '回包丢失' };
+      }
+      return next;
     } finally {
       this.activeSaves -= 1;
     }
@@ -285,12 +318,17 @@ class FakeHost implements HostPort {
     if (resetAll) {
       protectedPaths.clear();
     }
-    this.snapshot = {
+    const next: SurfaceSnapshot = {
       ...this.snapshot,
       revision: this.snapshot.revision + 1,
       data,
       protected: [...protectedPaths],
     };
+    if (this.nextValidation !== null) {
+      next.validation = { ...this.nextValidation, dataRevision: next.revision };
+      this.nextValidation = null;
+    }
+    this.snapshot = next;
     return this.snapshot;
   }
 }
@@ -614,6 +652,37 @@ describe('草稿控制器', () => {
     controller.applyRemote(sameRevision);
     expect(controller.data.note).toBe('原始备注');
     expect(controller.snapshot.revision).toBe(7);
+    // 同版本不改数据、状态与保护。
+    expect(controller.snapshot.status).toBe('open');
+    expect(controller.snapshot.protected ?? []).toEqual([]);
+    expect(controller.humanTouched).toEqual([]);
+  });
+
+  it('3-两标签冲突：同一条件写存储下先到者成功，后到者进冲突并能重放', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const first = new SurfaceController(host, host.snapshot, { initialData: initialData() });
+    const second = new SurfaceController(host, host.snapshot, { initialData: initialData() });
+
+    first.edit('/note', '甲');
+    await first.flush();
+    expect(host.snapshot.revision).toBe(8);
+    expect(host.snapshot.data.note).toBe('甲');
+
+    second.edit('/note', '乙');
+    const result = await second.flush();
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('REVISION_CONFLICT');
+    expect(second.conflict).not.toBeNull();
+    expect(second.conflict?.remote?.revision).toBe(8);
+    expect(second.data.note).toBe('乙');
+
+    // 重放以远端为基线，用新编号保存。
+    const reapplied = await second.resolveConflict('reapply');
+    expect(reapplied.ok).toBe(true);
+    expect(host.saveCalls[2]?.baseRevision).toBe(8);
+    expect(host.saveCalls[2]?.mutationId).not.toBe(host.saveCalls[1]?.mutationId);
+    expect(host.snapshot.revision).toBe(9);
+    expect(host.snapshot.data.note).toBe('乙');
   });
 
   it('4-远端：无未决修改时新版本直接采纳，有未决时进入冲突', async () => {
@@ -694,6 +763,7 @@ describe('草稿控制器', () => {
       note: '初始备注',
       meta: { tag: '初值', nested: { deep: 1 } },
       tags: ['初始'],
+      flag: true,
     });
     expect(reopened.canSubmit).toBe(false);
   });
@@ -2375,6 +2445,160 @@ describe('草稿控制器', () => {
     controller.handleHostError({ code: 'ACCESS_DENIED', message: '无权访问' });
     expect(controller.revoked).toBe(true);
     expect(controller.data).toEqual({});
+  });
+
+  it('16-验收：同包已落库但首回包丢失时按原号核对且不增版本', async () => {
+    const { controller, host } = setup();
+    host.loseNextResponse = true;
+
+    controller.edit('/note', '甲');
+    await controller.flush();
+    expect(host.saveCalls).toHaveLength(1);
+    // 宿主已落库，只是回包丢了。
+    expect(host.snapshot.revision).toBe(8);
+    expect(controller.unsaved).toBe(true);
+    expect(controller.inFlight).not.toBeNull();
+
+    // 原号核对：宿主返回同一结果，不再增版本。
+    await controller.flush();
+    expect(host.saveCalls).toHaveLength(2);
+    expect(host.saveCalls[1]?.mutationId).toBe(host.saveCalls[0]?.mutationId);
+    expect(host.saveCalls[1]?.baseRevision).toBe(host.saveCalls[0]?.baseRevision);
+    expect(host.saveCalls[1]?.changes).toEqual(host.saveCalls[0]?.changes);
+    expect(host.snapshot.revision).toBe(8);
+    expect(controller.snapshot.revision).toBe(8);
+    expect(controller.unsaved).toBe(false);
+
+    // 新批以 v8 为基线升到 v9。
+    controller.edit('/count', 2);
+    await controller.flush();
+    expect(host.saveCalls).toHaveLength(3);
+    expect(host.saveCalls[2]?.baseRevision).toBe(8);
+    expect(host.snapshot.revision).toBe(9);
+  });
+
+  it('16-验收：新编号带过时基线时被宿主按条件写拒绝', async () => {
+    const { controller, host } = setup();
+    controller.edit('/note', '甲');
+    await controller.flush();
+    expect(host.snapshot.revision).toBe(8);
+
+    // 停在 v7 的控制器发出的新编号请求，宿主按条件写拒绝。
+    const stale = new SurfaceController(host, baseSnapshot(), { initialData: initialData() });
+    stale.edit('/note', '乙');
+    const result = await stale.flush();
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('REVISION_CONFLICT');
+    expect(host.snapshot.revision).toBe(8);
+  });
+
+  it('16-验收：单项还原明确发 reset，必填错误随新版本生效', async () => {
+    const { controller, host } = setup();
+    host.nextValidation = {
+      dataRevision: 8,
+      templateFingerprint: 'fp-1',
+      sourceVersion: 'sv-1',
+      ruleVersion: 'rv-1',
+      issues: [{ severity: 'error', path: '/form/qty', message: '数量必填' }],
+    };
+
+    controller.edit('/form/qty', 5);
+    await controller.flush();
+    expect(host.saveCalls[0]?.changes).toEqual([{ op: 'set', path: '/form/qty', value: 5 }]);
+
+    // 保存之后预检按新版本生效：路径正确且不可提交。
+    expect(controller.validationFresh).toBe(true);
+    expect(controller.issues[0]?.path).toBe('/form/qty');
+    expect(controller.canSubmit).toBe(false);
+
+    const reopened = new SurfaceController(host, host.snapshot, { initialData: initialData() });
+    expect(reopened.validationFresh).toBe(true);
+    expect(reopened.issues[0]?.path).toBe('/form/qty');
+    expect(reopened.canSubmit).toBe(false);
+
+    // 单项还原明确发 reset。
+    controller.reset('/form/qty');
+    await controller.flush();
+    expect(host.saveCalls[1]?.changes).toEqual([{ op: 'reset', path: '/form/qty' }]);
+  });
+
+  it('16-验收：同形合法对照没有必填错误时可以提交', async () => {
+    const { controller, host } = setup();
+    host.nextValidation = {
+      dataRevision: 8,
+      templateFingerprint: 'fp-1',
+      sourceVersion: 'sv-1',
+      ruleVersion: 'rv-1',
+      issues: [],
+    };
+
+    const edited = controller.edit('/form/qty', null);
+    expect(edited.ok).toBe(true);
+    await controller.flush();
+    expect(host.saveCalls).toHaveLength(1);
+    expect(controller.validationFresh).toBe(true);
+    expect(controller.issues).toEqual([]);
+    expect(controller.canSubmit).toBe(true);
+  });
+
+  it('16-验收：零值与假值都真实保存并能重开', async () => {
+    const { controller, host } = setup();
+
+    expect(controller.edit('/count', 0).ok).toBe(true);
+    expect(controller.edit('/form/flag', false).ok).toBe(true);
+    await controller.flush();
+    expect(host.saveCalls[0]?.changes).toEqual([
+      { op: 'set', path: '/count', value: 0 },
+      { op: 'set', path: '/form/flag', value: false },
+    ]);
+    expect(host.snapshot.data.count).toBe(0);
+
+    const reopened = new SurfaceController(host, host.snapshot, { initialData: initialData() });
+    expect(reopened.data.count).toBe(0);
+    expect(asRecord(reopened.data.form).flag).toBe(false);
+  });
+
+  it('16-验收：受信能力缺必要根与动作时本地拒，不传能力时交给宿主', async () => {
+    const limited = setup({
+      capabilities: { ...CAPS, components: ['TextInput'] },
+    });
+    limited.controller.edit('/note', '甲');
+    const blocked = await limited.controller.flush();
+    expect(blocked.ok).toBe(false);
+    // 本地拒：能力缺必要根与动作时整批不发。
+    expect(blocked.error?.code).toBe('INVALID_FIELD');
+    expect(limited.host.saveCalls).toHaveLength(0);
+    expect(limited.controller.unsaved).toBe(true);
+
+    const plain = setup();
+    plain.controller.edit('/note', '甲');
+    const saved = await plain.controller.flush();
+    expect(saved.ok).toBe(true);
+    expect(plain.host.saveCalls).toHaveLength(1);
+  });
+
+  it('16-验收：失焦时问题、计数与保护都不变', () => {
+    const { controller, host, clock } = setup({
+      snapshot: snapshotWith({
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-1',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-1',
+          issues: [{ severity: 'warning', path: '/note', message: '提示仍在' }],
+        },
+      }),
+    });
+    const before = controller.issues;
+    expect(before).toHaveLength(1);
+    const result = controller.edit('/note', '原始备注');
+    expect(result.changed).toBe(false);
+    controller.blur('/note');
+    clock.advance(1000);
+    expect(host.saveCalls).toHaveLength(0);
+    expect(controller.issues).toEqual(before);
+    expect(controller.editedCount).toBe(0);
+    expect(controller.humanTouched).toEqual([]);
   });
 
   it('7-值所有权：入队值与公开 getter 不共享可变引用', () => {

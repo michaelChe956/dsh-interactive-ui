@@ -1,7 +1,8 @@
 /**
  * @iui/core 公共导出。
  *
- * 草稿控制器与它的纯归约、门禁工具都在这里统一出口；宿主只依赖这一层。
+ * 根出口只发布草稿控制器的固定接口与动作、端口、操作三块的公共接口；
+ * 内部归约、门禁与工具不在这里导出，需要的单元测试直接从所属模块导入。
  */
 export {
   SurfaceController,
@@ -13,38 +14,6 @@ export {
   type ResetAllRequest,
   type SaveResult,
 } from './controller.js';
-
-export {
-  DEFAULT_DEBOUNCE_MS,
-  RESET_ALL_TOKEN_TTL_MS,
-  canonicalByteLength,
-  deepClone,
-  effectiveLimits,
-  isAncestorPath,
-  readPointer,
-  valuesDiffer,
-  valuesEqual,
-  writePointer,
-} from './catalog.js';
-
-export {
-  applyChanges,
-  diffPaths,
-  foldProtected,
-  mergeChangeList,
-  mergeChanges,
-  touchedPaths,
-} from './reducer.js';
-
-export {
-  batchError,
-  candidateCheck,
-  isValidationFresh,
-  overlapError,
-  structuralError,
-  writableError,
-  type FreshnessInput,
-} from './validation.js';
 
 export {
   createProviderRegistry,
