@@ -1803,6 +1803,9 @@ export function validateComponentRules(component: Component, path: string): IUIE
   return null;
 }
 
+/** 动作清单由谁给出：模型内联只能申请 local、agent；业务动作 tool 只来自获准模板展开后的宿主视图。 */
+type ActionOrigin = 'model' | 'host';
+
 interface ViewValidation {
   view: InlineView;
   dropped: string[];
@@ -1941,6 +1944,7 @@ function validateInlineView(
   limits: Limits,
   path: string,
   formRecords: Map<string, FormFieldRecord[]>,
+  origin: ActionOrigin,
 ): { ok: true; value: ViewValidation } | { ok: false; error: IUIError } {
   if (!isPlainObject(raw)) {
     return { ok: false, error: fail('INVALID_FIELD', '视图必须是普通对象', { path }) };
@@ -1981,7 +1985,7 @@ function validateInlineView(
       return { ok: false, error: permissionError };
     }
   }
-  const actionResult = validateActionList(declaredActions, caps, `${path}/actions`);
+  const actionResult = validateActionList(declaredActions, caps, `${path}/actions`, origin);
   if (!actionResult.ok) {
     return { ok: false, error: actionResult.error };
   }
@@ -2140,6 +2144,7 @@ function validateActionList(
   raw: unknown,
   caps: Capabilities,
   path: string,
+  origin: ActionOrigin,
 ): { ok: true; value: ActionRequest[] } | { ok: false; error: IUIError } {
   if (!Array.isArray(raw)) {
     return { ok: false, error: fail('INVALID_FIELD', '动作列表必须是数组', { path }) };
@@ -2196,6 +2201,12 @@ function validateActionList(
           };
         }
       }
+    }
+    if (kind === 'tool' && origin === 'model') {
+      return {
+        ok: false,
+        error: fail('ACTION_UNAVAILABLE', `模型内联不能申请业务动作：${id}`, { path: `${actionPath}/id` }),
+      };
     }
     if (kind === 'tool' && !caps.actions.includes(id)) {
       return {
@@ -2435,7 +2446,7 @@ export function validateSnapshot(
       error: fail('INVALID_FIELD', '快照必须使用展开后的内联视图', { path: '/view/template' }),
     };
   }
-  const viewResult = validateInlineView(view, data, caps, effective, '/view', precheck.formRecords);
+  const viewResult = validateInlineView(view, data, caps, effective, '/view', precheck.formRecords, 'host');
   if (!viewResult.ok) {
     return { ok: false, error: viewResult.error };
   }
@@ -2800,7 +2811,7 @@ function validatePresentIntent(
   if (dataError) {
     return { ok: false, error: dataError };
   }
-  const viewResult = validateInlineView(view, data, caps, effective, '/view', precheck.formRecords);
+  const viewResult = validateInlineView(view, data, caps, effective, '/view', precheck.formRecords, 'model');
   if (!viewResult.ok) {
     return { ok: false, error: viewResult.error };
   }

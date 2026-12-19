@@ -179,7 +179,7 @@
     },
     "actionRequest": {
       "type": "object",
-      "description": "模型可申请的最小动作；宿主属性 prepare、executable、terminal 不得出现在模型描述里。",
+      "description": "动作请求：模型内联只能申请 local、agent，业务动作 tool 只出现在获准模板展开后的宿主视图；宿主属性 prepare、executable、terminal 不得出现在请求里。",
       "required": ["id", "kind"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
@@ -311,7 +311,26 @@
           "description": "内联展示意图：必须带标题、摘要与内联视图，禁止来源引用与内联数据以外的模板字段。",
           "properties": {
             "kind": { "const": "present" },
-            "view": { "$ref": "#/$defs/inlineView" }
+            "view": {
+              "description": "模型内联视图：动作清单只能申请 local、agent，业务动作 tool 只来自获准模板展开后的宿主视图。",
+              "allOf": [
+                { "$ref": "#/$defs/inlineView" },
+                {
+                  "type": "object",
+                  "properties": {
+                    "actions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "kind": { "enum": ["local", "agent"] }
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
           },
           "required": ["kind", "title", "summary", "view"],
           "not": { "required": ["sourceRef"] }

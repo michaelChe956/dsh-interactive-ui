@@ -4634,6 +4634,59 @@ describe('声明索引回归', () => {
     });
   });
 
+  describe('A02 模型内联不得申请业务动作', () => {
+    /** 带业务动作 commit 的内联视图；CAPS 声明了同名能力。 */
+    const TOOL_VIEW: Record<string, unknown> = {
+      modes: ['inline'],
+      root: 'root',
+      components: [
+        { id: 'root', type: 'Stack', children: ['commit'] },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+      actions: [{ id: 'commit', kind: 'tool' }],
+    };
+    const present = (view: Record<string, unknown>): Record<string, unknown> => ({
+      kind: 'present',
+      title: '标题',
+      summary: '摘要',
+      view,
+      data: {},
+    });
+    const compileSchema = () => new Ajv2020({ strict: false, allErrors: true }).compile(readSchema());
+
+    it('已声明能力也不能内联申请 tool', () => {
+      expect(CAPS.actions).toContain('commit');
+      const intent = present(TOOL_VIEW);
+      for (const [entry, result] of [
+        ['对象入口', validateIntent(intent, CAPS)],
+        ['文本入口', validateIntentText(JSON.stringify(intent), CAPS)],
+      ] as const) {
+        const error = expectErr(result);
+        expect(error.code, entry).toBe('ACTION_UNAVAILABLE');
+        expect(error.path, entry).toBe('/view/actions/0/id');
+      }
+      // local 与 agent 仍可内联申请，发布 Schema 照常接受。
+      for (const kind of ['local', 'agent'] as const) {
+        const requested = present({ ...TOOL_VIEW, actions: [{ id: 'commit', kind }] });
+        expect(validateIntent(requested, CAPS).ok, kind).toBe(true);
+        expect(compileSchema()(requested), kind).toBe(true);
+      }
+      // 发布 Schema 只在内联 present 分支收窄 kind。
+      expect(compileSchema()(intent)).toBe(false);
+    });
+
+    it('同 ID 的合规模板快照通过、能力缺失仍拒绝', () => {
+      // 登记与签发的能力检查不变：业务动作 commit 照常登记、签发并展开。
+      const snapshot = expandedRaw(sourceFixture(templateOf([])).expand({}, []));
+      expect(inlineView(snapshot.view as View).actions).toEqual([{ id: 'commit', kind: 'tool' }]);
+      expect(validateSnapshot(snapshot, CAPS).ok).toBe(true);
+      expect(compileSchema()(snapshot)).toBe(true);
+      // 能力缺失：宿主快照同样拒绝，路径与模型内联一致。
+      const error = expectCode(validateSnapshot(snapshot, { ...CAPS, actions: ['analyze'] }), 'ACTION_UNAVAILABLE');
+      expect(error.path).toBe('/view/actions/0/id');
+    });
+  });
+
   describe('F03 记录清空后同样归一化', () => {
     /** 用上一份校验结果里的视图配新数据再做一次快照校验，仍经 JSON 序列化。 */
     const revalidate = (previous: SurfaceSnapshot, items: unknown[]): SurfaceSnapshot =>
