@@ -1489,6 +1489,152 @@ describe('草稿控制器', () => {
     expect(rejected.controller.revoked).toBe(false);
   });
 
+  it('14-组合：同路径还原被阻断，其他路径照常保存', async () => {
+    const { controller, host, clock } = setup();
+    controller.beginComposition('/note');
+    const blocked = controller.reset('/note');
+    expect(blocked.ok).toBe(true);
+    expect(blocked.reason).toBe('composing');
+    expect(blocked.changed).toBe(false);
+    expect(controller.pending).toEqual([]);
+    clock.advance(500);
+    await settle();
+    expect(host.saveCalls).toHaveLength(0);
+
+    // 其他路径照常保存。
+    controller.edit('/count', 3);
+    clock.advance(500);
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+    expect(host.saveCalls[0]?.changes).toEqual([{ op: 'set', path: '/count', value: 3 }]);
+  });
+
+  it('14-组合：结束组合即使没有新差量也发布一次清除', () => {
+    const { controller } = setup();
+    controller.beginComposition('/note');
+    controller.updateComposition('/note', '原始备注');
+    const seen: Array<string | null> = [];
+    controller.subscribe(() => {
+      seen.push(controller.composing);
+    });
+
+    const result = controller.endComposition('/note', '原始备注');
+    expect(result.ok).toBe(true);
+    expect(result.changed).toBe(false);
+    expect(controller.composing).toBeNull();
+    expect(controller.composingText).toBeNull();
+    expect(seen).toEqual([null]);
+  });
+
+  it('14-组合：冲突中结束组合也发布一次清除', () => {
+    const { controller } = setup();
+    controller.edit('/note', '甲');
+    controller.beginComposition('/note');
+    controller.applyRemote(
+      snapshotWith({ revision: 8, data: { ...initialData(), note: '远端值' } }),
+    );
+    expect(controller.conflict).not.toBeNull();
+    const seen: Array<string | null> = [];
+    controller.subscribe(() => {
+      seen.push(controller.composing);
+    });
+
+    const result = controller.endComposition('/note', '甲');
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('conflict');
+    expect(controller.composing).toBeNull();
+    expect(controller.composingText).toBeNull();
+    expect(seen).toEqual([null]);
+  });
+
+  it('14-组合：释放后结束组合不改状态', () => {
+    const { controller } = setup();
+    controller.beginComposition('/note');
+    controller.dispose();
+    const result = controller.endComposition('/note', '甲');
+    expect(result.ok).toBe(false);
+    expect(controller.composing).toBe('/note');
+    expect(controller.pending).toEqual([]);
+  });
+
+  it('14-终止：撤权后迟到的保存失败不回显私有值也不发新请求', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    host.manualSave = true;
+    controller.edit('/note', '机密值');
+    const flushing = controller.flush();
+    await settle();
+
+    host.loadHandler = async () => {
+      throw { code: 'ACCESS_DENIED', message: '无权访问' };
+    };
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 30 });
+    await settle();
+    expect(controller.revoked).toBe(true);
+    const loadsBefore = host.loadCalls.length;
+
+    // 迟到的明确拒绝：带私有载荷。
+    host.rejectSave(0, {
+      code: 'INVALID_FIELD',
+      message: '字段不合法',
+      data: { secret: '机密值' },
+    });
+    const result = await flushing;
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('机密值');
+    expect(controller.data).toEqual({});
+    expect(controller.snapshot.data).toEqual({});
+    expect(controller.pending).toEqual([]);
+    expect(host.loadCalls).toHaveLength(loadsBefore);
+  });
+
+  it('14-终止：撤权后迟到的冲突失败不重新回源也不恢复私有值', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    host.manualSave = true;
+    controller.edit('/note', '机密值');
+    const flushing = controller.flush();
+    await settle();
+
+    host.loadHandler = async () => {
+      throw { code: 'SURFACE_EXPIRED', message: '卡片已过期' };
+    };
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 30 });
+    await settle();
+    expect(controller.revoked).toBe(true);
+    const loadsBefore = host.loadCalls.length;
+
+    host.rejectSave(0, {
+      code: 'REVISION_CONFLICT',
+      message: '版本落后',
+      data: { snapshot: snapshotWith({ revision: 9, data: { ...initialData(), note: '机密值' } }) },
+    });
+    const result = await flushing;
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('机密值');
+    expect(controller.conflict).toBeNull();
+    expect(controller.data).toEqual({});
+    expect(host.loadCalls).toHaveLength(loadsBefore);
+  });
+
+  it('14-终止：读取悬挂时释放，迟到的终止码不改状态', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    const gate = Promise.withResolvers<void>();
+    host.loadHandler = async () => {
+      await gate.promise;
+      throw { code: 'SURFACE_EXPIRED', message: '卡片已过期' };
+    };
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 30 });
+    await settle();
+
+    controller.dispose();
+    gate.resolve();
+    await settle();
+    expect(controller.revoked).toBe(false);
+    expect(controller.data.note).toBe('原始备注');
+  });
+
   it('7-值所有权：入队值与公开 getter 不共享可变引用', () => {
     const { controller } = setup();
     const original = { tag: '甲', nested: { deep: 1 } };

@@ -208,6 +208,8 @@ export class SurfaceController {
   private compositionText: string | null = null;
   private readonly receipts = new Map<string, Receipt>();
   private revokedFlag = false;
+  /** 存活代号：终止或释放都让它失效，迟到的异步结果据此被丢弃。 */
+  private lifeToken = 0;
   private timer: SaveTimer | null = null;
   private timerSeq = 0;
   private unsubscribe: (() => void) | null = null;
@@ -448,6 +450,10 @@ export class SurfaceController {
     if (gate !== null) {
       return gate;
     }
+    if (this.compositionPath === path) {
+      // 同路径组字期间不做还原：只更新组合文字，不落盘。
+      return { ok: true, changed: false, reason: 'composing' };
+    }
     const change: Change = { op: 'reset', path };
     const structural = structuralError(change, this.savedSnapshot, this.view, this.workingData());
     if (structural !== null) {
@@ -571,11 +577,20 @@ export class SurfaceController {
 
   /** 结束组合：按一次普通编辑处理。 */
   endComposition(path: string, text: string): EditResult {
-    if (this.compositionPath === path) {
+    if (this.disposedFlag || this.revokedFlag) {
+      return this.readOnlyResult();
+    }
+    const clearing = this.compositionPath === path;
+    if (clearing) {
       this.compositionPath = null;
       this.compositionText = null;
     }
-    return this.edit(path, text);
+    const result = this.edit(path, text);
+    if (clearing && !result.changed) {
+      // 结束组合本身是一次状态变化：即使没有新差量也发布一次清除。
+      this.emit();
+    }
+    return result;
   }
 
   /** 失焦：该路径没有待发差量时什么都不做，有差量时也不改变合并节奏。 */
@@ -747,6 +762,7 @@ export class SurfaceController {
       return;
     }
     this.disposedFlag = true;
+    this.lifeToken += 1;
     this.cancelTimer();
     this.unsubscribe?.();
     this.unsubscribe = null;
@@ -1083,11 +1099,22 @@ export class SurfaceController {
   /** 调用宿主保存。 */
   private async performSave(attempt: AttemptHandle): Promise<void> {
     const mutation: Mutation = buildMutation(attempt.owner);
+    const token = this.lifeToken;
     let snapshot: SurfaceSnapshot;
     try {
       snapshot = await this.port.save(this.surfaceId, mutation);
     } catch (cause) {
+      if (token !== this.lifeToken) {
+        // 终止或释放之后的迟到失败：不再改状态，也不回显私有载荷。
+        attempt.resolve(this.lateFailure());
+        return;
+      }
       attempt.resolve(await this.handleSaveFailure(attempt, toIUIError(cause)));
+      return;
+    }
+    if (token !== this.lifeToken) {
+      // 终止或释放之后的迟到成功：不复活私有内容。
+      attempt.resolve(this.lateFailure());
       return;
     }
     attempt.resolve(await this.handleSaveSuccess(attempt, snapshot));
@@ -1151,7 +1178,7 @@ export class SurfaceController {
     const outcome = classifySaveError(error);
     if (outcome === 'terminal') {
       this.revoke();
-      return { ok: false, error };
+      return { ok: false, error: this.safeError(error) };
     }
     if (outcome === 'conflict') {
       // 同一同步转换内结清本批、恢复差量、作废写调度并锁上冲突。
@@ -1198,12 +1225,16 @@ export class SurfaceController {
 
   /** 冲突时取宿主当前快照：错误里带了就用，否则回源拉取。 */
   private async loadRemoteForConflict(error: IUIError): Promise<void> {
+    const token = this.lifeToken;
     let remote: SurfaceSnapshot | null = snapshotFromError(error);
     if (remote === null) {
       try {
         remote = await this.port.load(this.surfaceId);
       } catch (cause) {
         const issue = toIUIError(cause);
+        if (token !== this.lifeToken) {
+          return;
+        }
         if (isTerminal(issue)) {
           this.revoke();
           return;
@@ -1211,7 +1242,7 @@ export class SurfaceController {
         remote = null;
       }
     }
-    if (this.disposedFlag || this.revokedFlag) {
+    if (token !== this.lifeToken) {
       return;
     }
     if (remote === null || remote.surfaceId !== this.surfaceId) {
@@ -1333,18 +1364,23 @@ export class SurfaceController {
 
   /** 拉取宿主快照；落后于通知版本时再拉一次。 */
   private async reloadFromHost(notifiedRevision: number): Promise<void> {
+    const token = this.lifeToken;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let snapshot: SurfaceSnapshot;
       try {
         snapshot = await this.port.load(this.surfaceId);
       } catch (cause) {
         const issue = toIUIError(cause);
+        if (token !== this.lifeToken) {
+          // 终止或释放之后才到的读取结果：不再改状态。
+          return;
+        }
         if (isTerminal(issue)) {
           this.revoke();
         }
         return;
       }
-      if (this.disposedFlag || this.revokedFlag) {
+      if (token !== this.lifeToken) {
         return;
       }
       if (snapshot.revision < notifiedRevision && attempt < 2) {
@@ -1357,15 +1393,19 @@ export class SurfaceController {
 
   /** 拉取操作回执。 */
   private async refreshOperation(operationId: string): Promise<void> {
+    const token = this.lifeToken;
     try {
       const receipt = await this.port.getOperation(this.surfaceId, operationId);
-      if (this.disposedFlag || this.revokedFlag) {
+      if (token !== this.lifeToken) {
         return;
       }
       this.mergeReceipt(receipt);
       this.emit();
     } catch (cause) {
       const issue = toIUIError(cause);
+      if (token !== this.lifeToken) {
+        return;
+      }
       if (isTerminal(issue)) {
         this.revoke();
       }
@@ -1374,9 +1414,11 @@ export class SurfaceController {
 
   /** 撤权或到期：清空私有内容，只留安全摘要。 */
   private revoke(): void {
-    if (this.revokedFlag) {
+    if (this.revokedFlag || this.disposedFlag) {
+      // 释放之后不得把已释放的实例改成撤权。
       return;
     }
+    this.lifeToken += 1;
     const safe: SurfaceSnapshot = {
       protocol: 'iui/1.0',
       catalog: 'base/1',
@@ -1409,6 +1451,23 @@ export class SurfaceController {
     this.unsubscribe = null;
     this.invalidateCache();
     this.emit();
+  }
+
+  /** 终止或释放之后才到的失败：只给安全错误，不带任何私有载荷。 */
+  private lateFailure(): SaveResult {
+    if (this.revokedFlag) {
+      return { ok: false, error: makeError('ACCESS_DENIED', '卡片已撤权或到期') };
+    }
+    return { ok: false, error: makeError('HOST_UNAVAILABLE', '控制器已释放') };
+  }
+
+  /** 对外的错误只带协议码、消息与路径，不带宿主可能塞进来的私有载荷。 */
+  private safeError(error: IUIError): IUIError {
+    const safe: IUIError = { code: error.code, message: error.message };
+    if (error.path !== undefined) {
+      safe.path = error.path;
+    }
+    return safe;
   }
 
   private emit(): void {
