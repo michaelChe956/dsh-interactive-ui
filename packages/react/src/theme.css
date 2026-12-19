@@ -1,0 +1,170 @@
+/*
+ * @iui/react 外壳样式。
+ *
+ * 颜色一律取主题变量；颜色字面量只出现在本文件的变量定义与 defaultTheme 里。
+ * 盒模型与排版只作用于 .iui-surface 子树，不改宿主页面。
+ */
+
+/* ---------- 外壳专用变量：主题未提供时取原型值 ---------- */
+.iui-surface {
+  --iui-scrim: rgba(20,28,48,.55);
+  --iui-panel-shadow: 0 24px 70px rgba(20,28,48,.3);
+  --iui-header-bg: linear-gradient(135deg,#f5f8ff,#eef3ff);
+  --iui-chip: #eef1f6;
+  --iui-overlay-z: 50;
+}
+
+/* ---------- 盒模型与基础排版 ---------- */
+.iui-surface,
+.iui-surface *,
+.iui-surface *::before,
+.iui-surface *::after {
+  box-sizing: border-box;
+}
+
+.iui-surface {
+  position: relative;
+  font-family: var(--iui-font);
+  font-size: var(--iui-font-size);
+  color: var(--ink);
+  background: var(--card);
+}
+
+.iui-surface :where(h1, h2, h3, h4, h5, h6, p, ul, ol, figure, blockquote) {
+  margin: 0;
+}
+
+.iui-surface :where(button, input, textarea) {
+  font: inherit;
+  color: inherit;
+}
+
+.iui-surface :where(button, a, input, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+/* ---------- 根容器 ---------- */
+.iui-surface--inline {
+  min-width: 0;
+}
+
+.iui-surface__body {
+  position: relative;
+}
+
+/* ---------- 只读摘要 ---------- */
+.iui-surface__summary {
+  padding: 12px 16px;
+}
+
+.iui-surface__summary-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.iui-surface__summary-title {
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.iui-surface__status {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 11px;
+  background: var(--bg);
+  color: var(--ink2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.iui-surface__summary-text {
+  margin-top: 4px;
+  color: var(--ink2);
+}
+
+/* ---------- 安全文本回退 ---------- */
+.iui-unknown {
+  color: var(--mut);
+  font-size: 12px;
+}
+
+/* ---------- 全屏：遮罩、面板、头部 ---------- */
+.iui-surface--fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: var(--iui-overlay-z);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 26px;
+  background: var(--iui-scrim);
+}
+
+.iui-surface__panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  max-width: 1560px;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: var(--iui-panel-shadow);
+  outline: none;
+}
+
+.iui-surface__panel > .iui-surface__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.iui-surface__header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--iui-header-bg);
+}
+
+.iui-surface__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.iui-surface__close {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: var(--iui-chip);
+  color: var(--ink2);
+  font-size: 16px;
+  cursor: pointer;
+}
+
+/* ---------- 读屏播报：视觉隐藏 ---------- */
+.iui-surface__live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}

@@ -1,0 +1,39 @@
+{
+  "name": "@iui/react",
+  "version": "0.1.0",
+  "description": "共享 React 目录：主题端口、渲染器登记与交互卡片外壳",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./theme.css": "./dist/theme.css"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && cp src/theme.css dist/theme.css",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.test.json"
+  },
+  "dependencies": {
+    "@iui/core": "workspace:*",
+    "@iui/protocol": "workspace:*",
+    "@jsonforms/core": "^3.9.0",
+    "@jsonforms/react": "^3.9.0"
+  },
+  "peerDependencies": {
+    "react": ">=18",
+    "react-dom": ">=18"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
