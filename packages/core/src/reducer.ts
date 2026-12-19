@@ -8,6 +8,39 @@ import type { Change } from '@iui/protocol';
 import { deepClone, readPointer, setPointer, valuesDiffer } from './catalog.js';
 
 /**
+ * 工作层归约的可观测统计。
+ *
+ * 整树重建、对外隔离副本与单值复制分别计数，便于断言「一次重算只建一份整树」。
+ */
+export interface WorkLayerStats {
+  /** 工作层整树重建次数。 */
+  workingTreeCopies: number;
+  /** 对外隔离副本次数。 */
+  isolatedCopies: number;
+  /** 单值复制次数。 */
+  valueCopies: number;
+}
+
+/** 工作层缓存：命中时不重建内部副本。 */
+export interface WorkingCache {
+  data: Record<string, unknown> | null;
+}
+
+/** 工作层折叠的输入。 */
+export interface WorkingLayerInput {
+  /** 已确认基线。 */
+  saved: Record<string, unknown>;
+  /** 在途批的实际变更。 */
+  ownerChanges?: readonly Change[];
+  /** 整卡还原预览的获准路径。 */
+  previewPaths?: readonly string[];
+  /** 待发队列。 */
+  queue?: readonly Change[];
+  /** 同卡初值。 */
+  initial: Record<string, unknown>;
+}
+
+/**
  * 把一批差量应用到数据；reset 回到初值，resetAll 回到整份初值。
  *
  * 入参不被修改：函数先取一份自有副本，再在这份副本上就地写入，
@@ -18,20 +51,108 @@ export function applyChanges(
   changes: readonly Change[],
   initial: Record<string, unknown>,
 ): Record<string, unknown> {
-  let result = deepClone(data);
+  return foldWorkingLayer({ saved: data, ownerChanges: changes, initial });
+}
+
+/**
+ * 折叠工作层：saved → owner.changes → queue。
+ *
+ * 只建一份可写整树，整卡预览与后队列在其上连续应用；对外隔离副本另行计数。
+ */
+export function foldWorkingLayer(
+  input: WorkingLayerInput,
+  stats?: WorkLayerStats,
+): Record<string, unknown> {
+  if (stats !== undefined) {
+    stats.workingTreeCopies += 1;
+  }
+  const work = deepClone(input.saved);
+  if (input.ownerChanges !== undefined && input.ownerChanges.length > 0) {
+    applyOnto(work, input.ownerChanges, input.initial, stats);
+  }
+  if (input.previewPaths !== undefined && input.previewPaths.length > 0) {
+    applyPreviewOnto(work, input.previewPaths, input.initial, stats);
+  }
+  if (input.queue !== undefined && input.queue.length > 0) {
+    applyOnto(work, input.queue, input.initial, stats);
+  }
+  return work;
+}
+
+/**
+ * 读工作层：缓存命中时不重建内部副本。
+ *
+ * 缓存的失效由调用方在状态变化时决定（把 `cache.data` 置空）。
+ */
+export function readWorkingLayer(
+  cache: WorkingCache,
+  input: WorkingLayerInput,
+  stats?: WorkLayerStats,
+): Record<string, unknown> {
+  if (cache.data === null) {
+    cache.data = foldWorkingLayer(input, stats);
+  }
+  return cache.data;
+}
+
+/** 对外隔离副本：与内部工作副本断开引用，单独计数。 */
+export function isolateWorkingCopy(
+  value: Record<string, unknown>,
+  stats?: WorkLayerStats,
+): Record<string, unknown> {
+  if (stats !== undefined) {
+    stats.isolatedCopies += 1;
+  }
+  return deepClone(value);
+}
+
+/** 在自有副本上就地应用一批差量。 */
+function applyOnto(
+  target: Record<string, unknown>,
+  changes: readonly Change[],
+  initial: Record<string, unknown>,
+  stats?: WorkLayerStats,
+): void {
   for (const change of changes) {
     if (change.op === 'resetAll') {
-      result = deepClone(initial);
+      const restored = deepClone(initial);
+      for (const key of Object.keys(target)) {
+        delete target[key];
+      }
+      for (const key of Object.keys(restored)) {
+        target[key] = restored[key];
+      }
       continue;
     }
     if (change.op === 'reset') {
       const initialValue = readPointer(initial, change.path);
-      setPointer(result, change.path, initialValue.found ? initialValue.value : null);
+      if (stats !== undefined) {
+        stats.valueCopies += 1;
+      }
+      setPointer(target, change.path, initialValue.found ? initialValue.value : null);
       continue;
     }
-    setPointer(result, change.path, change.value);
+    if (stats !== undefined) {
+      stats.valueCopies += 1;
+    }
+    setPointer(target, change.path, change.value);
   }
-  return result;
+}
+
+/** 在自有副本上就地应用整卡还原预览。 */
+function applyPreviewOnto(
+  target: Record<string, unknown>,
+  previewPaths: readonly string[],
+  initial: Record<string, unknown>,
+  stats?: WorkLayerStats,
+): void {
+  for (const path of previewPaths) {
+    const initialValue = readPointer(initial, path);
+    if (stats !== undefined) {
+      stats.valueCopies += 1;
+    }
+    setPointer(target, path, initialValue.found ? initialValue.value : null);
+  }
 }
 
 /**
@@ -44,12 +165,7 @@ export function applyResetAllPreview(
   initial: Record<string, unknown>,
   resettable: readonly string[],
 ): Record<string, unknown> {
-  const result = deepClone(data);
-  for (const path of resettable) {
-    const initialValue = readPointer(initial, path);
-    setPointer(result, path, initialValue.found ? initialValue.value : null);
-  }
-  return result;
+  return foldWorkingLayer({ saved: data, previewPaths: resettable, initial });
 }
 
 /** 同路径后写覆盖先写；reset 与 set 互相覆盖；resetAll 独占整批。 */

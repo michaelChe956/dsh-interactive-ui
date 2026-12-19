@@ -3,7 +3,13 @@
  *
  * 本模块没有任何模块级可变状态；每个函数只依赖入参。
  */
-import { DEFAULT_LIMITS, canonicalize, type Capabilities, type Limits } from '@iui/protocol';
+import {
+  DEFAULT_LIMITS,
+  canonicalize,
+  type Capabilities,
+  type IUIError,
+  type Limits,
+} from '@iui/protocol';
 
 /** 合并保存的默认节流窗口（毫秒）。 */
 export const DEFAULT_DEBOUNCE_MS = 500;
@@ -67,6 +73,220 @@ export function deepFreeze<T>(value: T): T {
   }
   Object.freeze(value);
   return value;
+}
+
+/**
+ * 不可信值的判定结果：不可表示时给出协议错误与目标路径。
+ *
+ * 错误码固定为 `INVALID_FIELD`，路径是调用方给出的目标地址。
+ */
+export type RepresentableValue =
+  | { ok: true; value: unknown }
+  | { ok: false; error: IUIError };
+
+/** 不可信值检查的规模上限：超过即判不可表示，避免无界遍历。 */
+const MAX_VALUE_NODES = 10_000;
+
+/** 遍历一帧：显式栈里的容器。 */
+interface ValueFrame {
+  value: object;
+  path: string;
+  /** 数组下标游标。 */
+  index: number;
+  /** 数组长度。 */
+  length: number;
+  /** 对象键队列。 */
+  keys: string[];
+  /** 对象键游标。 */
+  keyIndex: number;
+}
+
+/**
+ * 检查值能否按 JSON 形态表示。
+ *
+ * 只接受有限数、合法字符串、布尔、null、密集数组与普通对象；
+ * 循环引用、不可表示的数值、稀疏数组、孤立代理项与访问器属性都判不可表示。
+ * 遍历用显式栈，深结构不会栈溢出。
+ */
+export function checkRepresentable(value: unknown, path: string): RepresentableValue {
+  const detail = findUnrepresentable(value, path);
+  if (detail !== null) {
+    return {
+      ok: false,
+      error: { code: 'INVALID_FIELD', message: `不可表示的值：${detail}`, path },
+    };
+  }
+  return { ok: true, value };
+}
+
+/**
+ * 取一份与原件隔离的自有副本。
+ *
+ * 值不可表示时返回协议错误，不抛异常；合法值的副本不与原件共享任何引用。
+ */
+export function cloneRepresentable(value: unknown, path: string): RepresentableValue {
+  const checked = checkRepresentable(value, path);
+  if (!checked.ok) {
+    return checked;
+  }
+  return { ok: true, value: cloneJsonValue(value) };
+}
+
+/** 找出第一个不可表示的位置；没有则返回 null。 */
+function findUnrepresentable(root: unknown, rootPath: string): string | null {
+  const ancestors = new Set<object>();
+  const stack: ValueFrame[] = [];
+  let nodes = 0;
+
+  const push = (value: unknown, path: string): string | null => {
+    nodes += 1;
+    if (nodes > MAX_VALUE_NODES) {
+      return `${path}：值规模超过上限`;
+    }
+    if (value === null) {
+      return null;
+    }
+    const kind = typeof value;
+    if (kind === 'boolean') {
+      return null;
+    }
+    if (kind === 'number') {
+      return Number.isFinite(value as number) ? null : `${path}：不可表示的数值`;
+    }
+    if (kind === 'string') {
+      return (value as string).isWellFormed() ? null : `${path}：字符串含孤立代理项`;
+    }
+    if (kind !== 'object') {
+      return `${path}：不可表示的类型 ${kind}`;
+    }
+    const container = value as object;
+    if (ancestors.has(container)) {
+      return `${path}：循环引用`;
+    }
+    if (Array.isArray(container)) {
+      if (container.length > MAX_VALUE_NODES) {
+        return `${path}：数组长度超过上限`;
+      }
+      const indexes = Object.keys(container).filter((key) => /^(0|[1-9][0-9]*)$/.test(key));
+      if (indexes.length !== container.length) {
+        return `${path}：稀疏数组`;
+      }
+    } else if (!isPlainObject(container)) {
+      return `${path}：不可表示的对象类型`;
+    }
+    ancestors.add(container);
+    stack.push({
+      value: container,
+      path,
+      index: 0,
+      length: Array.isArray(container) ? container.length : 0,
+      keys: Array.isArray(container) ? [] : Object.keys(container),
+      keyIndex: 0,
+    });
+    return null;
+  };
+
+  const first = push(root, rootPath);
+  if (first !== null) {
+    return first;
+  }
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1] as ValueFrame;
+    if (Array.isArray(frame.value)) {
+      if (frame.index >= frame.length) {
+        ancestors.delete(frame.value);
+        stack.pop();
+        continue;
+      }
+      const index = frame.index;
+      frame.index += 1;
+      const failure = push(frame.value[index], `${frame.path}/${index}`);
+      if (failure !== null) {
+        return failure;
+      }
+      continue;
+    }
+    if (frame.keyIndex >= frame.keys.length) {
+      ancestors.delete(frame.value);
+      stack.pop();
+      continue;
+    }
+    const key = frame.keys[frame.keyIndex] as string;
+    frame.keyIndex += 1;
+    const descriptor = Object.getOwnPropertyDescriptor(frame.value, key);
+    if (descriptor === undefined || !('value' in descriptor)) {
+      // 访问器不执行，也不接受。
+      return `${frame.path}/${key}：不接受访问器属性`;
+    }
+    const failure = push(descriptor.value, `${frame.path}/${key}`);
+    if (failure !== null) {
+      return failure;
+    }
+  }
+  return null;
+}
+
+/** 按来源创建同形的空容器。 */
+function createContainer(source: object): Record<string, unknown> | unknown[] {
+  return Array.isArray(source) ? [] : {};
+}
+
+/** 迭代式深拷贝：保留自有数据键语义，与原件不共享引用。 */
+function cloneJsonValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  // 共享的子对象在副本里仍是同一个副本对象，不会被复制成多份。
+  const seen = new Map<object, Record<string, unknown> | unknown[]>();
+  const root = createContainer(value);
+  seen.set(value, root);
+  const stack: Array<{ target: Record<string, unknown> | unknown[]; source: object }> = [
+    { target: root, source: value },
+  ];
+  while (stack.length > 0) {
+    const frame = stack.pop() as {
+      target: Record<string, unknown> | unknown[];
+      source: object;
+    };
+    const source = frame.source;
+    if (Array.isArray(source)) {
+      for (let index = 0; index < source.length; index += 1) {
+        const item = source[index];
+        if (item !== null && typeof item === 'object') {
+          const existing = seen.get(item);
+          if (existing !== undefined) {
+            assignOwn(frame.target, String(index), existing);
+            continue;
+          }
+          const child = createContainer(item);
+          seen.set(item, child);
+          assignOwn(frame.target, String(index), child);
+          stack.push({ target: child, source: item });
+        } else {
+          assignOwn(frame.target, String(index), item);
+        }
+      }
+      continue;
+    }
+    for (const key of Object.keys(source)) {
+      const descriptor = Object.getOwnPropertyDescriptor(source, key);
+      const item = descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+      if (item !== null && typeof item === 'object') {
+        const existing = seen.get(item);
+        if (existing !== undefined) {
+          assignOwn(frame.target, key, existing);
+          continue;
+        }
+        const child = createContainer(item);
+        seen.set(item, child);
+        assignOwn(frame.target, key, child);
+        stack.push({ target: child, source: item });
+      } else {
+        assignOwn(frame.target, key, item);
+      }
+    }
+  }
+  return root;
 }
 
 /** 数组下标段：规范十进制，不接受前导零与负号。 */
