@@ -4,9 +4,11 @@
  * 内嵌与全屏两个视图共用同一份草稿状态：客户端只做本地结构、可编辑性与已知预算预检，
  * 每次保存的最终授权、保护、完整预算与原子落库由宿主负责。
  * 持久化、时间与调度都经注入的端口；这里不碰 DOM、网络与文件系统。
+ *
+ * 状态模型：一个逻辑批次（owner）在得到明确结论前一直占据写入位置，
+ * 每次物理请求有自己的票据与可结清的 Promise，计时器只对自己的队列生效。
  */
 import {
-  IUI_ERRORS,
   userWritablePaths,
   type Capabilities,
   type Change,
@@ -27,7 +29,6 @@ import {
   DEFAULT_DEBOUNCE_MS,
   RESET_ALL_TOKEN_TTL_MS,
   deepClone,
-  generateMutationId,
   randomHex,
   readPointer,
   valuesDiffer,
@@ -40,6 +41,13 @@ import {
   mergeChanges,
   touchedPaths,
 } from './reducer.js';
+import {
+  buildMutation,
+  classifySaveError,
+  createBatchOwner,
+  createDeferred,
+  type BatchOwner,
+} from './save-batch.js';
 import {
   batchError,
   candidateCheck,
@@ -103,24 +111,21 @@ export interface ConflictState {
 /** 冲突处理方式。 */
 export type ConflictChoice = 'reapply' | 'discard';
 
-/** 一批在途差量。 */
-interface InFlightBatch {
-  kind: 'batch' | 'resetAll';
-  baseRevision: number;
-  mutationId: string;
-  changes: Change[];
-  /** 全量还原发起时的旧差量：确认成功前不删除，失败时恢复。 */
-  pendingBefore: Change[];
-  outcome: 'pending' | 'unknown';
+/** 一次物理写：所属批次、唯一标识与可结清的等待凭据。 */
+interface AttemptHandle {
+  id: number;
+  owner: BatchOwner;
   promise: Promise<SaveResult>;
+  resolve: (result: SaveResult) => void;
 }
 
-/** 结果不明的错误码：批保持冻结，不自动重试。 */
-const UNKNOWN_OUTCOME_CODES: Record<string, true> = {
-  HOST_UNAVAILABLE: true,
-  TIMEOUT: true,
-  OUTCOME_UNKNOWN: true,
-};
+/** 一次保存调度：绑定自己的票据与当时的批次结论。 */
+interface SaveTimer {
+  token: number;
+  ownerId: number | null;
+  ownerOutcome: 'none' | 'pending' | 'unknown';
+  cancel: () => void;
+}
 
 function makeError(code: IUIErrorCode, message: string, path?: string): IUIError {
   const error: IUIError = { code, message };
@@ -153,29 +158,20 @@ function isTerminal(error: IUIError): boolean {
   return error.code === 'ACCESS_DENIED' || error.code === 'SURFACE_EXPIRED';
 }
 
-function isUnknownOutcome(error: IUIError): boolean {
-  if (UNKNOWN_OUTCOME_CODES[error.code] === true) {
-    return true;
-  }
-  return !(error.code in IUI_ERRORS);
-}
-
-/** 冲突错误里可能带宿主当前快照；带了就直接用，省一次回源。 */
+/** 冲突错误里可能带宿主当前快照；只认宿主明确约定的 `data.snapshot`。 */
 function snapshotFromError(error: IUIError): SurfaceSnapshot | null {
   const data = error.data;
-  if (data === undefined) {
+  if (data === undefined || typeof data !== 'object' || data === null) {
     return null;
   }
-  for (const key of ['snapshot', 'remote', 'current']) {
-    const value = data[key];
-    if (
-      typeof value === 'object' &&
-      value !== null &&
-      typeof (value as SurfaceSnapshot).surfaceId === 'string' &&
-      typeof (value as SurfaceSnapshot).revision === 'number'
-    ) {
-      return value as SurfaceSnapshot;
-    }
+  const value = (data as Record<string, unknown>).snapshot;
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as SurfaceSnapshot).surfaceId === 'string' &&
+    typeof (value as SurfaceSnapshot).revision === 'number'
+  ) {
+    return value as SurfaceSnapshot;
   }
   return null;
 }
@@ -197,7 +193,12 @@ export class SurfaceController {
   private view: View;
   private protectedBase: string[];
   private queue: Change[] = [];
-  private inFlightBatch: InFlightBatch | null = null;
+  /** 未结清的逻辑批次：同一时刻只有一个。 */
+  private owner: BatchOwner | null = null;
+  /** 当前物理写：每个 owner 最多一条活跃请求。 */
+  private attempt: AttemptHandle | null = null;
+  private ownerSeq = 0;
+  private attemptSeq = 0;
   private editGeneration = 0;
   private validation: ValidationState | null = null;
   private validationGeneration = 0;
@@ -207,7 +208,8 @@ export class SurfaceController {
   private compositionText: string | null = null;
   private readonly receipts = new Map<string, Receipt>();
   private revokedFlag = false;
-  private timer: (() => void) | null = null;
+  private timer: SaveTimer | null = null;
+  private timerSeq = 0;
   private unsubscribe: (() => void) | null = null;
   private readonly listeners = new Set<() => void>();
   private disposedFlag = false;
@@ -270,10 +272,10 @@ export class SurfaceController {
 
   /** 已发送、未结清的一批。 */
   get inFlight(): Change[] | null {
-    if (this.revokedFlag || this.inFlightBatch === null) {
+    if (this.revokedFlag || this.owner === null) {
       return null;
     }
-    return deepClone(this.inFlightBatch.changes);
+    return deepClone([...this.owner.changes]);
   }
 
   /** 有未获宿主确认的修改。 */
@@ -281,7 +283,7 @@ export class SurfaceController {
     if (this.revokedFlag) {
       return false;
     }
-    return this.queue.length > 0 || this.inFlightBatch !== null;
+    return this.queue.length > 0 || this.owner !== null;
   }
 
   /** 本地编辑代次，每次本地变化加一。 */
@@ -305,7 +307,7 @@ export class SurfaceController {
     if (this.unsaved) {
       return false;
     }
-    if (this.inFlightBatch !== null) {
+    if (this.owner !== null) {
       return false;
     }
     if (this.queue.length > 0) {
@@ -364,7 +366,7 @@ export class SurfaceController {
       saved: this.savedSnapshot,
       validationGeneration: this.validationGeneration,
       generation: this.editGeneration,
-      dirty: this.queue.length > 0 || this.inFlightBatch !== null,
+      dirty: this.queue.length > 0 || this.owner !== null,
       conflict: this.conflictState !== null,
       now: this.now(),
       currentRuleVersion: this.currentRuleVersion,
@@ -512,14 +514,9 @@ export class SurfaceController {
     }
     // 凭据一次性：后续任何拒绝都不再复用。
     this.resetTokens.delete(request.token);
-    if (this.inFlightBatch !== null) {
-      await this.inFlightBatch.promise;
-    }
-    if (this.disposedFlag) {
-      return { ok: false, error: makeError('HOST_UNAVAILABLE', '控制器已释放') };
-    }
-    if (this.revokedFlag) {
-      return { ok: false, error: this.lockedError() };
+    const waiting = await this.awaitOwnerSettled();
+    if (waiting !== null) {
+      return waiting;
     }
     if (this.savedSnapshot.revision !== request.revision || this.editGeneration !== request.generation) {
       return {
@@ -531,10 +528,7 @@ export class SurfaceController {
       return { ok: false, error: makeError('REVISION_CONFLICT', '存在未解决的冲突，不能全量还原') };
     }
     if (this.savedSnapshot.status !== 'open') {
-      return {
-        ok: false,
-        error: makeError('VALIDATION_BLOCKED', `卡片状态为 ${this.savedSnapshot.status}，不可编辑`),
-      };
+      return { ok: false, error: makeError('VALIDATION_BLOCKED', `卡片状态为 ${this.savedSnapshot.status}，不可编辑`) };
     }
     if (this.compositionPath !== null) {
       return { ok: false, error: makeError('VALIDATION_BLOCKED', '输入法组合尚未结束') };
@@ -542,20 +536,15 @@ export class SurfaceController {
     this.cancelTimer();
     const pendingBefore = [...this.queue];
     this.queue = [];
-    const batch: InFlightBatch = {
-      kind: 'resetAll',
-      baseRevision: this.savedSnapshot.revision,
-      mutationId: generateMutationId(),
-      changes: [{ op: 'resetAll' }],
+    const owner = createBatchOwner(
+      ++this.ownerSeq,
+      'resetAll',
+      this.savedSnapshot.revision,
+      [{ op: 'resetAll' }],
       pendingBefore,
-      outcome: 'pending',
-      promise: Promise.resolve({ ok: true }),
-    };
-    this.inFlightBatch = batch;
+    );
     this.invalidateCache();
-    batch.promise = this.performSave(batch);
-    this.emit();
-    return batch.promise;
+    return this.startAttempt(owner);
   }
 
   /** 开始输入法组合。 */
@@ -614,13 +603,18 @@ export class SurfaceController {
         error: makeError('ACCESS_DENIED', `卡片状态为 ${this.savedSnapshot.status}，不可保存`),
       };
     }
-    const existing = this.inFlightBatch;
-    if (existing !== null) {
-      if (existing.outcome === 'unknown') {
-        return this.resendFrozen(existing);
+    const owner = this.owner;
+    if (owner !== null) {
+      if (owner.outcome === 'unknown') {
+        return this.resendFrozen(owner);
       }
-      return existing.promise;
+      const attempt = this.attempt;
+      return attempt !== null
+        ? attempt.promise
+        : { ok: false, error: makeError('HOST_UNAVAILABLE', '在途批次没有可等待的结果') };
     }
+    // 显式 flush 接管本轮待发队列：作废该队列的遗留调度。
+    this.cancelTimer();
     return this.sendBatch();
   }
 
@@ -642,7 +636,7 @@ export class SurfaceController {
       this.emit();
       return;
     }
-    if (this.inFlightBatch !== null || this.queue.length > 0) {
+    if (this.owner !== null || this.queue.length > 0) {
       this.mergeReceipts(snapshot.receipts);
       this.enterConflict(snapshot);
       this.emit();
@@ -664,37 +658,38 @@ export class SurfaceController {
     if (conflict === null) {
       return { ok: false, error: makeError('VALIDATION_BLOCKED', '当前没有待解决的冲突') };
     }
+    const waiting = await this.awaitOwnerSettled();
+    if (waiting !== null) {
+      return waiting;
+    }
+    if (this.conflictState === null) {
+      // 冲突在等待中已经消失：不再执行原来的选择。
+      return { ok: true };
+    }
+    const remoteRevision = this.conflictState.remote?.revision ?? null;
+    if (remoteRevision !== (conflict.remote?.revision ?? null)) {
+      return {
+        ok: false,
+        error: makeError('REVISION_CONFLICT', '远端快照在等待中发生变化，请重新选择处理方式'),
+      };
+    }
     if (choice === 'discard') {
-      this.queue = [];
-      this.inFlightBatch = null;
-      this.conflictState = null;
-      if (conflict.remote !== null) {
-        this.adoptSnapshot(conflict.remote);
+      const remote = this.conflictState.remote;
+      if (remote === null) {
+        return {
+          ok: false,
+          error: makeError('REVISION_CONFLICT', '缺少远端快照，不能舍弃本地修改'),
+        };
       }
+      this.queue = [];
+      this.conflictState = null;
       this.editGeneration += 1;
+      this.adoptSnapshot(remote);
       this.invalidateCache();
       this.emit();
       return { ok: true };
     }
-    if (this.inFlightBatch !== null) {
-      if (this.inFlightBatch.outcome === 'unknown') {
-        return {
-          ok: false,
-          error: makeError('OUTCOME_UNKNOWN', '存在结果不明的在途批次，不能重新应用'),
-        };
-      }
-      await this.inFlightBatch.promise;
-      if (this.disposedFlag) {
-        return { ok: false, error: makeError('HOST_UNAVAILABLE', '控制器已释放') };
-      }
-      if (this.revokedFlag) {
-        return { ok: false, error: this.lockedError() };
-      }
-      if (this.conflictState === null) {
-        return { ok: true };
-      }
-    }
-    const remote = this.conflictState?.remote ?? null;
+    const remote = this.conflictState.remote;
     if (remote === null) {
       return { ok: false, error: makeError('REVISION_CONFLICT', '缺少远端快照，不能重新应用') };
     }
@@ -798,15 +793,55 @@ export class SurfaceController {
     return makeError('ACCESS_DENIED', `卡片状态为 ${this.savedSnapshot.status}，只读`);
   }
 
+  /**
+   * 等待当前批次结清；返回非空表示不能继续。
+   *
+   * 等待之后重新读当前状态：批次仍未结清就返回结果不明，
+   * 绝不因为等待前的判断就另起一笔写。
+   */
+  private async awaitOwnerSettled(): Promise<SaveResult | null> {
+    const owner = this.owner;
+    if (owner === null) {
+      return null;
+    }
+    if (owner.outcome === 'unknown') {
+      return {
+        ok: false,
+        error: makeError('OUTCOME_UNKNOWN', '存在结果不明的在途批次，不能开始新的写入'),
+      };
+    }
+    const attempt = this.attempt;
+    if (attempt !== null) {
+      await attempt.promise;
+    }
+    if (this.disposedFlag) {
+      return { ok: false, error: makeError('HOST_UNAVAILABLE', '控制器已释放') };
+    }
+    if (this.revokedFlag) {
+      return { ok: false, error: this.lockedError() };
+    }
+    if (this.owner !== null) {
+      return {
+        ok: false,
+        error: makeError('OUTCOME_UNKNOWN', '在途批次未结清，不能开始新的写入'),
+      };
+    }
+    return null;
+  }
+
   /** 工作数据：已保存值叠加在途批与待发队列。 */
   private workingData(): Record<string, unknown> {
     if (this.workingCache !== null) {
       return this.workingCache;
     }
     let data = deepClone(this.savedSnapshot.data);
-    const batch = this.inFlightBatch;
-    if (batch !== null) {
-      data = applyChanges(data, batch.kind === 'batch' ? batch.changes : batch.pendingBefore, this.initial);
+    const owner = this.owner;
+    if (owner !== null) {
+      data = applyChanges(
+        data,
+        owner.kind === 'batch' ? owner.changes : owner.pendingBefore,
+        this.initial,
+      );
     }
     data = applyChanges(data, this.queue, this.initial);
     this.workingCache = data;
@@ -841,13 +876,16 @@ export class SurfaceController {
   /** 待发差量触及的路径。 */
   private pendingPaths(): string[] {
     const paths: string[] = [];
-    const batch = this.inFlightBatch;
-    if (batch !== null) {
-      paths.push(...touchedPaths(batch.kind === 'batch' ? batch.changes : batch.pendingBefore));
+    const owner = this.owner;
+    if (owner !== null) {
+      paths.push(
+        ...touchedPaths(owner.kind === 'batch' ? owner.changes : owner.pendingBefore),
+      );
     }
     paths.push(...touchedPaths(this.queue));
     const hasResetAll =
-      (batch !== null && batch.kind === 'resetAll') || this.queue.some((c) => c.op === 'resetAll');
+      (owner !== null && owner.kind === 'resetAll') ||
+      this.queue.some((change) => change.op === 'resetAll');
     if (hasResetAll) {
       for (const path of this.writablePaths()) {
         paths.push(path);
@@ -861,89 +899,172 @@ export class SurfaceController {
 
   /** 折叠后的人工保护路径。 */
   private protectedPaths(): string[] {
-    const batch = this.inFlightBatch;
-    const changes = batch === null ? [] : batch.kind === 'batch' ? batch.changes : batch.pendingBefore;
+    const owner = this.owner;
+    const changes =
+      owner === null ? [] : owner.kind === 'batch' ? owner.changes : owner.pendingBefore;
     return foldProtected(this.protectedBase, [...changes, ...this.queue]);
   }
 
-  /** 合并保存调度。 */
+  /** 合并保存调度：绑定票据、当时的批次结论与队列。 */
   private scheduleSave(): void {
     if (this.disposedFlag || this.revokedFlag) {
       return;
     }
     this.cancelTimer();
-    this.timer = this.schedule(() => {
-      this.timer = null;
-      void this.sendBatch().catch(() => undefined);
+    const owner = this.owner;
+    const ticket: SaveTimer = {
+      token: ++this.timerSeq,
+      ownerId: owner === null ? null : owner.id,
+      ownerOutcome: owner === null ? 'none' : owner.outcome,
+      cancel: () => undefined,
+    };
+    ticket.cancel = this.schedule(() => {
+      void this.onTimer(ticket);
     }, this.debounceMs);
+    this.timer = ticket;
+  }
+
+  /** 队列已有计时就不重排：计时只对自己的队列生效。 */
+  private ensureScheduled(): void {
+    if (this.queue.length === 0) {
+      return;
+    }
+    if (this.timer !== null) {
+      return;
+    }
+    this.scheduleSave();
   }
 
   private cancelTimer(): void {
     if (this.timer !== null) {
-      this.timer();
+      this.timer.cancel();
       this.timer = null;
     }
   }
 
-  /** 发送一批待发差量。 */
-  private async sendBatch(): Promise<SaveResult> {
+  /** 计时到点：先核验自己的票据，再按当前状态决定发批还是核对原包。 */
+  private async onTimer(ticket: SaveTimer): Promise<void> {
+    if (this.timer === null || this.timer.token !== ticket.token) {
+      // 过期计时器：不能清新计时器，也不能发起副作用。
+      return;
+    }
+    this.timer = null;
     if (this.disposedFlag || this.revokedFlag) {
-      return { ok: false, error: this.lockedError() };
+      return;
     }
     if (this.conflictState !== null) {
-      return { ok: false, error: makeError('REVISION_CONFLICT', '存在未解决的冲突，不能保存') };
+      return;
+    }
+    const owner = this.owner;
+    if (owner !== null) {
+      if (owner.outcome === 'pending') {
+        // 物理写在进行：只记后批待处理，不另开写。
+        return;
+      }
+      if (owner.outcome === 'unknown') {
+        if (ticket.ownerId !== owner.id || ticket.ownerOutcome !== 'unknown') {
+          // 进入结果不明之前排的计时不是新的核对授权。
+          return;
+        }
+        await this.resendFrozen(owner);
+      }
+      return;
+    }
+    await this.sendBatch();
+  }
+
+  /** 发送一批待发差量。 */
+  private sendBatch(): Promise<SaveResult> {
+    if (this.disposedFlag || this.revokedFlag) {
+      return Promise.resolve({ ok: false, error: this.lockedError() });
+    }
+    if (this.conflictState !== null) {
+      return Promise.resolve({
+        ok: false,
+        error: makeError('REVISION_CONFLICT', '存在未解决的冲突，不能保存'),
+      });
     }
     if (this.savedSnapshot.status !== 'open') {
-      return {
+      return Promise.resolve({
         ok: false,
         error: makeError('ACCESS_DENIED', `卡片状态为 ${this.savedSnapshot.status}，不可保存`),
-      };
+      });
     }
-    const existing = this.inFlightBatch;
+    const existing = this.owner;
     if (existing !== null) {
       if (existing.outcome === 'unknown') {
         return this.resendFrozen(existing);
       }
-      return existing.promise;
+      const attempt = this.attempt;
+      return attempt !== null
+        ? attempt.promise
+        : Promise.resolve({
+            ok: false,
+            error: makeError('HOST_UNAVAILABLE', '在途批次没有可等待的结果'),
+          });
     }
     const changes = [...this.queue];
     if (changes.length === 0) {
-      return { ok: true };
+      return Promise.resolve({ ok: true });
     }
     const issue = batchError(changes, this.savedSnapshot);
     if (issue !== null) {
-      return { ok: false, error: issue };
+      return Promise.resolve({ ok: false, error: issue });
     }
     if (this.capabilities !== undefined) {
       const checked = candidateCheck(this.buildCandidate(changes), this.capabilities);
       if (!checked.ok) {
-        return { ok: false, error: checked.error };
+        return Promise.resolve({ ok: false, error: checked.error });
       }
       this.view = checked.value.view;
       this.protectedBase = [...(checked.value.protected ?? [])];
     }
-    const batch: InFlightBatch = {
-      kind: 'batch',
-      baseRevision: this.savedSnapshot.revision,
-      mutationId: generateMutationId(),
+    const owner = createBatchOwner(
+      ++this.ownerSeq,
+      'batch',
+      this.savedSnapshot.revision,
       changes,
-      pendingBefore: [],
-      outcome: 'pending',
-      promise: Promise.resolve({ ok: true }),
-    };
-    this.inFlightBatch = batch;
+      [],
+    );
     this.queue = [];
     this.invalidateCache();
-    this.emit();
-    batch.promise = this.performSave(batch);
-    return batch.promise;
+    return this.startAttempt(owner);
   }
 
-  /** 结果不明的批次用原编号与原请求体重发。 */
-  private resendFrozen(batch: InFlightBatch): Promise<SaveResult> {
-    batch.outcome = 'pending';
-    batch.promise = this.performSave(batch);
-    return batch.promise;
+  /**
+   * 发起一次物理写。
+   *
+   * 先安装 owner 与可结清的 Promise，再发布在途状态；发布返回后复查身份与存活，
+   * 才跨过端口调用边界。订阅回调里重入 flush 只加入同一次等待。
+   */
+  private startAttempt(owner: BatchOwner): Promise<SaveResult> {
+    const deferred = createDeferred<SaveResult>();
+    const attempt: AttemptHandle = {
+      id: ++this.attemptSeq,
+      owner,
+      promise: deferred.promise,
+      resolve: deferred.resolve,
+    };
+    this.owner = owner;
+    this.attempt = attempt;
+    this.invalidateCache();
+    this.emit();
+    if (this.disposedFlag || this.revokedFlag || this.attempt !== attempt) {
+      const failure: SaveResult = {
+        ok: false,
+        error: makeError('HOST_UNAVAILABLE', '控制器已释放或已撤权'),
+      };
+      deferred.resolve(failure);
+      return deferred.promise;
+    }
+    void this.performSave(attempt);
+    return deferred.promise;
+  }
+
+  /** 结果不明的批次用原编号与原请求体核对，不换号、不混入新编辑。 */
+  private resendFrozen(owner: BatchOwner): Promise<SaveResult> {
+    owner.outcome = 'pending';
+    return this.startAttempt(owner);
   }
 
   /** 组装候选快照：应用差量后的完整视图。 */
@@ -960,32 +1081,33 @@ export class SurfaceController {
   }
 
   /** 调用宿主保存。 */
-  private async performSave(batch: InFlightBatch): Promise<SaveResult> {
-    const mutation: Mutation = {
-      baseRevision: batch.baseRevision,
-      mutationId: batch.mutationId,
-      changes: deepClone(batch.changes),
-    };
+  private async performSave(attempt: AttemptHandle): Promise<void> {
+    const mutation: Mutation = buildMutation(attempt.owner);
     let snapshot: SurfaceSnapshot;
     try {
       snapshot = await this.port.save(this.surfaceId, mutation);
     } catch (cause) {
-      return this.handleSaveFailure(batch, toIUIError(cause));
+      attempt.resolve(await this.handleSaveFailure(attempt, toIUIError(cause)));
+      return;
     }
-    if (this.disposedFlag || this.revokedFlag) {
-      return { ok: false, error: makeError('HOST_UNAVAILABLE', '控制器已释放或已撤权') };
-    }
-    return this.handleSaveSuccess(batch, snapshot);
+    attempt.resolve(await this.handleSaveSuccess(attempt, snapshot));
   }
 
   /** 保存成功：只结清本批，其余队列按新基线复核。 */
-  private handleSaveSuccess(batch: InFlightBatch, snapshot: SurfaceSnapshot): SaveResult {
-    if (this.inFlightBatch === batch) {
-      this.inFlightBatch = null;
-    }
+  private async handleSaveSuccess(
+    attempt: AttemptHandle,
+    snapshot: SurfaceSnapshot,
+  ): Promise<SaveResult> {
+    const owner = attempt.owner;
     if (snapshot.surfaceId !== this.surfaceId) {
-      return { ok: false, error: makeError('HOST_UNAVAILABLE', '宿主返回了其他卡片的快照') };
+      // 错卡不是本卡的确认：保留原编号与请求，结果不明。
+      return this.freezeUnknown(owner, makeError('HOST_UNAVAILABLE', '宿主返回了其他卡片的快照'));
     }
+    if (this.owner !== owner || this.attempt !== attempt) {
+      // 过时的尝试不能结清当前批次。
+      return { ok: false, error: makeError('HOST_UNAVAILABLE', '本次保存已不是当前在途批次') };
+    }
+    this.clearOwner(owner);
     if (snapshot.revision < this.knownRevision) {
       // 晚到的旧版本回执：只结清本批，不改已保存值、不清冲突，随后重新拉取。
       this.invalidateCache();
@@ -994,7 +1116,7 @@ export class SurfaceController {
       return { ok: true };
     }
     this.adoptSnapshot(snapshot);
-    if (batch.kind === 'resetAll') {
+    if (owner.kind === 'resetAll') {
       this.editGeneration += 1;
     }
     this.conflictState = null;
@@ -1007,45 +1129,71 @@ export class SurfaceController {
         this.emit();
         return { ok: false, error: issue };
       }
-      this.scheduleSave();
+      this.ensureScheduled();
     }
     this.emit();
     return { ok: true };
   }
 
   /** 保存失败：按错误性质结清、冻结或恢复差量。 */
-  private async handleSaveFailure(batch: InFlightBatch, error: IUIError): Promise<SaveResult> {
+  private async handleSaveFailure(
+    attempt: AttemptHandle,
+    error: IUIError,
+  ): Promise<SaveResult> {
+    const owner = attempt.owner;
     if (this.disposedFlag) {
       return { ok: false, error };
     }
-    if (isTerminal(error)) {
+    if (this.owner !== owner || this.attempt !== attempt) {
+      // 过时的尝试：不清批次、不恢复差量、不发请求。
+      return { ok: false, error };
+    }
+    const outcome = classifySaveError(error);
+    if (outcome === 'terminal') {
       this.revoke();
       return { ok: false, error };
     }
-    if (error.code === 'REVISION_CONFLICT') {
-      if (this.inFlightBatch === batch) {
-        this.inFlightBatch = null;
-      }
-      const restore = batch.kind === 'resetAll' ? batch.pendingBefore : batch.changes;
+    if (outcome === 'conflict') {
+      // 同一同步转换内结清本批、恢复差量、作废写调度并锁上冲突。
+      this.clearOwner(owner);
+      const restore = owner.kind === 'resetAll' ? owner.pendingBefore : owner.changes;
       this.queue = mergeChangeList(this.queue, restore);
+      this.cancelTimer();
       this.invalidateCache();
-      await this.loadRemoteForConflict(error);
+      this.enterConflict(null);
+      this.emit();
+      void this.loadRemoteForConflict(error);
       return { ok: false, error };
     }
-    if (isUnknownOutcome(error)) {
+    if (outcome === 'unknown') {
       // 结果不明：该批保持冻结，不自动重试，也不换编号。
-      batch.outcome = 'unknown';
+      owner.outcome = 'unknown';
       this.emit();
       return { ok: false, error };
     }
-    if (this.inFlightBatch === batch) {
-      this.inFlightBatch = null;
-    }
-    const restore = batch.kind === 'resetAll' ? batch.pendingBefore : batch.changes;
+    // 明确拒绝：结清本批，恢复差量，后队列叠在其上。
+    this.clearOwner(owner);
+    const restore = owner.kind === 'resetAll' ? owner.pendingBefore : owner.changes;
     this.queue = mergeChangeList(this.queue, restore);
     this.invalidateCache();
     this.emit();
     return { ok: false, error };
+  }
+
+  /** 把批次冻结为结果不明：保留原编号与请求，不清 owner。 */
+  private freezeUnknown(owner: BatchOwner, error: IUIError): SaveResult {
+    if (this.owner === owner) {
+      owner.outcome = 'unknown';
+      this.emit();
+    }
+    return { ok: false, error };
+  }
+
+  private clearOwner(owner: BatchOwner): void {
+    if (this.owner === owner) {
+      this.owner = null;
+      this.attempt = null;
+    }
   }
 
   /** 冲突时取宿主当前快照：错误里带了就用，否则回源拉取。 */
@@ -1066,31 +1214,32 @@ export class SurfaceController {
     if (this.disposedFlag || this.revokedFlag) {
       return;
     }
-    if (remote === null) {
-      this.enterConflict(null);
-      this.emit();
-      return;
-    }
-    if (remote.surfaceId !== this.surfaceId) {
-      this.enterConflict(null);
-      this.emit();
+    if (remote === null || remote.surfaceId !== this.surfaceId) {
+      // 拉取失败：保持锁定，不把已有的远端盖成空。
       return;
     }
     this.enterConflict(remote);
     this.emit();
-    void error;
   }
 
   /** 进入冲突：保留全部本地工作值。 */
   private enterConflict(remote: SurfaceSnapshot | null): void {
     const local = this.workingData();
-    const paths =
-      remote === null
-        ? []
-        : diffPaths(local, remote.data, this.pendingPaths());
-    this.conflictState = { remote, paths, errors: [] };
-    if (remote !== null) {
-      this.knownRevision = Math.max(this.knownRevision, remote.revision);
+    const previous = this.conflictState?.remote ?? null;
+    const kept =
+      previous !== null && (remote === null || previous.revision > remote.revision)
+        ? previous
+        : remote;
+    this.conflictState = {
+      remote: kept,
+      paths:
+        kept === null
+          ? []
+          : diffPaths(local, kept.data, this.pendingPaths()),
+      errors: this.conflictState?.errors ?? [],
+    };
+    if (kept !== null) {
+      this.knownRevision = Math.max(this.knownRevision, kept.revision);
     }
   }
 
@@ -1113,7 +1262,7 @@ export class SurfaceController {
     }
     if (
       requireClean &&
-      (this.queue.length > 0 || this.inFlightBatch !== null || this.conflictState !== null)
+      (this.queue.length > 0 || this.owner !== null || this.conflictState !== null)
     ) {
       return;
     }
@@ -1246,7 +1395,8 @@ export class SurfaceController {
     this.view = safe.view;
     this.protectedBase = [];
     this.queue = [];
-    this.inFlightBatch = null;
+    this.owner = null;
+    this.attempt = null;
     this.validation = null;
     this.validationGeneration = this.editGeneration;
     this.receipts.clear();
@@ -1263,6 +1413,9 @@ export class SurfaceController {
 
   private emit(): void {
     for (const listener of [...this.listeners]) {
+      if (this.disposedFlag) {
+        return;
+      }
       listener();
     }
   }

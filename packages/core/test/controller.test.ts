@@ -22,7 +22,7 @@ import type {
   SurfaceSnapshot,
 } from '@iui/protocol';
 
-import { SurfaceController, type ControllerOptions } from '../src/index.js';
+import { SurfaceController, type ControllerOptions, type SaveResult } from '../src/index.js';
 
 const CAPS: Capabilities = {
   protocolMajors: ['1'],
@@ -144,6 +144,9 @@ class FakeHost implements HostPort {
   readonly saveCalls: Mutation[] = [];
   readonly loadCalls: SurfaceId[] = [];
   readonly operationCalls: string[] = [];
+  /** 同时在途的物理写数量与历史峰值：用来断言同一时刻只有一笔写。 */
+  activeSaves = 0;
+  maxConcurrentSaves = 0;
   snapshot: SurfaceSnapshot;
   manualSave = false;
   saveHandler: ((mutation: Mutation) => Promise<SurfaceSnapshot>) | null = null;
@@ -163,15 +166,21 @@ class FakeHost implements HostPort {
   async save(id: SurfaceId, mutation: Mutation): Promise<SurfaceSnapshot> {
     // 每次调用立即记录独立深副本：端口之后改收到的对象不会改掉记录。
     this.saveCalls.push(deepCopy(mutation));
-    if (this.saveHandler !== null) {
-      return this.saveHandler(mutation);
+    this.activeSaves += 1;
+    this.maxConcurrentSaves = Math.max(this.maxConcurrentSaves, this.activeSaves);
+    try {
+      if (this.saveHandler !== null) {
+        return await this.saveHandler(mutation);
+      }
+      if (this.manualSave) {
+        const { promise, resolve, reject } = Promise.withResolvers<SurfaceSnapshot>();
+        this.manualSaves.push({ mutation, resolve, reject });
+        return await promise;
+      }
+      return this.apply(mutation);
+    } finally {
+      this.activeSaves -= 1;
     }
-    if (this.manualSave) {
-      const { promise, resolve, reject } = Promise.withResolvers<SurfaceSnapshot>();
-      this.manualSaves.push({ mutation, resolve, reject });
-      return promise;
-    }
-    return this.apply(mutation);
   }
 
   async load(id: SurfaceId): Promise<SurfaceSnapshot> {
@@ -1252,6 +1261,232 @@ describe('草稿控制器', () => {
     expect(reapply.error?.code).toBe('OUTCOME_UNKNOWN');
     expect(host.saveCalls).toHaveLength(before);
     expect(controller.conflict).not.toBeNull();
+  });
+
+  it('1-计时归属：显式保存超时后不自动重发，新编辑才触发原包核对', async () => {
+    const { controller, host, clock } = setup();
+    host.manualSave = true;
+
+    controller.edit('/note', '甲');
+    const flushing = controller.flush();
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+
+    host.rejectSave(0, { code: 'TIMEOUT', message: '结果不明' });
+    await flushing;
+    expect(controller.unsaved).toBe(true);
+    expect(controller.inFlight).not.toBeNull();
+
+    // 显式接管后遗留的调度被消费：推进很久也不会再发一笔。
+    clock.advance(2000);
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+
+    // 新编辑之后才允许按原包核对。
+    controller.edit('/count', 2);
+    clock.advance(499);
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+    clock.advance(1);
+    await settle();
+    expect(host.saveCalls).toHaveLength(2);
+    expect(host.saveCalls[1]?.mutationId).toBe(host.saveCalls[0]?.mutationId);
+    expect(host.saveCalls[1]?.baseRevision).toBe(host.saveCalls[0]?.baseRevision);
+    expect(host.saveCalls[1]?.changes).toEqual(host.saveCalls[0]?.changes);
+  });
+
+  it('2-唯一未结批：确认全量时普通写超时，不另起新批也不丢差量', async () => {
+    const { controller, host } = setup();
+    host.manualSave = true;
+
+    controller.edit('/note', '甲');
+    const flushing = controller.flush();
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+
+    const request = controller.requestResetAll();
+    const confirming = controller.confirmResetAll(request);
+    await settle();
+    // 确认在等待普通写，还没有第二笔物理写。
+    expect(host.saveCalls).toHaveLength(1);
+
+    host.rejectSave(0, { code: 'TIMEOUT', message: '结果不明' });
+    await flushing;
+    const result = await confirming;
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('OUTCOME_UNKNOWN');
+    expect(host.saveCalls).toHaveLength(1);
+    expect(host.maxConcurrentSaves).toBe(1);
+    expect(controller.inFlight).not.toBeNull();
+    expect(controller.data.note).toBe('甲');
+  });
+
+  it('2-唯一未结批：冲突处置等待中的在途批次超时后不重放也不丢弃', async () => {
+    const { controller, host } = setup();
+    host.manualSave = true;
+
+    controller.edit('/note', '甲');
+    const flushing = controller.flush();
+    await settle();
+
+    // 在途期间收到更高版本的远端：进入冲突。
+    controller.applyRemote(
+      snapshotWith({ revision: 9, data: { ...initialData(), note: '远端值' } }),
+    );
+    expect(controller.conflict).not.toBeNull();
+
+    const resolving = controller.resolveConflict('reapply');
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+    host.rejectSave(0, { code: 'TIMEOUT', message: '结果不明' });
+    await flushing;
+    const result = await resolving;
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('OUTCOME_UNKNOWN');
+    expect(host.saveCalls).toHaveLength(1);
+    expect(host.maxConcurrentSaves).toBe(1);
+    expect(controller.inFlight).not.toBeNull();
+    expect(controller.conflict).not.toBeNull();
+    expect(controller.data.note).toBe('甲');
+  });
+
+  it('2-唯一未结批：冲突处置等待中的在途批次超时后不丢弃本地差量', async () => {
+    const { controller, host } = setup();
+    host.manualSave = true;
+
+    controller.edit('/note', '甲');
+    const flushing = controller.flush();
+    await settle();
+    controller.applyRemote(
+      snapshotWith({ revision: 9, data: { ...initialData(), note: '远端值' } }),
+    );
+
+    const resolving = controller.resolveConflict('discard');
+    await settle();
+    host.rejectSave(0, { code: 'TIMEOUT', message: '结果不明' });
+    await flushing;
+    const result = await resolving;
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('OUTCOME_UNKNOWN');
+    expect(host.saveCalls).toHaveLength(1);
+    expect(controller.inFlight).not.toBeNull();
+    expect(controller.conflict).not.toBeNull();
+    expect(controller.data.note).toBe('甲');
+  });
+
+  it('6-错卡响应：不是本卡的确认，保留原批并按原包核对', async () => {
+    const { controller, host } = setup();
+    host.manualSave = true;
+
+    controller.edit('/note', '甲');
+    const flushing = controller.flush();
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+
+    host.releaseSave(
+      0,
+      snapshotWith({
+        surfaceId: 'sf_other',
+        revision: 8,
+        data: { ...initialData(), note: '别卡值' },
+      }),
+    );
+    const result = await flushing;
+    expect(result.ok).toBe(false);
+    expect(controller.snapshot.revision).toBe(7);
+    expect(controller.data.note).toBe('甲');
+    expect(controller.unsaved).toBe(true);
+    expect(controller.inFlight).not.toBeNull();
+
+    // 下一次显式核对用完整且相同的 Mutation。
+    void controller.flush();
+    await settle();
+    expect(host.saveCalls).toHaveLength(2);
+    expect(host.saveCalls[1]?.mutationId).toBe(host.saveCalls[0]?.mutationId);
+    expect(host.saveCalls[1]?.baseRevision).toBe(host.saveCalls[0]?.baseRevision);
+    expect(host.saveCalls[1]?.changes).toEqual(host.saveCalls[0]?.changes);
+  });
+
+  it('15-重入：在途通知里再 flush 只加入同一次等待', async () => {
+    const { controller, host } = setup();
+    host.manualSave = true;
+    let reentered: Promise<SaveResult> | null = null;
+    let seen = false;
+    controller.subscribe(() => {
+      if (seen || controller.inFlight === null) {
+        return;
+      }
+      seen = true;
+      reentered = controller.flush();
+    });
+
+    controller.edit('/note', '甲');
+    const first = controller.flush();
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+    const second = reentered as Promise<SaveResult> | null;
+    expect(second).not.toBeNull();
+
+    let firstDone = false;
+    let secondDone = false;
+    void first.then(() => {
+      firstDone = true;
+    });
+    void (second as Promise<SaveResult>).then(() => {
+      secondDone = true;
+    });
+    await settle();
+    expect(firstDone).toBe(false);
+    expect(secondDone).toBe(false);
+
+    // 明确拒绝之后，两个等待看到同一个失败，且只有一笔物理写。
+    host.rejectSave(0, { code: 'INVALID_FIELD', message: '不合法' });
+    const results = await Promise.all([first, second as Promise<SaveResult>]);
+    expect(results[0].ok).toBe(false);
+    expect(results[1].ok).toBe(false);
+    expect(results[1].error?.code).toBe('INVALID_FIELD');
+    expect(host.saveCalls).toHaveLength(1);
+  });
+
+  it('15-重入：在途通知里释放控制器则不发出物理写', async () => {
+    const { controller, host } = setup();
+    host.manualSave = true;
+    controller.subscribe(() => {
+      if (controller.inFlight !== null) {
+        controller.dispose();
+      }
+    });
+
+    controller.edit('/note', '甲');
+    const result = await controller.flush();
+    expect(result.ok).toBe(false);
+    expect(host.saveCalls).toHaveLength(0);
+  });
+
+  it('12-错误分类：继承属性名不是协议拒绝，未知码保留原包可核对', async () => {
+    for (const code of ['constructor', 'toString', '不存在的码']) {
+      const local = setup();
+      local.host.saveHandler = async () => {
+        throw { code, message: '未知错误' };
+      };
+      local.controller.edit('/note', '甲');
+      const result = await local.controller.flush();
+      expect(result.ok).toBe(false);
+      expect(local.controller.inFlight).not.toBeNull();
+      expect(local.controller.unsaved).toBe(true);
+      expect(local.controller.revoked).toBe(false);
+    }
+
+    // 对照：明确拒绝的差量回到队列，批次结清。
+    const rejected = setup();
+    rejected.host.saveHandler = async () => {
+      throw { code: 'INVALID_FIELD', message: '不合法' };
+    };
+    rejected.controller.edit('/note', '甲');
+    await rejected.controller.flush();
+    expect(rejected.controller.pending).toEqual([{ op: 'set', path: '/note', value: '甲' }]);
+    expect(rejected.controller.inFlight).toBeNull();
+    expect(rejected.controller.revoked).toBe(false);
   });
 
   it('7-值所有权：入队值与公开 getter 不共享可变引用', () => {
