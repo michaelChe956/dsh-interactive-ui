@@ -1,0 +1,1254 @@
+/**
+ * P02 草稿控制器的行为用例。
+ *
+ * 覆盖简报第 14 节的 18 组行为：合并保存、结果不明、并发冲突、远端快照、单项与全量还原、
+ * 失焦、计数与保护、输入法组合、预检新鲜度、只读状态、隔离与不可变、保护冲突、终止、
+ * 宿主事件、可编辑性、类型两态与合批复核、宿主能力。
+ *
+ * 端口、时钟与调度器都是注入的内存替身，测试不碰网络、文件与真实时间。
+ */
+import { describe, expect, it } from 'vitest';
+import type {
+  Capabilities,
+  Change,
+  Confirmation,
+  DispatchIntent,
+  FileRef,
+  HostEvent,
+  HostPort,
+  Mutation,
+  Receipt,
+  SurfaceId,
+  SurfaceSnapshot,
+} from '@iui/protocol';
+
+import { SurfaceController, type ControllerOptions } from '../src/index.js';
+
+const CAPS: Capabilities = {
+  protocolMajors: ['1'],
+  catalogVersions: ['base/1'],
+  components: [
+    'Stack', 'Grid', 'Group', 'Tabs', 'Divider', 'Text', 'Badge', 'Alert', 'Metric',
+    'Table', 'Chart', 'Choice', 'TextInput', 'NumberInput', 'DateInput', 'Form',
+    'FileList', 'FileUpload', 'Issues', 'ActionBar', 'Button', 'Receipt',
+  ],
+  layouts: ['inline', 'fullscreen'],
+  actions: ['analyze'],
+};
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value === 'object' && value !== null) {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function deepCopy<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** 同卡获准的不可变初值。 */
+function initialData(): Record<string, unknown> {
+  return {
+    form: { qty: 1, amount: 10, note: '初始备注' },
+    note: '原始备注',
+    count: 1,
+    period: null,
+    locked: '锁定',
+    rows: { r1: { amount: 5 } },
+  };
+}
+
+function baseSnapshot(): SurfaceSnapshot {
+  return {
+    protocol: 'iui/1.0',
+    catalog: 'base/1',
+    surfaceId: 'sf_1',
+    revision: 7,
+    status: 'open',
+    title: '填单',
+    summary: '摘要',
+    view: {
+      modes: ['inline', 'fullscreen'],
+      root: 'main',
+      components: [
+        { id: 'main', type: 'Stack', children: ['form', 'note', 'count', 'period', 'locked', 'rows', 'go'] },
+        {
+          id: 'form',
+          type: 'Form',
+          bind: '/form',
+          writable: 'user',
+          schema: {
+            type: 'object',
+            properties: {
+              qty: { type: 'integer' },
+              amount: { type: 'number' },
+              note: { type: 'string' },
+            },
+          },
+          fieldMeta: [{ path: '/form/note', label: '表单备注', writable: 'ai' }],
+        },
+        { id: 'note', type: 'TextInput', bind: '/note', writable: 'user' },
+        { id: 'count', type: 'NumberInput', bind: '/count', writable: 'both' },
+        {
+          id: 'period',
+          type: 'Choice',
+          bind: '/period',
+          writable: 'ai',
+          options: [{ value: '2026', label: '2026' }],
+        },
+        { id: 'locked', type: 'TextInput', bind: '/locked', writable: 'none' },
+        { id: 'rows', type: 'Table', bind: '/rows', columns: ['amount'] },
+        { id: 'go', type: 'Button', actionId: 'analyze' },
+      ],
+      actions: [{ id: 'analyze', kind: 'agent', read: ['/note'] }],
+    },
+    data: initialData(),
+    actions: [{ id: 'analyze', kind: 'agent', prepare: 'none', executable: true, terminal: false }],
+    origin: { templateFingerprint: 'fp-1', sourceVersion: 'sv-1' },
+    validation: {
+      dataRevision: 7,
+      templateFingerprint: 'fp-1',
+      sourceVersion: 'sv-1',
+      ruleVersion: 'rv-1',
+      issues: [],
+    },
+  };
+}
+
+function snapshotWith(overrides: Partial<SurfaceSnapshot>): SurfaceSnapshot {
+  return Object.assign(baseSnapshot(), overrides);
+}
+
+/** 宿主替身：可注入延迟、失败、冲突与事件。 */
+class FakeHost implements HostPort {
+  readonly saveCalls: Mutation[] = [];
+  readonly loadCalls: SurfaceId[] = [];
+  readonly operationCalls: string[] = [];
+  snapshot: SurfaceSnapshot;
+  manualSave = false;
+  saveHandler: ((mutation: Mutation) => Promise<SurfaceSnapshot>) | null = null;
+  loadHandler: ((id: SurfaceId) => Promise<SurfaceSnapshot>) | null = null;
+  operationHandler: ((id: SurfaceId, operationId: string) => Promise<Receipt>) | null = null;
+  private readonly listeners = new Set<(event: HostEvent) => void>();
+  private readonly manualSaves: Array<{
+    mutation: Mutation;
+    resolve: (snapshot: SurfaceSnapshot) => void;
+    reject: (reason: unknown) => void;
+  }> = [];
+
+  constructor(snapshot: SurfaceSnapshot) {
+    this.snapshot = snapshot;
+  }
+
+  async save(id: SurfaceId, mutation: Mutation): Promise<SurfaceSnapshot> {
+    this.saveCalls.push(mutation);
+    if (this.saveHandler !== null) {
+      return this.saveHandler(mutation);
+    }
+    if (this.manualSave) {
+      const { promise, resolve, reject } = Promise.withResolvers<SurfaceSnapshot>();
+      this.manualSaves.push({ mutation, resolve, reject });
+      return promise;
+    }
+    return this.apply(mutation);
+  }
+
+  async load(id: SurfaceId): Promise<SurfaceSnapshot> {
+    this.loadCalls.push(id);
+    if (this.loadHandler !== null) {
+      return this.loadHandler(id);
+    }
+    return this.snapshot;
+  }
+
+  async dispatch(_id: SurfaceId, _intent: DispatchIntent): Promise<Confirmation | Receipt> {
+    throw new Error('未使用的派发入口');
+  }
+
+  async getOperation(id: SurfaceId, operationId: string): Promise<Receipt> {
+    this.operationCalls.push(operationId);
+    if (this.operationHandler !== null) {
+      return this.operationHandler(id, operationId);
+    }
+    return {
+      operationId,
+      actionId: 'analyze',
+      status: 'succeeded',
+      statusVersion: 1,
+      revision: this.snapshot.revision,
+    };
+  }
+
+  subscribe(listener: (event: HostEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  async pickFile(): Promise<FileRef[]> {
+    return [];
+  }
+
+  async openFile(_ref: FileRef): Promise<void> {
+    // 测试替身不需要真实文件。
+  }
+
+  emit(event: HostEvent): void {
+    for (const listener of [...this.listeners]) {
+      listener(event);
+    }
+  }
+
+  /** 结清一笔手动保存。 */
+  releaseSave(index = 0, snapshot?: SurfaceSnapshot): void {
+    const pending = this.manualSaves[index];
+    if (pending === undefined) {
+      throw new Error('没有待结清的在途保存');
+    }
+    this.manualSaves.splice(index, 1);
+    pending.resolve(snapshot ?? this.apply(pending.mutation));
+  }
+
+  /** 让一笔手动保存失败。 */
+  rejectSave(index = 0, reason: unknown): void {
+    const pending = this.manualSaves[index];
+    if (pending === undefined) {
+      throw new Error('没有待结清的在途保存');
+    }
+    this.manualSaves.splice(index, 1);
+    pending.reject(reason);
+  }
+
+  /** 宿主侧的落库：应用差量、更新版本、登记人工保护。 */
+  apply(mutation: Mutation): SurfaceSnapshot {
+    const data = applyHostChanges(this.snapshot.data, mutation.changes);
+    const protectedPaths = new Set(this.snapshot.protected ?? []);
+    let resetAll = false;
+    for (const change of mutation.changes) {
+      if (change.op === 'resetAll') {
+        resetAll = true;
+        continue;
+      }
+      if (change.op === 'set') {
+        protectedPaths.add(change.path);
+        continue;
+      }
+      protectedPaths.delete(change.path);
+    }
+    if (resetAll) {
+      protectedPaths.clear();
+    }
+    this.snapshot = {
+      ...this.snapshot,
+      revision: this.snapshot.revision + 1,
+      data,
+      protected: [...protectedPaths],
+    };
+    return this.snapshot;
+  }
+}
+
+/** 宿主侧的差量应用：独立于被测实现，避免用被测代码生成预期。 */
+function applyHostChanges(
+  data: Record<string, unknown>,
+  changes: readonly Change[],
+): Record<string, unknown> {
+  let result = deepCopy(data);
+  for (const change of changes) {
+    if (change.op === 'resetAll') {
+      result = deepCopy(initialData());
+      continue;
+    }
+    if (change.op === 'reset') {
+      setPath(result, change.path, getPath(initialData(), change.path) ?? null);
+      continue;
+    }
+    setPath(result, change.path, change.value);
+  }
+  return result;
+}
+
+function getPath(data: unknown, path: string): unknown {
+  let current: unknown = data;
+  for (const segment of path.slice(1).split('/')) {
+    if (Array.isArray(current)) {
+      current = current[Number(segment)];
+      continue;
+    }
+    if (typeof current === 'object' && current !== null) {
+      current = (current as Record<string, unknown>)[segment];
+      continue;
+    }
+    return undefined;
+  }
+  return current;
+}
+
+function setPath(data: unknown, path: string, value: unknown): void {
+  const segments = path.slice(1).split('/');
+  let current: unknown = data;
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const segment = segments[index] as string;
+    if (typeof current !== 'object' || current === null) {
+      return;
+    }
+    const holder = current as Record<string, unknown>;
+    if (holder[segment] === undefined || holder[segment] === null) {
+      holder[segment] = {};
+    }
+    current = holder[segment];
+  }
+  const last = segments[segments.length - 1] as string;
+  if (typeof current === 'object' && current !== null) {
+    (current as Record<string, unknown>)[last] = value;
+  }
+}
+
+/** 可控时钟与调度器。 */
+class FakeClock {
+  private current = 1_700_000_000_000;
+  private nextId = 1;
+  private readonly timers = new Map<number, { at: number; fn: () => void }>();
+
+  readonly now = (): number => this.current;
+
+  readonly schedule = (fn: () => void, ms: number): (() => void) => {
+    const id = this.nextId;
+    this.nextId += 1;
+    this.timers.set(id, { at: this.current + ms, fn });
+    return () => {
+      this.timers.delete(id);
+    };
+  };
+
+  advance(ms: number): void {
+    const target = this.current + ms;
+    for (;;) {
+      let picked: { id: number; at: number; fn: () => void } | null = null;
+      for (const [id, timer] of this.timers) {
+        if (timer.at <= target && (picked === null || timer.at < picked.at)) {
+          picked = { id, at: timer.at, fn: timer.fn };
+        }
+      }
+      if (picked === null) {
+        break;
+      }
+      this.timers.delete(picked.id);
+      this.current = picked.at;
+      picked.fn();
+    }
+    this.current = target;
+  }
+}
+
+interface Harness {
+  controller: SurfaceController;
+  host: FakeHost;
+  clock: FakeClock;
+}
+
+function setup(params: {
+  snapshot?: SurfaceSnapshot;
+  host?: FakeHost;
+  capabilities?: Capabilities;
+  currentRuleVersion?: string;
+} = {}): Harness {
+  const clock = new FakeClock();
+  const host = params.host ?? new FakeHost(baseSnapshot());
+  const options: ControllerOptions = {
+    initialData: initialData(),
+    now: clock.now,
+    schedule: clock.schedule,
+  };
+  if (params.capabilities !== undefined) {
+    options.capabilities = params.capabilities;
+  }
+  if (params.currentRuleVersion !== undefined) {
+    options.currentRuleVersion = params.currentRuleVersion;
+  }
+  const controller = new SurfaceController(host, params.snapshot ?? host.snapshot, options);
+  return { controller, host, clock };
+}
+
+/** 让已排队的微任务与宿主回调跑完。 */
+async function settle(): Promise<void> {
+  for (let index = 0; index < 10; index += 1) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setImmediate(resolve);
+    await promise;
+  }
+}
+
+describe('草稿控制器', () => {
+  it('1-合并保存：连续编辑只发一批，flush 立即发，在途期间的编辑进入下一批', async () => {
+    const { controller, host, clock } = setup();
+    host.manualSave = true;
+
+    controller.edit('/note', '一');
+    controller.edit('/note', '二');
+    controller.edit('/note', '三');
+    clock.advance(500);
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+    expect(host.saveCalls[0]?.changes).toEqual([{ op: 'set', path: '/note', value: '三' }]);
+    expect(host.saveCalls[0]?.baseRevision).toBe(7);
+    expect(host.saveCalls[0]?.mutationId).toMatch(/^mut_[0-9a-f]{24}$/);
+
+    // 在途期间再编辑：并入下一批，不混进在途请求。
+    controller.edit('/count', 2);
+    clock.advance(500);
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+
+    host.releaseSave();
+    await settle();
+    clock.advance(500);
+    await settle();
+    expect(host.saveCalls).toHaveLength(2);
+    expect(host.saveCalls[1]?.baseRevision).toBe(8);
+    expect(host.saveCalls[1]?.changes).toEqual([{ op: 'set', path: '/count', value: 2 }]);
+  });
+
+  it('1-合并保存：flush 立即发送，并发 flush 共享同一在途', async () => {
+    const { controller, host } = setup();
+    host.manualSave = true;
+
+    controller.edit('/note', '甲');
+    const first = controller.flush();
+    const second = controller.flush();
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+    host.releaseSave();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.ok).toBe(true);
+    expect(b.ok).toBe(true);
+    expect(host.saveCalls).toHaveLength(1);
+  });
+
+  it('2-结果不明：不自动重试不换号，flush 用原号原包核对后才发下一批', async () => {
+    const { controller, host, clock } = setup();
+    let calls = 0;
+    host.saveHandler = async (mutation) => {
+      calls += 1;
+      if (calls === 1) {
+        throw { code: 'TIMEOUT', message: '结果不明' };
+      }
+      return host.apply(mutation);
+    };
+
+    controller.edit('/note', '甲');
+    clock.advance(500);
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+    expect(controller.unsaved).toBe(true);
+    expect(controller.canSubmit).toBe(false);
+    expect(controller.inFlight).not.toBeNull();
+
+    // 又编辑：不自动重试，也不把新编辑混进未决请求。
+    controller.edit('/count', 2);
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+    expect(controller.pending).toEqual([{ op: 'set', path: '/count', value: 2 }]);
+
+    // 显式 flush：用原编号与原请求体核对。
+    await controller.flush();
+    expect(host.saveCalls).toHaveLength(2);
+    expect(host.saveCalls[1]?.mutationId).toBe(host.saveCalls[0]?.mutationId);
+    expect(host.saveCalls[1]?.changes).toEqual(host.saveCalls[0]?.changes);
+
+    // 前批结论明确后才发下一批，且换新编号。
+    clock.advance(500);
+    await settle();
+    expect(host.saveCalls).toHaveLength(3);
+    expect(host.saveCalls[2]?.mutationId).not.toBe(host.saveCalls[1]?.mutationId);
+    expect(host.saveCalls[2]?.changes).toEqual([{ op: 'set', path: '/count', value: 2 }]);
+  });
+
+  it('3-两标签冲突：版本落后进冲突，保留本地值，reapply 以新基线保存', async () => {
+    const hostA = new FakeHost(baseSnapshot());
+    const hostB = new FakeHost(baseSnapshot());
+    const controllerA = new SurfaceController(hostA, hostA.snapshot, { initialData: initialData() });
+    const controllerB = new SurfaceController(hostB, hostB.snapshot, { initialData: initialData() });
+
+    controllerA.edit('/note', '甲');
+    await controllerA.flush();
+    expect(hostA.snapshot.revision).toBe(8);
+
+    let bCalls = 0;
+    hostB.saveHandler = async (mutation) => {
+      bCalls += 1;
+      if (bCalls === 1) {
+        throw { code: 'REVISION_CONFLICT', message: '版本落后' };
+      }
+      return hostB.apply(mutation);
+    };
+    hostB.snapshot = hostA.snapshot;
+
+    controllerB.edit('/note', '乙');
+    const result = await controllerB.flush();
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('REVISION_CONFLICT');
+    expect(controllerB.conflict).not.toBeNull();
+    expect(controllerB.conflict?.remote?.revision).toBe(8);
+    expect(controllerB.data.note).toBe('乙');
+    expect(controllerB.conflict?.paths.map((entry) => entry.path)).toEqual(['/note']);
+    expect(controllerB.conflict?.paths[0]?.local).toBe('乙');
+    expect(controllerB.conflict?.paths[0]?.remote).toBe('甲');
+
+    const reapplied = await controllerB.resolveConflict('reapply');
+    expect(reapplied.ok).toBe(true);
+    expect(hostB.saveCalls[1]?.baseRevision).toBe(8);
+    expect(hostB.saveCalls[1]?.changes).toEqual([{ op: 'set', path: '/note', value: '乙' }]);
+    expect(controllerB.conflict).toBeNull();
+  });
+
+  it('3-两标签冲突：discard 后与远端一致', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const controller = new SurfaceController(host, host.snapshot, { initialData: initialData() });
+    host.saveHandler = async () => {
+      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
+    };
+    host.snapshot = snapshotWith({ revision: 8, data: { ...initialData(), note: '远端值' } });
+
+    controller.edit('/note', '本地值');
+    await controller.flush();
+    expect(controller.conflict).not.toBeNull();
+
+    const discarded = await controller.resolveConflict('discard');
+    expect(discarded.ok).toBe(true);
+    expect(controller.data.note).toBe('远端值');
+    expect(controller.pending).toEqual([]);
+    expect(controller.conflict).toBeNull();
+  });
+
+  it('3-两标签冲突：reapply 有一条失效时保留冲突与全部差量，零发送', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const controller = new SurfaceController(host, host.snapshot, { initialData: initialData() });
+    host.saveHandler = async () => {
+      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
+    };
+    // 远端把 /form/qty 从视图里拿掉：该差量在新基线下不再合法。
+    const remote = snapshotWith({ revision: 8 });
+    for (const component of remote.view.components ?? []) {
+      if (component.id === 'form') {
+        delete (component as Record<string, unknown>).schema;
+      }
+    }
+    host.snapshot = remote;
+
+    controller.edit('/form/qty', 5);
+    controller.edit('/note', '本地值');
+    await controller.flush();
+    expect(controller.conflict).not.toBeNull();
+
+    const before = host.saveCalls.length;
+    const reapply = await controller.resolveConflict('reapply');
+    expect(reapply.ok).toBe(false);
+    expect(host.saveCalls).toHaveLength(before);
+    expect(controller.conflict).not.toBeNull();
+    expect(controller.conflict?.errors.length).toBeGreaterThan(0);
+    expect(controller.pending.length).toBe(2);
+  });
+
+  it('4-远端：版本更小的快照丢弃，同版本只合并回执与预检', async () => {
+    const { controller, host } = setup();
+    controller.applyRemote(snapshotWith({ revision: 6, data: { ...initialData(), note: '旧值' } }));
+    expect(controller.data.note).toBe('原始备注');
+    expect(host.loadCalls).toHaveLength(0);
+
+    const sameRevision = snapshotWith({
+      revision: 7,
+      data: { ...initialData(), note: '同版本远端值' },
+      receipts: [
+        { operationId: 'op_1', actionId: 'analyze', status: 'succeeded', statusVersion: 2, revision: 7 },
+      ],
+    });
+    controller.applyRemote(sameRevision);
+    expect(controller.data.note).toBe('原始备注');
+    expect(controller.snapshot.revision).toBe(7);
+  });
+
+  it('4-远端：无未决修改时新版本直接采纳，有未决时进入冲突', async () => {
+    const { controller } = setup();
+    controller.applyRemote(snapshotWith({ revision: 8, data: { ...initialData(), note: '远端值' } }));
+    expect(controller.data.note).toBe('远端值');
+    expect(controller.snapshot.revision).toBe(8);
+    expect(controller.conflict).toBeNull();
+
+    const other = setup();
+    other.controller.edit('/note', '本地值');
+    other.controller.applyRemote(snapshotWith({ revision: 8, data: { ...initialData(), note: '远端值' } }));
+    expect(other.controller.conflict).not.toBeNull();
+    expect(other.controller.data.note).toBe('本地值');
+  });
+
+  it('4-远端：差异为空也仍然是冲突', async () => {
+    const { controller } = setup();
+    // 本地待发的值与远端一致：没有差异可列，但仍然是冲突。
+    controller.edit('/note', '远端值');
+    controller.applyRemote(snapshotWith({ revision: 8, data: { ...initialData(), note: '远端值' } }));
+    expect(controller.conflict).not.toBeNull();
+    expect(controller.conflict?.paths).toEqual([]);
+  });
+
+  it('4-远端：自身晚到的旧版本回执不覆盖已见版本，也不清冲突', async () => {
+    const { controller, host } = setup();
+    host.manualSave = true;
+    controller.edit('/note', '本地值');
+    const flushing = controller.flush();
+    await settle();
+    controller.applyRemote(snapshotWith({ revision: 9, data: { ...initialData(), note: '远端值' } }));
+    expect(controller.conflict).not.toBeNull();
+
+    host.releaseSave(0, snapshotWith({ revision: 8, data: { ...initialData(), note: '晚到值' } }));
+    await flushing;
+    expect(controller.snapshot.revision).toBe(7);
+    expect(controller.conflict).not.toBeNull();
+  });
+
+  it('5-单项还原：还原后工作值回到初值', async () => {
+    const { controller } = setup();
+    controller.edit('/note', '改过的备注');
+    expect(controller.data.note).toBe('改过的备注');
+    const result = controller.reset('/note');
+    expect(result.ok).toBe(true);
+    expect(result.changed).toBe(true);
+    expect(controller.data.note).toBe('原始备注');
+    expect(controller.editedCount).toBe(0);
+  });
+
+  it('5-必填为空：空值仍可保存草稿但不能提交，重开后依旧不能提交', async () => {
+    const host = new FakeHost(
+      snapshotWith({
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-1',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-1',
+          issues: [{ severity: 'error', path: '/form/qty', message: '数量必填' }],
+        },
+      }),
+    );
+    const { controller } = setup({ host });
+    expect(controller.canSubmit).toBe(false);
+    expect(controller.issues).toHaveLength(1);
+
+    const result = controller.edit('/form/qty', null);
+    expect(result.ok).toBe(true);
+    await controller.flush();
+    expect(host.saveCalls).toHaveLength(1);
+    expect(controller.canSubmit).toBe(false);
+
+    const reopened = new SurfaceController(host, host.snapshot, { initialData: initialData() });
+    expect(reopened.data.form).toEqual({ qty: null, amount: 10, note: '初始备注' });
+    expect(reopened.canSubmit).toBe(false);
+  });
+
+  it('5-构造缺少初值时抛错', () => {
+    const host = new FakeHost(baseSnapshot());
+    expect(() => {
+      // @ts-expect-error 故意缺少必填的初值。
+      new SurfaceController(host, host.snapshot, {});
+    }).toThrow(/initialData/);
+  });
+
+  it('6-全量还原：申请只给条数与凭据，确认只发一笔 resetAll', async () => {
+    const { controller, host } = setup();
+    controller.edit('/note', '甲');
+    controller.edit('/count', 2);
+    await controller.flush();
+    expect(host.saveCalls).toHaveLength(1);
+
+    const request = controller.requestResetAll();
+    expect(request.count).toBe(2);
+    expect(request.revision).toBe(7 + 1);
+    expect(host.saveCalls).toHaveLength(1);
+
+    // 不调用确认：零写入，计数不变。
+    expect(controller.editedCount).toBe(2);
+
+    const confirmed = await controller.confirmResetAll(request);
+    expect(confirmed.ok).toBe(true);
+    expect(host.saveCalls).toHaveLength(2);
+    expect(host.saveCalls[1]?.changes).toEqual([{ op: 'resetAll' }]);
+    expect(controller.editedCount).toBe(0);
+    expect(controller.humanTouched).toEqual([]);
+  });
+
+  it('6-全量还原：凭据重复使用、过期、版本或代次变化都被拒且零写入', async () => {
+    const { controller, host, clock } = setup();
+    controller.edit('/note', '甲');
+    await controller.flush();
+    const baseline = host.saveCalls.length;
+
+    const reused = controller.requestResetAll();
+    await controller.confirmResetAll(reused);
+    expect(host.saveCalls).toHaveLength(baseline + 1);
+    const again = await controller.confirmResetAll(reused);
+    expect(again.ok).toBe(false);
+    expect(again.error?.code).toBe('CONFIRMATION_STALE');
+    expect(host.saveCalls).toHaveLength(baseline + 1);
+
+    const expired = controller.requestResetAll();
+    clock.advance(5 * 60 * 1000 + 1);
+    const expiredResult = await controller.confirmResetAll(expired);
+    expect(expiredResult.ok).toBe(false);
+    expect(expiredResult.error?.code).toBe('CONFIRMATION_STALE');
+    expect(host.saveCalls).toHaveLength(baseline + 1);
+
+    const staleRevision = controller.requestResetAll();
+    controller.applyRemote(snapshotWith({ revision: 30, data: { ...initialData(), note: '远端值' } }));
+    const staleResult = await controller.confirmResetAll(staleRevision);
+    expect(staleResult.ok).toBe(false);
+    expect(staleResult.error?.code).toBe('CONFIRMATION_STALE');
+    expect(host.saveCalls).toHaveLength(baseline + 1);
+
+    const staleGeneration = controller.requestResetAll();
+    controller.edit('/count', 3);
+    const generationResult = await controller.confirmResetAll(staleGeneration);
+    expect(generationResult.ok).toBe(false);
+    expect(generationResult.error?.code).toBe('CONFIRMATION_STALE');
+    expect(host.saveCalls).toHaveLength(baseline + 1);
+  });
+
+  it('6-全量还原：冲突中、只读、组合中都拒绝且零写入', async () => {
+    const { controller, host } = setup();
+    controller.edit('/note', '甲');
+    await controller.flush();
+    const baseline = host.saveCalls.length;
+
+    // 本地仍有待发差量时收到更高版本的远端快照：进入冲突。
+    controller.edit('/count', 4);
+    controller.applyRemote(snapshotWith({ revision: 30, data: { ...initialData(), note: '远端值' } }));
+    expect(controller.conflict).not.toBeNull();
+    const conflictRequest = controller.requestResetAll();
+    const conflictResult = await controller.confirmResetAll(conflictRequest);
+    expect(conflictResult.ok).toBe(false);
+    expect(host.saveCalls).toHaveLength(baseline);
+
+    const readOnly = setup({ snapshot: snapshotWith({ status: 'closed' }) });
+    const readOnlyRequest = readOnly.controller.requestResetAll();
+    const readOnlyResult = await readOnly.controller.confirmResetAll(readOnlyRequest);
+    expect(readOnlyResult.ok).toBe(false);
+    expect(readOnly.host.saveCalls).toHaveLength(0);
+
+    const composing = setup();
+    composing.controller.beginComposition('/note');
+    const composingRequest = composing.controller.requestResetAll();
+    const composingResult = await composing.controller.confirmResetAll(composingRequest);
+    expect(composingResult.ok).toBe(false);
+    expect(composing.host.saveCalls).toHaveLength(0);
+  });
+
+  it('6-全量还原：失败时旧差量仍在，确认后的新编辑保留', async () => {
+    const { controller, host } = setup();
+    host.saveHandler = async () => {
+      throw { code: 'INVALID_FIELD', message: '整卡还原不被允许' };
+    };
+    controller.edit('/note', '甲');
+    const request = controller.requestResetAll();
+    const failed = await controller.confirmResetAll(request);
+    expect(failed.ok).toBe(false);
+    expect(controller.pending).toEqual([{ op: 'set', path: '/note', value: '甲' }]);
+    expect(controller.unsaved).toBe(true);
+
+    const kept = setup();
+    kept.host.manualSave = true;
+    kept.controller.edit('/note', '甲');
+    const keptRequest = kept.controller.requestResetAll();
+    const flushing = kept.controller.confirmResetAll(keptRequest);
+    await settle();
+    kept.controller.edit('/count', 7);
+    kept.host.releaseSave();
+    await flushing;
+    expect(kept.controller.pending).toEqual([{ op: 'set', path: '/count', value: 7 }]);
+    expect(kept.controller.data.count).toBe(7);
+  });
+
+  it('7-失焦：没有待发差量时零保存、问题与计数不变', async () => {
+    const { controller, host, clock } = setup();
+    const before = controller.issues;
+    const result = controller.edit('/note', '原始备注');
+    expect(result.changed).toBe(false);
+    controller.blur('/note');
+    clock.advance(1000);
+    await settle();
+    expect(host.saveCalls).toHaveLength(0);
+    expect(controller.issues).toEqual(before);
+    expect(controller.editedCount).toBe(0);
+  });
+
+  it('8-计数与保护：改回原值计数归零但保护保留，set 增、reset 删、resetAll 清', async () => {
+    const { controller } = setup();
+    controller.edit('/note', '改过');
+    expect(controller.humanTouched).toEqual(['/note']);
+    expect(controller.editedCount).toBe(1);
+
+    controller.edit('/note', '原始备注');
+    expect(controller.editedCount).toBe(0);
+    expect(controller.humanTouched).toEqual(['/note']);
+
+    controller.reset('/note');
+    expect(controller.humanTouched).toEqual([]);
+
+    controller.edit('/count', 3);
+    controller.edit('/form/qty', 2);
+    expect(controller.humanTouched).toEqual(['/count', '/form/qty']);
+    controller.requestResetAll();
+    const request = controller.requestResetAll();
+    await controller.confirmResetAll(request);
+    expect(controller.humanTouched).toEqual([]);
+  });
+
+  it('8-计数与保护：父容器与子字段不重复计数，编辑当前值不新增保护', async () => {
+    const host = new FakeHost(snapshotWith({ protected: ['/form'] }));
+    const { controller } = setup({ host });
+    controller.edit('/form/qty', 2);
+    expect(controller.editedCount).toBe(1);
+
+    const before = controller.humanTouched;
+    const same = controller.edit('/form/qty', 2);
+    expect(same.changed).toBe(false);
+    expect(controller.humanTouched).toEqual(before);
+  });
+
+  it('9-输入法：组合期间零保存，结束后才保存一次', async () => {
+    const { controller, host, clock } = setup();
+    controller.beginComposition('/note');
+    controller.updateComposition('/note', '拼');
+    controller.updateComposition('/note', '拼音');
+    clock.advance(1000);
+    await settle();
+    expect(host.saveCalls).toHaveLength(0);
+    expect(controller.composing).toBe('/note');
+    expect(controller.composingText).toBe('拼音');
+
+    const result = controller.endComposition('/note', '拼音');
+    expect(result.ok).toBe(true);
+    expect(result.changed).toBe(true);
+    expect(controller.composing).toBeNull();
+    clock.advance(500);
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+    expect(host.saveCalls[0]?.changes).toEqual([{ op: 'set', path: '/note', value: '拼音' }]);
+  });
+
+  it('9-输入法：组合期间关闭视图与远端快照都不保存半段文字', async () => {
+    const { controller, host } = setup();
+    controller.beginComposition('/note');
+    controller.updateComposition('/note', '半段');
+    controller.closeView();
+    expect(host.saveCalls).toHaveLength(0);
+    expect(controller.data.note).toBe('原始备注');
+    expect(controller.composing).toBe('/note');
+
+    controller.applyRemote(snapshotWith({ revision: 7, data: { ...initialData(), note: '原始备注' } }));
+    expect(host.saveCalls).toHaveLength(0);
+    expect(controller.data.note).toBe('原始备注');
+    expect(controller.composingText).toBe('半段');
+  });
+
+  it('9-输入法：组合期间对同一路径的编辑视为组合更新', async () => {
+    const { controller, host, clock } = setup();
+    controller.beginComposition('/note');
+    const result = controller.edit('/note', '拼');
+    expect(result.ok).toBe(true);
+    expect(result.reason).toBe('composing');
+    expect(controller.composingText).toBe('拼');
+    clock.advance(1000);
+    await settle();
+    expect(host.saveCalls).toHaveLength(0);
+  });
+
+  it('10-预检：编辑使旧预检失效，问题随之为空', async () => {
+    const { controller } = setup();
+    expect(controller.validationFresh).toBe(true);
+    controller.edit('/note', '甲');
+    expect(controller.validationFresh).toBe(false);
+    expect(controller.issues).toEqual([]);
+    expect(controller.canSubmit).toBe(false);
+  });
+
+  it('10-预检：同版本迟到的不匹配结果不覆盖有效预检', async () => {
+    const { controller } = setup();
+    expect(controller.validationFresh).toBe(true);
+    controller.applyRemote(
+      snapshotWith({
+        revision: 7,
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-别的',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-1',
+          issues: [{ severity: 'error', message: '不匹配的迟到结果' }],
+        },
+      }),
+    );
+    expect(controller.validationFresh).toBe(true);
+    expect(controller.issues).toEqual([]);
+  });
+
+  it('10-预检：脏状态下的旧版本回包不复活旧结果', async () => {
+    const { controller } = setup();
+    controller.edit('/note', '甲');
+    expect(controller.validationFresh).toBe(false);
+    controller.applyRemote(
+      snapshotWith({
+        revision: 7,
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-1',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-1',
+          issues: [],
+        },
+      }),
+    );
+    expect(controller.validationFresh).toBe(false);
+    expect(controller.canSubmit).toBe(false);
+  });
+
+  it('10-预检：到期时刻相等即失效，缺来源版本或版本不匹配都不新鲜', () => {
+    const expires = new Date(1_700_000_000_000).toISOString();
+    // 预检的到期时间正好等于当前时间。
+    const expiringSnapshot = snapshotWith({
+      validation: {
+        dataRevision: 7,
+        templateFingerprint: 'fp-1',
+        sourceVersion: 'sv-1',
+        ruleVersion: 'rv-1',
+        expiresAt: expires,
+        issues: [],
+      },
+    });
+    const expiredController = new SurfaceController(new FakeHost(expiringSnapshot), expiringSnapshot, {
+      initialData: initialData(),
+      now: () => 1_700_000_000_000,
+    });
+    expect(expiredController.validationFresh).toBe(false);
+    expect(expiredController.canSubmit).toBe(false);
+
+    const originless = baseSnapshot();
+    delete originless.origin;
+    const withoutOrigin = setup({ snapshot: originless });
+    expect(withoutOrigin.controller.validationFresh).toBe(false);
+
+    const mismatched = setup({
+      snapshot: snapshotWith({
+        origin: { templateFingerprint: 'fp-1', sourceVersion: 'sv-别的' },
+      }),
+    });
+    expect(mismatched.controller.validationFresh).toBe(false);
+  });
+
+  it('11-只读状态：非 open 的卡片不写宿主', async () => {
+    for (const status of ['submitting', 'uncertain', 'submitted', 'partial', 'closed', 'expired'] as const) {
+      const { controller, host } = setup({ snapshot: snapshotWith({ status }) });
+      const edited = controller.edit('/note', '甲');
+      expect(edited.ok).toBe(false);
+      expect(edited.reason).toBe('read-only');
+      const reset = controller.reset('/note');
+      expect(reset.ok).toBe(false);
+      const request = controller.requestResetAll();
+      const confirmed = await controller.confirmResetAll(request);
+      expect(confirmed.ok).toBe(false);
+      const flushed = await controller.flush();
+      expect(flushed.ok).toBe(false);
+      expect(host.saveCalls).toHaveLength(0);
+    }
+  });
+
+  it('12-隔离与不可变：两个控制器互不影响，传入对象不被修改', async () => {
+    const snapshot = deepFreeze(baseSnapshot());
+    const initial = deepFreeze(initialData());
+    const caps = deepFreeze(structuredClone(CAPS));
+    const first = new SurfaceController(new FakeHost(snapshot), snapshot, {
+      initialData: initial,
+      capabilities: caps,
+    });
+    const second = new SurfaceController(new FakeHost(snapshot), snapshot, { initialData: initial });
+
+    first.edit('/note', '甲');
+    expect(first.data.note).toBe('甲');
+    expect(second.data.note).toBe('原始备注');
+    expect(second.pending).toEqual([]);
+    expect(snapshot.data).toEqual(initialData());
+    expect(initial).toEqual(initialData());
+    expect(caps.protocolMajors).toEqual(['1']);
+  });
+
+  it('13-保护冲突：本地未决的保护修改与远端改同一地址不静默合并', async () => {
+    const { controller } = setup();
+    controller.edit('/note', '本地值');
+    controller.applyRemote(snapshotWith({ revision: 8, data: { ...initialData(), note: '远端值' } }));
+    expect(controller.conflict).not.toBeNull();
+    expect(controller.conflict?.paths.map((entry) => entry.path)).toEqual(['/note']);
+    expect(controller.data.note).toBe('本地值');
+  });
+
+  it('13-远端只改非保护路径且本地无未决时正常采纳', () => {
+    const { controller } = setup();
+    controller.applyRemote(snapshotWith({ revision: 8, data: { ...initialData(), count: 9 } }));
+    expect(controller.conflict).toBeNull();
+    expect(controller.data.count).toBe(9);
+  });
+
+  it('14-终止：宿主撤权后私有内容不可回读，迟到成功不复活', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    host.saveHandler = async () => {
+      throw { code: 'ACCESS_DENIED', message: '无权访问' };
+    };
+    controller.edit('/note', '甲');
+    await controller.flush();
+    expect(controller.revoked).toBe(true);
+    expect(controller.data).toEqual({});
+    expect(controller.pending).toEqual([]);
+    expect(controller.humanTouched).toEqual([]);
+    expect(controller.issues).toEqual([]);
+    expect(controller.conflict).toBeNull();
+    expect(controller.composingText).toBeNull();
+    expect(controller.snapshot.data).toEqual({});
+    expect(controller.snapshot.title).toBe('填单');
+    expect(controller.canSubmit).toBe(false);
+
+    const late = await controller.flush();
+    expect(late.ok).toBe(false);
+  });
+
+  it('14-终止：读操作撤权同样终止，普通临时加载失败保持状态', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    host.loadHandler = async () => {
+      throw { code: 'SURFACE_EXPIRED', message: '卡片已过期' };
+    };
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 8 });
+    await settle();
+    expect(controller.revoked).toBe(true);
+
+    const temporary = setup();
+    temporary.host.loadHandler = async () => {
+      throw { code: 'HOST_UNAVAILABLE', message: '临时不可用' };
+    };
+    temporary.host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 8 });
+    await settle();
+    expect(temporary.controller.revoked).toBe(false);
+    expect(temporary.controller.data.note).toBe('原始备注');
+  });
+
+  it('15-宿主事件：只处理本卡，旧事件被拒，落后快照会再拉一次', async () => {
+    const { controller, host } = setup();
+    let loads = 0;
+    host.loadHandler = async () => {
+      loads += 1;
+      if (loads === 1) {
+        return snapshotWith({ revision: 7, data: { ...initialData(), note: '落后值' } });
+      }
+      return snapshotWith({ revision: 8, data: { ...initialData(), note: '最新值' } });
+    };
+
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 8 });
+    await settle();
+    expect(loads).toBe(2);
+    expect(controller.data.note).toBe('最新值');
+
+    const before = loads;
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 6 });
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_other', revision: 9 });
+    await settle();
+    expect(loads).toBe(before);
+  });
+
+  it('15-宿主事件：操作回执按状态版本更新', async () => {
+    const { controller, host } = setup();
+    host.operationHandler = async (_id, operationId) => ({
+      operationId,
+      actionId: 'analyze',
+      status: 'succeeded',
+      statusVersion: 5,
+      revision: 7,
+    });
+    host.emit({
+      type: 'ui_operation',
+      surfaceId: 'sf_1',
+      revision: 7,
+      operationId: 'op_1',
+      statusVersion: 5,
+    });
+    await settle();
+    expect(host.operationCalls).toEqual(['op_1']);
+    expect(controller.snapshot.revision).toBe(7);
+  });
+
+  it('16-可编辑性：ai、none、派生表格格位与未授权父路径都被拒', () => {
+    const { controller } = setup();
+    // 取值类型与字段一致，失败原因只可能来自可编辑性。
+    const cases: Array<{ path: string; value: unknown }> = [
+      { path: '/form/note', value: '新备注' },
+      { path: '/locked', value: '新值' },
+      { path: '/rows/r1/amount', value: 6 },
+      { path: '/rows', value: { r1: { amount: 6 } } },
+    ];
+    for (const item of cases) {
+      const result = controller.edit(item.path, item.value);
+      expect(result.ok).toBe(false);
+      expect(result.reason).toBe('invalid');
+      expect(result.error?.code).toBe('ACCESS_DENIED');
+      expect(result.error?.path).toBe(item.path);
+    }
+    expect(controller.pending).toEqual([]);
+  });
+
+  it('16-可编辑性：受保护路径本人可改，队列中的父子重叠被拒', () => {
+    const host = new FakeHost(snapshotWith({ protected: ['/note'] }));
+    const { controller } = setup({ host });
+    const edited = controller.edit('/note', '甲');
+    expect(edited.ok).toBe(true);
+    expect(edited.changed).toBe(true);
+
+    // 队列里已有 /form/qty：父路径 /form 的新编辑被拒，不做静默折叠。
+    expect(controller.edit('/form/qty', 2).ok).toBe(true);
+    const parent = controller.edit('/form', { qty: 2 });
+    expect(parent.ok).toBe(false);
+    expect(parent.reason).toBe('invalid');
+    expect(parent.error?.code).toBe('INVALID_FIELD');
+    expect(parent.error?.path).toBe('/form');
+  });
+
+  it('17-类型两态：integer 现值可以改成小数，空值不能直接改成小数', () => {
+    const { controller } = setup();
+    const accepted = controller.edit('/form/qty', 1.5);
+    expect(accepted.ok).toBe(true);
+    expect(accepted.changed).toBe(true);
+    expect(controller.validationFresh).toBe(false);
+
+    const nullController = setup({ snapshot: snapshotWith({ data: { ...initialData(), form: { qty: null, amount: 10, note: '初始备注' } } }) });
+    const rejected = nullController.controller.edit('/form/qty', 1.5);
+    expect(rejected.ok).toBe(false);
+    expect(rejected.reason).toBe('invalid');
+    expect(rejected.error?.code).toBe('INVALID_FIELD');
+    expect(nullController.controller.pending).toEqual([]);
+  });
+
+  it('17-合批复核：合并成一次 set 后对基线复验失败，整批不发送且状态不变', async () => {
+    const { controller, host, clock } = setup({
+      snapshot: snapshotWith({
+        data: { ...initialData(), form: { qty: null, amount: 10, note: '初始备注' } },
+      }),
+    });
+    expect(controller.edit('/form/qty', 1).ok).toBe(true);
+    // 第二次编辑合并成一次 set 后，对基线（null）复验被拒。
+    const rejected = controller.edit('/form/qty', 1.5);
+    expect(rejected.ok).toBe(false);
+    expect(rejected.reason).toBe('invalid');
+    expect(rejected.error?.code).toBe('INVALID_FIELD');
+    // 状态不变：待发差量仍是先前那一次赋值，工作值没有被改写。
+    expect(controller.pending).toEqual([{ op: 'set', path: '/form/qty', value: 1 }]);
+    expect((controller.data.form as Record<string, unknown>).qty).toBe(1);
+    clock.advance(500);
+    await settle();
+    // 被拒的合并批次从未发出。
+    const sentValues = host.saveCalls.flatMap((call) =>
+      call.changes
+        .filter((change): change is { op: 'set'; path: string; value: unknown } => change.op === 'set')
+        .map((change) => change.value),
+    );
+    expect(sentValues).not.toContain(1.5);
+  });
+
+  it('18-能力：有受信能力时超预算零发送，没有能力时不伪造更严限制', async () => {
+    const limited = setup({
+      capabilities: { ...CAPS, limits: { expandedBytes: 200 } },
+    });
+    limited.controller.edit('/note', '甲');
+    const blocked = await limited.controller.flush();
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error?.code).toBe('LIMIT_EXCEEDED');
+    expect(limited.host.saveCalls).toHaveLength(0);
+    expect(limited.controller.unsaved).toBe(true);
+
+    const plain = setup();
+    plain.controller.edit('/note', '甲');
+    const saved = await plain.controller.flush();
+    expect(saved.ok).toBe(true);
+    expect(plain.host.saveCalls).toHaveLength(1);
+  });
+
+  it('18-能力：有受信能力时发批前复验完整快照', async () => {
+    const { controller, host } = setup({ capabilities: CAPS });
+    controller.edit('/note', '甲');
+    const saved = await controller.flush();
+    expect(saved.ok).toBe(true);
+    expect(host.saveCalls).toHaveLength(1);
+    expect(controller.data.note).toBe('甲');
+  });
+
+  it('19-视图与释放：失焦不改变合并节奏，释放后不再产生副作用', async () => {
+    const { controller, host, clock } = setup();
+    controller.edit('/note', '甲');
+    controller.blur('/note');
+    clock.advance(500);
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+
+    let notified = 0;
+    const unsubscribe = controller.subscribe(() => {
+      notified += 1;
+    });
+    controller.edit('/count', 2);
+    expect(notified).toBeGreaterThan(0);
+    unsubscribe();
+
+    const afterUnsubscribe = notified;
+    controller.dispose();
+    controller.edit('/note', '乙');
+    clock.advance(1000);
+    await settle();
+    expect(notified).toBe(afterUnsubscribe);
+    expect(host.saveCalls).toHaveLength(1);
+  });
+
+  it('20-冲突：存在结果不明的在途批次时拒绝重新应用', async () => {
+    const { controller, host } = setup();
+    host.saveHandler = async () => {
+      throw { code: 'HOST_UNAVAILABLE', message: '结果不明' };
+    };
+    controller.edit('/note', '甲');
+    await controller.flush();
+    controller.applyRemote(snapshotWith({ revision: 30, data: { ...initialData(), note: '远端值' } }));
+    expect(controller.conflict).not.toBeNull();
+
+    const before = host.saveCalls.length;
+    const reapply = await controller.resolveConflict('reapply');
+    expect(reapply.ok).toBe(false);
+    expect(reapply.error?.code).toBe('OUTCOME_UNKNOWN');
+    expect(host.saveCalls).toHaveLength(before);
+    expect(controller.conflict).not.toBeNull();
+  });
+
+  it('21-终止：撤权后迟到的保存成功不复活控制器', async () => {
+    const host = new FakeHost(baseSnapshot());
+    const { controller } = setup({ host });
+    host.manualSave = true;
+    controller.edit('/note', '甲');
+    const flushing = controller.flush();
+    await settle();
+    host.loadHandler = async () => {
+      throw { code: 'ACCESS_DENIED', message: '无权访问' };
+    };
+    host.emit({ type: 'ui_updated', surfaceId: 'sf_1', revision: 30 });
+    await settle();
+    expect(controller.revoked).toBe(true);
+
+    host.releaseSave();
+    await flushing;
+    expect(controller.revoked).toBe(true);
+    expect(controller.data).toEqual({});
+    expect(controller.snapshot.data).toEqual({});
+  });
+});
