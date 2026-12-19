@@ -146,7 +146,12 @@ class RequestChannel<Args, Reply> {
     return gate;
   }
 
-  async run(args: Args, hold: boolean, normal: () => Reply | Promise<Reply>): Promise<Reply> {
+  async run(
+    args: Args,
+    hold: boolean,
+    normal: () => Reply | Promise<Reply>,
+    onEnter?: () => void,
+  ): Promise<Reply> {
     const decision = Promise.withResolvers<GateDecision>();
     const completed = Promise.withResolvers<void>();
     const index = this.calls.length;
@@ -164,6 +169,8 @@ class RequestChannel<Args, Reply> {
     this.waiters.get(index)?.(gate);
     this.waiters.delete(index);
     try {
+      // 钩子在物理入口内执行：已进入、已计数，异常也会被 finally 收尾。
+      onEnter?.();
       // 自动调用也有进入与完成信号，只是不等待放行。
       if (hold) {
         const result = await decision.promise;
@@ -218,14 +225,19 @@ export class FakeHost implements HostPort {
   save(surfaceId: SurfaceId, mutation: Mutation): Promise<SurfaceSnapshot> {
     const recorded = deepCopy(mutation);
     this.saveCalls.push(deepCopy(recorded));
-    this.onSaveReceived?.(mutation);
-    return this.saves.run({ surfaceId, mutation: deepCopy(recorded) }, this.holdSaves, () => {
-      if (surfaceId !== this.snapshot.surfaceId) {
-        throw { code: 'INVALID_FIELD', message: '不是本卡的保存' };
-      }
-      // 正常保存固定进入私有账本：条件写、一次应用并记账。
-      return this.apply(recorded);
-    });
+    return this.saves.run(
+      { surfaceId, mutation: deepCopy(recorded) },
+      this.holdSaves,
+      () => {
+        if (surfaceId !== this.snapshot.surfaceId) {
+          throw { code: 'INVALID_FIELD', message: '不是本卡的保存' };
+        }
+        // 正常保存固定进入私有账本：条件写、一次应用并记账。
+        return this.applyLedger(recorded);
+      },
+      // 观察钩子拿到实际收到的入参；账本捕获的原请求不受影响。
+      () => this.onSaveReceived?.(mutation),
+    );
   }
 
   load(surfaceId: SurfaceId): Promise<SurfaceSnapshot> {
@@ -285,8 +297,8 @@ export class FakeHost implements HostPort {
     for (const listener of [...this.listeners]) listener(event);
   }
 
-  /** 供注入行为在正常路径上继续处理，仍先去重，再检查基线。 */
-  apply(mutation: Mutation): SurfaceSnapshot {
+  /** 私有账本：同号同包返回历史结果；新号检查 CAS、一次应用并记账。 */
+  private applyLedger(mutation: Mutation): SurfaceSnapshot {
     const key = JSON.stringify([this.snapshot.surfaceId, mutation.mutationId]);
     const known = this.byMutationId.get(key);
     if (known !== undefined) {

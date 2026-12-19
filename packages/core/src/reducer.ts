@@ -26,6 +26,11 @@ export interface WorkingCache {
   data: Record<string, unknown> | null;
 }
 
+/** 队列里的差量：S2 规定队列只有 set 与 reset。 */
+export type QueueChange =
+  | { op: 'set'; path: string; value: unknown }
+  | { op: 'reset'; path: string };
+
 /** 工作层折叠的输入。 */
 export interface WorkingLayerInput {
   /** 已确认基线。 */
@@ -34,8 +39,8 @@ export interface WorkingLayerInput {
   ownerChanges?: readonly Change[];
   /** 整卡还原预览的获准路径。 */
   previewPaths?: readonly string[];
-  /** 待发队列。 */
-  queue?: readonly Change[];
+  /** 待发队列：只有 set 与 reset。 */
+  queue?: readonly QueueChange[];
   /** 同卡初值。 */
   initial: Record<string, unknown>;
 }
@@ -85,8 +90,7 @@ export function foldWorkingLayer(
     );
   }
   const queue = input.queue ?? [];
-  const queueReset = queue.findLastIndex((change) => change.op === 'resetAll');
-  applyRange(work, queue, queueReset >= 0 ? queueReset + 1 : 0, queue.length, input.initial, stats);
+  applyRange(work, queue, 0, queue.length, input.initial, stats);
   return work;
 }
 

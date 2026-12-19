@@ -91,17 +91,27 @@ export type RepresentableValue =
  * 字节上限用协议默认的展开字节预算：宽数组本身是合法 JSON，不按节点数拒绝。
  */
 const MAX_VALUE_DEPTH = 512;
-
-/** 展开字节预算：与协议默认限额一致，宿主可再收紧。 */
 const MAX_VALUE_BYTES = DEFAULT_LIMITS.expandedBytes;
+
+/**
+ * 内部控制流标记。
+ *
+ * 只按身份比较：异常对象本身可能是不可反射的代理，读它的属性会再抛。
+ */
+const SHAPE_REJECTED = Symbol('shape-rejected');
+const DEPTH_EXCEEDED = Symbol('depth-exceeded');
+const BYTES_EXCEEDED = Symbol('bytes-exceeded');
 
 type JsonContainer = Record<string, unknown> | unknown[];
 
 interface ValueFrame {
   source: object;
+  /** 副本目标；只检查形状时没有副本。 */
   target: JsonContainer | undefined;
   keys: string[];
   index: number;
+  /** 已累计的子树字节上界。 */
+  bytes: number;
 }
 
 /** 只检查形状，不取得原件所有权。 */
@@ -114,107 +124,145 @@ export function cloneRepresentable(value: unknown, path: string): RepresentableV
   return inspectValue(value, path, true);
 }
 
+/** 标量的规范字节上界：字符串按 UTF-8 上界加引号，数字按十进制长度。 */
+function scalarBytes(value: unknown): number {
+  if (value === null) return 4;
+  if (typeof value === 'boolean') return value ? 4 : 5;
+  if (typeof value === 'number') return String(value).length + 1;
+  return (value as string).length * 3 + 2;
+}
+
+/** 键的规范字节上界：转义后长度加引号与冒号。 */
+function keyBytes(key: string): number {
+  return key.length * 6 + 3;
+}
+
+/**
+ * 单趟遍历：只用自有数据属性的描述符读取值，直接用读到的内容构造副本。
+ *
+ * 字节预算在遍历中累加，共享引用按展开计入；祖先环与形状不合法一律不可表示。
+ */
 function inspectValue(root: unknown, path: string, copy: boolean): RepresentableValue {
+  const owned = copy ? new Map<object, JsonContainer>() : undefined;
+  const completed = new Map<object, number>();
   const ancestors = new Set<object>();
   const stack: ValueFrame[] = [];
-  const owned = copy ? new Map<object, JsonContainer>() : undefined;
 
-  const visit = (value: unknown): unknown => {
-    if (stack.length > MAX_VALUE_DEPTH) {
-      throw new ValueBudgetError('valueDepth', '值的嵌套深度超过检查上限');
-    }
-    if (value === null || typeof value === 'boolean') return value;
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
-    if (typeof value === 'string' && value.isWellFormed()) return value;
-    if (typeof value !== 'object') throw new ValueShapeError('值不是合法的 JSON 标量');
-    if (ancestors.has(value)) throw new ValueShapeError('值包含循环引用');
-
-    const array = Array.isArray(value);
-    if (!array && !isPlainObject(value)) throw new ValueShapeError('值不是普通 JSON 对象');
-    const length = array ? Object.getOwnPropertyDescriptor(value, 'length')?.value : undefined;
-    if (array && typeof length !== 'number') {
-      throw new ValueShapeError('数组长度不可读');
-    }
-    const keys: string[] = [];
-    for (const key of Reflect.ownKeys(value)) {
-      if (array && key === 'length') continue;
-      if (typeof key !== 'string' || !key.isWellFormed()) {
-        throw new ValueShapeError('值包含不能表示的自有键');
-      }
-      if (array && (!isArrayIndex(key) || Number(key) >= (length as number))) {
-        throw new ValueShapeError('数组含有额外属性');
-      }
-      keys.push(key);
-    }
-    if (array && keys.length !== length) throw new ValueShapeError('数组含有空位');
-    let target: JsonContainer | undefined;
-    if (owned !== undefined) {
-      target = owned.get(value);
-      if (target === undefined) {
-        target = array ? [] : {};
-        owned.set(value, target);
-      } else {
-        // 共享节点仍按展开值计数，但不重复写入同一副本。
-        const shared = target;
-        ancestors.add(value);
-        stack.push({ source: value, target: undefined, keys, index: 0 });
-        return shared;
-      }
-    }
-    ancestors.add(value);
-    stack.push({ source: value, target, keys, index: 0 });
-    return target;
-  };
+  const rejectShape = (): RepresentableValue => ({
+    ok: false,
+    error: { code: 'INVALID_FIELD', message: '值不能安全表示为 JSON', path },
+  });
+  const rejectBudget = (limit: string, message: string): RepresentableValue => ({
+    ok: false,
+    error: { code: 'LIMIT_EXCEEDED', message, path, data: { limit } },
+  });
 
   try {
-    const result = visit(root);
-    for (let frame = stack.at(-1); frame !== undefined; frame = stack.at(-1)) {
-      const key = frame.keys[frame.index++];
-      if (key === undefined) {
-        ancestors.delete(frame.source);
+    /**
+     * 打开一个节点。
+     *
+     * 标量直接给出字节；容器推入新帧，字节在帧完成时结算。
+     */
+    const open = (value: unknown): { value: unknown; bytes: number; pending: boolean } => {
+      if (value === null) return { value: null, bytes: scalarBytes(null), pending: false };
+      const kind = typeof value;
+      if (kind === 'boolean') {
+        return { value, bytes: scalarBytes(value), pending: false };
+      }
+      if (kind === 'number') {
+        if (!Number.isFinite(value as number)) throw SHAPE_REJECTED;
+        return { value, bytes: scalarBytes(value), pending: false };
+      }
+      if (kind === 'string') {
+        if (!(value as string).isWellFormed()) throw SHAPE_REJECTED;
+        return { value, bytes: scalarBytes(value), pending: false };
+      }
+      if (kind !== 'object') throw SHAPE_REJECTED;
+      const source = value as object;
+      if (ancestors.has(source)) throw SHAPE_REJECTED;
+      const cached = completed.get(source);
+      if (cached !== undefined) {
+        // 共享引用：按展开计入字节，不再遍历子树。
+        return { value: owned?.get(source), bytes: cached, pending: false };
+      }
+      const array = Array.isArray(source);
+      if (!array && !isPlainObject(source)) throw SHAPE_REJECTED;
+      let length = 0;
+      if (array) {
+        const descriptor = Object.getOwnPropertyDescriptor(source, 'length');
+        if (descriptor === undefined || !Object.hasOwn(descriptor, 'value')) throw SHAPE_REJECTED;
+        length = descriptor.value as number;
+        if (!Number.isSafeInteger(length) || length < 0) throw SHAPE_REJECTED;
+      }
+      const keys: string[] = [];
+      let own = 2;
+      for (const key of Reflect.ownKeys(source)) {
+        if (array && key === 'length') continue;
+        if (typeof key !== 'string' || !(key as string).isWellFormed()) throw SHAPE_REJECTED;
+        if (array && (!isArrayIndex(key) || Number(key) >= length)) throw SHAPE_REJECTED;
+        keys.push(key);
+      }
+      if (array && keys.length !== length) throw SHAPE_REJECTED;
+      if (!array) {
+        for (const key of keys) {
+          own += keyBytes(key);
+        }
+      }
+      if (own > MAX_VALUE_BYTES) throw BYTES_EXCEEDED;
+      if (stack.length >= MAX_VALUE_DEPTH) throw DEPTH_EXCEEDED;
+      let target: JsonContainer | undefined;
+      if (owned !== undefined) {
+        target = array ? [] : {};
+        owned.set(source, target);
+      }
+      ancestors.add(source);
+      stack.push({ source, target, keys, index: 0, bytes: own });
+      return { value: target, bytes: 0, pending: true };
+    };
+
+    const opened = open(root);
+    if (!opened.pending) {
+      // 根是标量。
+      if (opened.bytes > MAX_VALUE_BYTES) throw BYTES_EXCEEDED;
+      return { ok: true, value: opened.value };
+    }
+    const rootValue: unknown = opened.value;
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1] as ValueFrame;
+      if (frame.index >= frame.keys.length) {
         stack.pop();
+        ancestors.delete(frame.source);
+        completed.set(frame.source, frame.bytes);
+        const parent = stack[stack.length - 1];
+        if (parent !== undefined) {
+          parent.bytes += frame.bytes + 1;
+          if (parent.bytes > MAX_VALUE_BYTES) throw BYTES_EXCEEDED;
+        }
         continue;
       }
+      const key = frame.keys[frame.index++] as string;
       const descriptor = Object.getOwnPropertyDescriptor(frame.source, key);
-      if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) {
-        throw new ValueShapeError('值包含访问器或非枚举属性');
+      if (descriptor === undefined || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) {
+        throw SHAPE_REJECTED;
       }
-      const child = visit(descriptor.value);
-      if (frame.target !== undefined) assignOwn(frame.target, key, child);
+      const child = open(descriptor.value);
+      if (!child.pending) {
+        frame.bytes += child.bytes + 1;
+        if (frame.bytes > MAX_VALUE_BYTES) throw BYTES_EXCEEDED;
+      }
+      if (frame.target !== undefined) assignOwn(frame.target, key, child.value);
     }
-    // 规范文本长度是受信预算：宽但浅的值按字节判定，不按节点数拒绝。
-    if (canonicalByteLength(root) > MAX_VALUE_BYTES) {
-      throw new ValueBudgetError('expandedBytes', '值的规范文本超过展开字节预算');
-    }
-    return { ok: true, value: copy ? result : root };
+    return { ok: true, value: rootValue };
   } catch (cause) {
-    if (cause instanceof ValueBudgetError) {
-      return {
-        ok: false,
-        error: {
-          code: 'LIMIT_EXCEEDED',
-          message: cause.message,
-          path,
-          data: { limit: cause.limit },
-        },
-      };
+    if (cause === DEPTH_EXCEEDED) {
+      return rejectBudget('valueDepth', '值的嵌套深度超过检查上限');
     }
-    return {
-      ok: false,
-      error: { code: 'INVALID_FIELD', message: '值不能安全表示为 JSON', path },
-    };
+    if (cause === BYTES_EXCEEDED) {
+      return rejectBudget('expandedBytes', '值的规范文本超过展开字节预算');
+    }
+    return rejectShape();
   }
 }
-
-/** 预算超限：与「不可表示」区分开。 */
-class ValueBudgetError extends Error {
-  constructor(readonly limit: string, message: string) {
-    super(message);
-  }
-}
-
-/** 值形状不合法：循环引用、访问器、稀疏数组等。 */
-class ValueShapeError extends Error {}
 
 /** 数组下标段：规范十进制，不接受前导零与负号。 */
 export function isArrayIndex(segment: string): boolean {

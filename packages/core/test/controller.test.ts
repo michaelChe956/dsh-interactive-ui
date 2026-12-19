@@ -17,6 +17,7 @@ import {
   foldWorkingLayer,
   isolateWorkingCopy,
   readWorkingLayer,
+  type QueueChange,
   type WorkLayerStats,
   type WorkingCache,
 } from '../src/reducer.js';
@@ -190,15 +191,21 @@ describe('草稿控制器', () => {
     expect(host.operationCounts('op_1')).toEqual({ active: 1, peak: 1 });
     expect(host.operationCounts('op_2')).toEqual({ active: 1, peak: 1 });
 
-    // 各自独立放行，互不阻塞。
+    // 一次只放开一个：它完成后另两个仍挂起。
     opOne.release();
+    await first;
+    expect(host.operationCounts('op_1')).toEqual({ active: 0, peak: 1 });
+    expect(host.operationCounts('op_2')).toEqual({ active: 1, peak: 1 });
+    expect(host.activeLoads).toBe(1);
+
     opTwo.release();
+    await second;
+    expect(host.operationCounts('op_2')).toEqual({ active: 0, peak: 1 });
+
     loadGate.release();
-    await Promise.all([load, first, second]);
+    await load;
     expect(host.activeLoads).toBe(0);
     expect(host.maxConcurrentLoads).toBe(1);
-    expect(host.operationCounts('op_1')).toEqual({ active: 0, peak: 1 });
-    expect(host.operationCounts('op_2')).toEqual({ active: 0, peak: 1 });
   });
 
   it('夹具：宿主与控制器共享初值与基线，失配直接报错', async () => {
@@ -285,8 +292,12 @@ describe('草稿控制器', () => {
     expect(load.seq).toBe(1);
     expect(load.surfaceId).toBe('sf_1');
     expect(host.activeLoads).toBe(1);
+    // 按通知的版本放行：不用旧版本响应新通知，也不留下未收尾的补拉。
+    host.snapshot = snapshotWith({ revision: 8, data: { ...initialData(), note: '最新值' } });
     load.release();
-    await drain();
+    await load.completed;
+    expect(host.activeLoads).toBe(0);
+    expect(host.loadCalls).toHaveLength(1);
 
     host.emit({
       type: 'ui_operation',
@@ -371,6 +382,79 @@ describe('草稿控制器', () => {
       const cloned = cloneRepresentable(item.value, '/form/meta');
       expect(cloned.ok, item.name).toBe(false);
     }
+  });
+
+  it('N11-不可信值：只取描述符数据，普通读取陷阱不被执行', () => {
+    let reads = 0;
+    const target = { tag: '甲' };
+    const proxy = new Proxy(target, {
+      get(_source, key) {
+        reads += 1;
+        return '被替换';
+      },
+      getOwnPropertyDescriptor(source, key) {
+        return Object.getOwnPropertyDescriptor(source, key);
+      },
+    });
+
+    const checked = checkRepresentable(proxy, '/form/meta');
+    expect(checked.ok).toBe(true);
+    expect(reads).toBe(0);
+
+    const cloned = cloneRepresentable(proxy, '/form/meta');
+    expect(cloned.ok).toBe(true);
+    if (!cloned.ok) {
+      throw new Error('期望可表示');
+    }
+    // 结果只来自描述符数据，不来自普通读取。
+    expect(cloned.value).toEqual({ tag: '甲' });
+    expect(reads).toBe(0);
+  });
+
+  it('N11-不可信值：逐层共享的结构在字节上限处早停', () => {
+    let reads = 0;
+    const counted = (source: Record<string, unknown>): Record<string, unknown> =>
+      new Proxy(source, {
+        getOwnPropertyDescriptor(target, key) {
+          reads += 1;
+          return Object.getOwnPropertyDescriptor(target, key);
+        },
+      });
+    const leaf = counted({ a: 1 });
+    let node = leaf;
+    for (let index = 0; index < 40; index += 1) {
+      node = counted({ left: node, right: node });
+    }
+
+    const checked = checkRepresentable(node, '/form/meta');
+    expect(checked.ok).toBe(false);
+    if (checked.ok) {
+      throw new Error('期望超预算');
+    }
+    expect(checked.error.code).toBe('LIMIT_EXCEEDED');
+    expect(checked.error.data).toMatchObject({ limit: 'expandedBytes' });
+    // 遍历被截断：没有访问到最后一层（完整展开要读 81 次）。
+    expect(reads).toBeLessThan(60);
+  });
+
+  it('N11-不可信值：反射钩子抛出不透明对象时返回逻辑错误', () => {
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    const hostile = new Proxy(
+      {},
+      {
+        ownKeys() {
+          throw revoked.proxy;
+        },
+      },
+    );
+    const checked = checkRepresentable(hostile, '/form/meta');
+    expect(checked.ok).toBe(false);
+    if (checked.ok) {
+      throw new Error('期望拒绝');
+    }
+    expect(checked.error.code).toBe('INVALID_FIELD');
+    expect(checked.error.path).toBe('/form/meta');
   });
 
   it('N11-不可信值：属性检查不执行数组访问器且反射异常返回逻辑错误', () => {
@@ -518,7 +602,7 @@ describe('草稿控制器', () => {
     const input = {
       saved: { note: '现值', other: 5 },
       previewPaths: ['/note'],
-      queue: [{ op: 'set', path: '/other', value: 6 }] as Change[],
+      queue: [{ op: 'set', path: '/other', value: 6 }] as QueueChange[],
       initial: { note: '初值' },
     };
 
@@ -2439,13 +2523,7 @@ describe('草稿控制器', () => {
 
   it('12-回执：查询返回错号时不入表', async () => {
     const { controller, host } = setup();
-    host.nextReceipt = () => ({
-      operationId: 'op_别的',
-      actionId: 'analyze',
-      status: 'succeeded',
-      statusVersion: 9,
-      revision: 7,
-    });
+    host.holdOperations = true;
     host.emit({
       type: 'ui_operation',
       surfaceId: 'sf_1',
@@ -2453,6 +2531,16 @@ describe('草稿控制器', () => {
       operationId: 'op_1',
       statusVersion: 9,
     });
+    // 错号是违规响应：走 replyRaw，不走正常读取结果。
+    const call = await host.waitForOperation('op_1');
+    call.replyRaw({
+      operationId: 'op_别的',
+      actionId: 'analyze',
+      status: 'succeeded',
+      statusVersion: 9,
+      revision: 7,
+    });
+    await call.completed;
     await drain();
     expect(controller.snapshot.receipts ?? []).toEqual([]);
   });
