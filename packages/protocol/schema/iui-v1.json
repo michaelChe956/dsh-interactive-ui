@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://dsh.example/iui/iui-v1.json",
   "title": "IUI/1 受限协议",
-  "description": "通用交互消息插件的受限协议发布物：模型意图、组件目录、动作、数据值与限额常量。与 packages/protocol 的校验器同版发布，Go 侧消费同一份文件。根入口约束实例；表单数据 Schema 里带 properties 或 items 的节点必须显式声明 type（见 dataSchema），其余子集规则由校验器另行把关。",
+  "description": "通用交互消息插件的受限协议发布物：模型意图、组件目录、动作、数据值与限额常量。与 packages/protocol 的校验器同版发布，Go 侧消费同一份文件。根入口约束实例；表单数据 Schema（只作用于 Form 组件的 schema）里带 properties 或 items 的节点必须显式声明 type（见 dataSchema），其余子集规则由校验器另行把关。",
   "oneOf": [
     { "$ref": "#/$defs/intent" },
     { "$ref": "#/$defs/snapshot" }
@@ -113,6 +113,7 @@
     },
     "component": {
       "type": "object",
+      "description": "组件；固定字段之外允许渲染器自有的附加属性。schema 对所有组件都只要求是对象：只有 Form 把它当作表单数据 Schema（受限子集，见 dataSchema），其余组件原样保留、不产生字段声明。",
       "required": ["id", "type"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
@@ -160,9 +161,21 @@
         "actionId": { "type": "string", "minLength": 1 },
         "writable": { "enum": ["none", "user", "ai", "both"] },
         "fieldMeta": { "type": "array", "items": { "$ref": "#/$defs/fieldMeta" } },
-        "schema": { "$ref": "#/$defs/dataSchema" },
+        "schema": {
+          "type": "object",
+          "description": "组件自有的 schema；只有 Form 的 schema 按 dataSchema 校验。"
+        },
         "uiSchema": { "type": "object" }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "Form" } } },
+          "then": {
+            "if": { "required": ["schema"] },
+            "then": { "properties": { "schema": { "$ref": "#/$defs/dataSchema" } } }
+          }
+        }
+      ]
     },
     "actionRequest": {
       "type": "object",

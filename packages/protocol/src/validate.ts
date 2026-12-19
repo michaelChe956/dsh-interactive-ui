@@ -1782,6 +1782,10 @@ export function validateComponentRules(component: Component, path: string): IUIE
       }
     }
   }
+  // 只有 Form 的 schema 是表单数据 Schema；其余组件的 schema 是对象扩展，原样保留，但外层必须是普通对象。
+  if (component.type !== 'Form' && component.schema !== undefined && !isPlainObject(component.schema)) {
+    return fail('INVALID_FIELD', '非表单组件的 schema 必须是普通对象', { path: `${path}/schema` });
+  }
   if (component.type === 'Form') {
     if (component.schema !== undefined) {
       const schemaError = validateSchemaSubset(component.schema, `${path}/schema`);

@@ -1,5 +1,5 @@
 {
-  "description": "Form 数据 Schema 子集的一致性向量：描述数据值的节点只要出现 properties 或 items，就必须显式声明 type 为 object 或 array，否则整份输入以 INVALID_FIELD 拒绝并指向该节点；显式类型优先于同时出现的另一组关键字。向量是完整快照的 JSON 文本，宿主快照与模型内联意图入口判定一致。",
+  "description": "Form 数据 Schema 子集的一致性向量：描述数据值的节点只要出现 properties 或 items，就必须显式声明 type 为 object 或 array，否则整份输入以 INVALID_FIELD 拒绝并指向该节点；显式类型优先于同时出现的另一组关键字。该规则只作用于 Form 组件的 schema；其余组件的 schema 只要求是对象，内容原样保留、不产生字段声明。向量是完整快照的 JSON 文本，发布 Schema、宿主快照与模型内联意图入口判定一致。",
   "cases": [
     {
       "name": "显式 object 带 properties 通过",
@@ -75,6 +75,56 @@
     {
       "name": "type 为 string 却带 properties 被拒绝",
       "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"string\",\"properties\":{\"amount\":{\"type\":\"string\"}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/view/components/form/schema"
+      }
+    },
+    {
+      "name": "Text 的对象扩展通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"text\"]},{\"id\":\"text\",\"type\":\"Text\",\"schema\":{\"properties\":{\"note\":{\"type\":\"string\"}}}}],\"actions\":[]},\"data\":{},\"actions\":[]}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "Choice 的对象扩展通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"period\"]},{\"id\":\"period\",\"type\":\"Choice\",\"bind\":\"/period\",\"options\":[{\"value\":\"7d\",\"label\":\"近七天\"}],\"schema\":{\"properties\":{\"note\":{\"type\":\"string\"}}}}],\"actions\":[]},\"data\":{\"period\":\"7d\"},\"actions\":[]}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "非表单的 schema 为数字被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"text\"]},{\"id\":\"text\",\"type\":\"Text\",\"schema\":7}],\"actions\":[]},\"data\":{},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/view/components/text/schema"
+      }
+    },
+    {
+      "name": "非表单的 schema 为数组被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"text\"]},{\"id\":\"text\",\"type\":\"Text\",\"schema\":[]}],\"actions\":[]},\"data\":{},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/view/components/text/schema"
+      }
+    },
+    {
+      "name": "非表单的 schema 为 null 被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"text\"]},{\"id\":\"text\",\"type\":\"Text\",\"schema\":null}],\"actions\":[]},\"data\":{},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/view/components/text/schema"
+      }
+    },
+    {
+      "name": "表单带同形对象扩展仍被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"properties\":{\"note\":{\"type\":\"string\"}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
       "expected": {
         "ok": false,
         "code": "INVALID_FIELD",

@@ -1857,6 +1857,29 @@ describe('跨语言一致性向量', () => {
       }
     }
   });
+
+  it('Schema 向量：发布 Schema 与宿主快照、模型内联两个入口同判', () => {
+    const vector = readVector('schema.json') as {
+      cases: {
+        name: string;
+        snapshot: string;
+        expected: { ok: true } | { ok: false; code: IUIErrorCode; path?: string };
+      }[];
+    };
+    const validate = new Ajv2020({ strict: false, allErrors: true }).compile(readSchema());
+    for (const testCase of vector.cases) {
+      const snapshotRaw = expectOk(parseStrictJSON(testCase.snapshot)) as Record<string, unknown>;
+      const intent = {
+        kind: 'present',
+        title: '结构校验',
+        summary: '校验数据 Schema 子集。',
+        view: snapshotRaw.view,
+        data: snapshotRaw.data,
+      };
+      expect(validate(snapshotRaw), `${testCase.name}（发布 Schema 快照）`).toBe(testCase.expected.ok);
+      expect(validate(intent), `${testCase.name}（发布 Schema 内联）`).toBe(testCase.expected.ok);
+    }
+  });
 });
 
 describe('发布 Schema 与校验器一致', () => {
@@ -4481,6 +4504,133 @@ describe('声明索引回归', () => {
         }
       }
       expect(checked).toBeGreaterThan(100);
+    });
+  });
+
+  describe('F06 表单数据 Schema 规则只作用于 Form 组件', () => {
+    /** 与会被 F05 拒绝的 Form Schema 同形的对象：带 properties 而没有显式 type。 */
+    const sameShape = { properties: { note: { type: 'string' } } };
+    /** 非 Form 的对象扩展：同形之外还带子集外的关键字——它不进受限子集校验，内容原样保留。 */
+    const extension = { ...sameShape, 'x-renderer': { grid: [1, 2] }, additionalProperties: false };
+    const NON_OBJECTS: { name: string; schema: unknown }[] = [
+      { name: '数字', schema: 7 },
+      { name: '数组', schema: [] },
+      { name: 'null', schema: null },
+    ];
+    const ISSUED_SCHEMA = { type: 'object', properties: { amount: { type: 'string' } } };
+    const compileSchema = () => new Ajv2020({ strict: false, allErrors: true }).compile(readSchema());
+
+    /** 由组件清单组装的模型内联展示意图。 */
+    const present = (children: Component[], data: Record<string, unknown>): Record<string, unknown> => ({
+      kind: 'present',
+      title: '标题',
+      summary: '摘要',
+      view: stackView(children),
+      data,
+    });
+
+    /** 模板登记、模型内联、宿主快照与发布 Schema 四路同判：都拒绝，路径指向第一个组件的 schema。 */
+    function expectSchemaRejected(children: Component[], data: Record<string, unknown>, label: string): void {
+      const id = children[0]?.id ?? '';
+      const registered = expectErr(createSourceRegistry().register(templateOf(children)));
+      expect(registered.code, `${label}（模板登记）`).toBe('INVALID_FIELD');
+      expect(registered.path, `${label}（模板登记）`).toBe(`/components/${id}/schema`);
+      const view = stackView(children);
+      const results: [string, Result<unknown>][] = [
+        ['模型内联', validateIntent(present(children, data), CAPS)],
+        ['宿主快照', validateSnapshot(snapshotRaw(view, data), CAPS)],
+      ];
+      for (const [entry, result] of results) {
+        const error = expectErr(result);
+        expect(error.code, `${label}（${entry}）`).toBe('INVALID_FIELD');
+        expect(error.path, `${label}（${entry}）`).toBe(`/view/components/${id}/schema`);
+      }
+      const validate = compileSchema();
+      expect(validate(present(children, data)), `${label}（发布 Schema 内联）`).toBe(false);
+      expect(validate(snapshotRaw(view, data)), `${label}（发布 Schema 快照）`).toBe(false);
+    }
+
+    /** 四路同判：都通过；两个校验入口返回的视图里，第一个组件的 schema 原样保留。 */
+    function expectSchemaAccepted(children: Component[], data: Record<string, unknown>, label: string): void {
+      const id = children[0]?.id ?? '';
+      expect(createSourceRegistry().register(templateOf(children)).ok, `${label}（模板登记）`).toBe(true);
+      const intent = expectOk(validateIntent(present(children, data), CAPS));
+      if (intent.kind !== 'present') {
+        throw new Error('期望展示意图');
+      }
+      const view = stackView(children);
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(view, data), CAPS));
+      for (const [entry, result] of [
+        ['模型内联', intent.view],
+        ['宿主快照', snapshot.view],
+      ] as const) {
+        const component = inlineView(result).components.find((candidate) => candidate.id === id);
+        expect(component?.schema, `${label}（${entry}）`).toEqual(extension);
+      }
+      const validate = compileSchema();
+      expect(validate(present(children, data)), `${label}（发布 Schema 内联）`).toBe(true);
+      expect(validate(snapshotRaw(view, data)), `${label}（发布 Schema 快照）`).toBe(true);
+    }
+
+    it('非表单对象扩展不触发 F05', () => {
+      expectSchemaAccepted([{ id: 'text', type: 'Text', schema: extension }], {}, 'Text');
+      expectSchemaAccepted(
+        [
+          {
+            id: 'period',
+            type: 'Choice',
+            bind: '/period',
+            options: [
+              { value: '7d', label: '近七天' },
+              { value: '30d', label: '近三十天' },
+            ],
+            schema: extension,
+          },
+        ],
+        { period: '7d' },
+        'Choice',
+      );
+    });
+
+    it('非表单的 schema 不是对象时拒绝并指向该组件的 schema', () => {
+      for (const { name, schema } of NON_OBJECTS) {
+        expectSchemaRejected([{ id: 'text', type: 'Text', schema }], {}, `Text 的 schema 为${name}`);
+      }
+    });
+
+    it('非表单的对象扩展不产生字段声明', () => {
+      const view = stackView([{ id: 'text', type: 'Text', bind: '/form', schema: extension }]);
+      const data = { form: { note: 'x' } };
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(view, data), CAPS));
+      expect(aiWritablePaths(snapshot.view)).toEqual([]);
+      expect(userWritablePaths(snapshot.view)).toEqual([]);
+      resetRejected(snapshot, '/form/note');
+      const protectedError = expectCode(
+        validateSnapshot(snapshotRaw(view, data, { protected: ['/form/note'] }), CAPS),
+        'INVALID_FIELD',
+      );
+      expect(protectedError.path).toBe('/protected/0');
+    });
+
+    it('表单的同形对象仍按 F05 拒绝', () => {
+      expectSchemaRejected([formComponent('form', sameShape)], { form: {} }, 'Form');
+    });
+
+    it('没有自带 Schema 的 Form 仍继承签发规则', () => {
+      const form: Component = { id: 'form', type: 'Form', bind: '/form' };
+      const expanded = sourceFixture(templateOf([form])).expand(
+        { form: { amount: '1' } },
+        [field('/form/amount', 'both', '金额')],
+        ISSUED_SCHEMA,
+      );
+      const inherited = inlineView(expanded.view).components.find((component) => component.id === 'form');
+      expect(inherited?.schema).toEqual(ISSUED_SCHEMA);
+      // 展开结果组装成快照后校验器与发布 Schema 都通过；发布 Schema 不强制 Form 自带规则。
+      const snapshot = expandedRaw(expanded);
+      expect(validateSnapshot(snapshot, CAPS).ok).toBe(true);
+      const validate = compileSchema();
+      expect(validate(snapshot)).toBe(true);
+      expect(validate(present([form], { form: {} }))).toBe(true);
     });
   });
 
