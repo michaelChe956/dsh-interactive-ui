@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { defaultTheme } from '../src/index.js';
-import { SRC, at, sourceFiles } from './sources.js';
+import { SRC, at, colorLiterals, sourceFiles } from './sources.js';
 
 /** 视觉分册 §7 的 17 个颜色变量（原型 :root）。 */
 const SECTION7 = {
@@ -30,9 +30,6 @@ const SECTION7 = {
   '--shadow': '0 1px 3px rgba(30,40,70,.06),0 6px 18px rgba(30,40,70,.05)',
 } as const;
 
-/** 颜色字面量的三种写法。 */
-const COLOR_LITERAL = /#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(/;
-
 describe('主题端口', () => {
   it('defaultTheme 提供视觉分册 §7 的 17 个颜色变量与字体栈', () => {
     expect(Object.keys(SECTION7)).toHaveLength(17);
@@ -44,29 +41,43 @@ describe('主题端口', () => {
     });
   });
 
-  it('源码里除 defaultTheme 与 theme.css 的变量定义外没有颜色字面量', () => {
+  it('源码里除 defaultTheme 定义与 theme.css 变量声明的值以外没有颜色字面量', () => {
     const offenders: string[] = [];
-    for (const file of sourceFiles(SRC)) {
-      // defaultTheme 是颜色字面量唯一的 TypeScript 落点。
-      if (file === join(SRC, 'theme.ts')) {
-        continue;
+    for (const file of sourceFiles()) {
+      for (const { line, text } of colorLiterals(readFileSync(file, 'utf8'), 'ts')) {
+        offenders.push(`${at(file, line - 1)} ${text}`);
       }
-      readFileSync(file, 'utf8')
-        .split('\n')
-        .forEach((line, index) => {
-          if (COLOR_LITERAL.test(line)) {
-            offenders.push(`${at(file, index)} ${line.trim()}`);
-          }
-        });
     }
-
-    const css = readFileSync(join(SRC, 'theme.css'), 'utf8').replace(/--[A-Za-z0-9-]+\s*:[^;{}]*;/g, '');
-    css.split('\n').forEach((line, index) => {
-      if (COLOR_LITERAL.test(line)) {
-        offenders.push(`theme.css:${index + 1} ${line.trim()}`);
-      }
-    });
-
+    for (const { line, text } of colorLiterals(readFileSync(join(SRC, 'theme.css'), 'utf8'), 'css')) {
+      offenders.push(`theme.css:${line} ${text}`);
+    }
     expect(offenders).toEqual([]);
+  });
+
+  it('颜色扫描只放行 defaultTheme 定义内部的字面量', () => {
+    const definition = "export const defaultTheme: Theme = {\n  variables: { '--ink': '#123456' },\n};";
+    expect(colorLiterals(definition, 'ts')).toEqual([]);
+    // defaultTheme 之外的同名取值照常报出，行号按原文计。
+    expect(colorLiterals(`${definition}\nexport const accent = '#654321';\n`, 'ts')).toEqual([
+      { line: 4, text: "export const accent = '#654321';" },
+    ]);
+    // defaultTheme 之前的内容不被吞掉。
+    expect(colorLiterals(`const before = 'rgb(1, 2, 3)';\n${definition}`, 'ts')).toEqual([
+      { line: 1, text: "const before = 'rgb(1, 2, 3)';" },
+    ]);
+  });
+
+  it('颜色扫描只放行 CSS 自定义属性声明的值，并保留行号', () => {
+    const css = [
+      '.a {',
+      '  --shadow:',
+      '    0 1px 3px rgba(30,40,70,.06),',
+      '    0 6px 18px rgba(30,40,70,.05);',
+      '  color: #abcdef;',
+      '  background: var(--shadow);',
+      '  --chip: #fff;',
+      '}',
+    ].join('\n');
+    expect(colorLiterals(css, 'css')).toEqual([{ line: 5, text: 'color: #abcdef;' }]);
   });
 });

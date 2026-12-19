@@ -1,9 +1,10 @@
 /**
  * 内存假控制器：与 @iui/core 的 SurfaceController 同一接口，只在内存里保存快照与状态。
  *
- * 真实控制器带私有字段，测试替身无法直接实现它，只能经 unknown 断言；断言之后外壳只应调用
- * snapshot、data、revoked、unsaved、inFlight、issues、validationFresh、conflict、closeView、
- * subscribe、dispose。其余成员按真实接口的签名占位，访问即抛错：外壳一旦越过这份清单，用例立刻暴露。
+ * 真实控制器带私有字段，测试替身无法直接实现它，只能经 unknown 断言；断言之后外壳只应读取
+ * snapshot、revoked、unsaved、inFlight、validationFresh、conflict、generation，并调用 closeView、
+ * subscribe。其余成员按真实接口的签名占位，访问即抛错：外壳只在渲染器发出对应意图时才经 emit 调到它们，
+ * 越过这份清单的访问在用例里立刻暴露。
  * 图鉴经 Vite 别名引入同一份文件；这里只做类型引用，运行时不加载 @iui/core。
  */
 import type { ConflictState, SurfaceController } from '@iui/core';
@@ -11,7 +12,7 @@ import type { Change, Issue, SurfaceSnapshot } from '@iui/protocol';
 
 type Real = SurfaceController;
 /** 本轮用到的成员。 */
-type Used = 'snapshot' | 'data' | 'revoked' | 'unsaved' | 'inFlight' | 'issues' | 'validationFresh' | 'conflict' | 'closeView' | 'subscribe' | 'dispose';
+type Used = 'snapshot' | 'data' | 'revoked' | 'unsaved' | 'inFlight' | 'issues' | 'validationFresh' | 'conflict' | 'generation' | 'closeView' | 'subscribe' | 'dispose';
 /** 其余成员：签名取自真实接口，接口变化时这里的类型随之变化。 */
 type Rest = Exclude<keyof Real, Used>;
 /** 成员类型：方法取返回值，属性取自身。 */
@@ -37,6 +38,7 @@ export class FakeSurfaceController {
   private readonly listeners = new Set<() => void>();
   /** closeView() 的调用次数。 */
   closeViewCalls = 0;
+  private editGeneration = 0;
 
   constructor(snapshot: SurfaceSnapshot, flags: Partial<FakeFlags> = {}) {
     this.current = snapshot;
@@ -79,6 +81,11 @@ export class FakeSurfaceController {
     return this.flags.validationFresh;
   }
 
+  /** 本地编辑代次：每次 update 加一，与真实控制器的「每次本地变化加一」同向。 */
+  get generation(): Real['generation'] {
+    return this.editGeneration;
+  }
+
   get conflict(): Real['conflict'] {
     return this.flags.conflict;
   }
@@ -110,6 +117,7 @@ export class FakeSurfaceController {
       this.current = snapshot;
     }
     this.flags = { ...this.flags, ...flags };
+    this.editGeneration += 1;
     for (const listener of this.listeners) {
       listener();
     }
@@ -121,10 +129,6 @@ export class FakeSurfaceController {
 
   get pending(): ValueOf<'pending'> {
     return unused('pending');
-  }
-
-  get generation(): ValueOf<'generation'> {
-    return unused('generation');
   }
 
   get canSubmit(): ValueOf<'canSubmit'> {

@@ -6,7 +6,7 @@
  * 渲染器在 beforeAll 里各登记一次：同一 type 重复登记会抛错，用例之间共享同一份定义。
  */
 import { readFileSync } from 'node:fs';
-import { useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ConflictState } from '@iui/core';
@@ -17,6 +17,7 @@ import {
   hasRenderer,
   registerRenderer,
   type RendererDefinition,
+  type SurfaceIntent,
   type Theme,
 } from '../src/index.js';
 import { FakeSurfaceController, asController, type FakeFlags } from './fake-controller.js';
@@ -28,6 +29,7 @@ import { at, sourceFiles } from './sources.js';
 const TEXT: RendererDefinition = {
   type: 'Text',
   version: '1.0.0',
+  validateProps: () => true,
   render: (props) => (
     <p data-testid="text">
       {String(props.label ?? '')}
@@ -41,14 +43,15 @@ const TEXT: RendererDefinition = {
 const INPUT: RendererDefinition = {
   type: 'TextInput',
   version: '1.0.0',
+  validateProps: () => true,
   render: (props, ctx) => (
-    <label data-editable={ctx.editable}>
+    <label>
       <span>{props.label}</span>
       <input id={`${ctx.idPrefix}-input`} data-testid="input" defaultValue="" />
     </label>
   ),
   readonlyFallback: (props, ctx) => (
-    <span data-testid="readonly-input" data-editable={ctx.editable}>
+    <span data-testid="readonly-input">
       {props.label}
       （只读）
     </span>
@@ -58,27 +61,30 @@ const INPUT: RendererDefinition = {
 const NUMBER: RendererDefinition = {
   type: 'NumberInput',
   version: '1.0.0',
+  validateProps: () => true,
   render: () => <input data-testid="number" />,
 };
 
 const GROUP: RendererDefinition = {
   type: 'Group',
   version: '1.0.0',
+  validateProps: () => true,
   render: (props) => <h3 data-testid="group-title">{props.label}</h3>,
 };
 
 const ACTIONS: RendererDefinition = {
   type: 'ActionBar',
   version: '1.0.0',
+  validateProps: () => true,
   render: (_props, ctx) => (
     <div data-testid="actions">
       <button type="button" onClick={() => ctx.announce('已展开说明')}>
         播报
       </button>
-      <button type="button" onClick={() => ctx.emitLocal('explain')}>
+      <button type="button" onClick={() => ctx.emit({ type: 'local-action', actionId: 'explain' })}>
         解释
       </button>
-      <button type="button" onClick={() => ctx.emitLocal('pick', { id: 7 })}>
+      <button type="button" onClick={() => ctx.emit({ type: 'local-action', actionId: 'pick', payload: { id: 7 } })}>
         选择
       </button>
     </div>
@@ -89,11 +95,62 @@ const ACTIONS: RendererDefinition = {
 const CHART: RendererDefinition = {
   type: 'Chart',
   version: '1.0.0',
+  validateProps: () => true,
   render: (props) => {
     if (props.label !== '正常') {
       throw new Error('渲染器出错');
     }
     return <p data-testid="chart">{props.label}</p>;
+  },
+};
+
+/** 记录渲染与只读回退各自拿到的上下文形状。 */
+const probes: Array<{ path: 'render' | 'readonlyFallback'; keys: string[]; stateKeys: string[] }> = [];
+/** 渲染路径上要发出的意图及其结果。 */
+const pendingIntents: SurfaceIntent[] = [];
+const emitResults: unknown[] = [];
+
+const PROBE: RendererDefinition = {
+  type: 'Choice',
+  version: '1.0.0',
+  validateProps: () => true,
+  render: (_props, ctx) => {
+    probes.push({ path: 'render', keys: Object.keys(ctx), stateKeys: 'state' in ctx ? Object.keys(ctx.state) : [] });
+    return (
+      <button
+        type="button"
+        data-testid="choice"
+        onClick={() => {
+          for (const intent of pendingIntents) emitResults.push(ctx.emit(intent));
+        }}
+      >
+        选项
+      </button>
+    );
+  },
+  readonlyFallback: (_props, ctx) => {
+    probes.push({ path: 'readonlyFallback', keys: Object.keys(ctx), stateKeys: 'state' in ctx ? Object.keys(ctx.state) : [] });
+    for (const intent of pendingIntents) emitResults.push(ctx.emit(intent));
+    return <span data-testid="choice-readonly">选项（只读）</span>;
+  },
+};
+
+/** 忽略坏字段、照样输出控件的渲染器：只有外壳在调用前拒绝坏数据，坏组件才渲染不出控件。 */
+const FORM: RendererDefinition = {
+  type: 'Form',
+  version: '1.0.0',
+  validateProps: () => true,
+  render: () => <input data-testid="form-input" />,
+};
+
+let dateRenders = 0;
+const DATE: RendererDefinition = {
+  type: 'DateInput',
+  version: '1.0.0',
+  validateProps: (props) => props.label !== '拒绝',
+  render: () => {
+    dateRenders += 1;
+    return <input data-testid="date-input" />;
   },
 };
 
@@ -172,7 +229,7 @@ const STATUS_LABEL: Record<SurfaceStatus, string> = {
 const EDITABLE = 'input, textarea, select, button:not(.iui-surface__close)';
 
 beforeAll(() => {
-  for (const definition of [TEXT, INPUT, NUMBER, GROUP, ACTIONS, CHART]) {
+  for (const definition of [TEXT, INPUT, NUMBER, GROUP, ACTIONS, CHART, PROBE, FORM, DATE]) {
     registerRenderer(definition);
   }
 });
@@ -191,6 +248,9 @@ describe('渲染器登记', () => {
     expect(() => registerRenderer({ ...TEXT, render: undefined as unknown as RendererDefinition['render'] })).toThrow(
       /render/,
     );
+    expect(() =>
+      registerRenderer({ ...TEXT, type: 'Badge', validateProps: undefined as unknown as RendererDefinition['validateProps'] }),
+    ).toThrow(/validateProps/);
     expect(hasRenderer('Text')).toBe(true);
     expect(hasRenderer('Table')).toBe(false);
   });
@@ -303,11 +363,134 @@ describe('渲染器登记', () => {
       '系统填写（只读）',
       'AI 建议（只读）',
     ]);
-    expect([...container.querySelectorAll('[data-testid="readonly-input"]')].every((n) => n.getAttribute('data-editable') === 'false')).toBe(true);
     expect(container.querySelector('[data-iui-id="n"] input, [data-iui-id="a"] input, [data-iui-id="x"] input')).toBeNull();
     expect(container.querySelector('[data-iui-id="x"] .iui-unknown')?.textContent).toBe('数量：只读内容');
     expect(container.querySelectorAll('[data-iui-id="g"] input')).toHaveLength(2);
-    expect(container.querySelector('[data-iui-id="u"] label')?.getAttribute('data-editable')).toBe('true');
+  });
+
+  it('根组件 ID 更换时不沿用旧 DOM 与旧控件值', () => {
+    const fake = inline([input('a', '甲')]);
+    const { container } = render(<SurfaceView controller={asController(fake)} mode="inline" />);
+    const before = container.querySelector('[data-iui-id="a"] input') as HTMLInputElement;
+    fireEvent.change(before, { target: { value: '草稿' } });
+
+    act(() => fake.update({ snapshot: snapshot([input('b', '乙')]) }));
+    const after = container.querySelector('[data-iui-id="b"] input') as HTMLInputElement | null;
+    expect(after).not.toBe(before);
+    expect(after?.value).toBe('');
+  });
+
+  it('协议固定属性不合法的组件在调用渲染器前就回退为安全文本', () => {
+    const bad: unknown[] = [
+      { id: 'f1', type: 'Form', fieldMeta: [null] },
+      { id: 'f2', type: 'Form', fieldMeta: [{ path: 'name', label: '姓名', writable: 'user' }] },
+      { id: 'f3', type: 'Form', fieldMeta: [{ path: '/name', label: '', writable: 'user' }] },
+      { id: 'f4', type: 'Form', options: [null] },
+      { id: 't1', type: 'TextInput', label: '字段', fieldMeta: [{ path: '/name', label: '姓名', writable: 'user' }] },
+      { id: 't2', type: 'TextInput', label: '字段', schema: '不是对象' },
+      { id: 't4', type: 'TextInput', label: '字段', schema: {} },
+      { id: 't5', type: 'TextInput', label: '字段', uiSchema: {} },
+      { id: 'f5', type: 'Form', schema: [] },
+      { id: 'f6', type: 'Form', uiSchema: false },
+      { id: 'g1', type: 'Group', label: '分组', writable: 'user' },
+      JSON.parse('{"id":"t3","type":"TextInput","label":"字段","constructor":"污染"}'),
+    ];
+    const controls = '[data-testid="form-input"], [data-testid="input"], [data-testid="group-title"]';
+    for (const component of bad) {
+      const container = render(<SurfaceView controller={asController(inline([component as Component]))} mode="inline" />).container;
+      expect(container.querySelector(controls)).toBeNull();
+      expect(container.querySelector('.iui-unknown')).not.toBeNull();
+      cleanup();
+    }
+  });
+
+  it('validateProps 拒绝或抛错的组件不调用渲染器', () => {
+    registerRenderer({
+      ...DATE,
+      type: 'FileList',
+      validateProps: () => {
+        throw new Error('校验抛错');
+      },
+    });
+    dateRenders = 0;
+    const mount = (component: Component) =>
+      render(<SurfaceView controller={asController(inline([component]))} mode="inline" />).container;
+    for (const component of [
+      { id: 'd', type: 'DateInput', label: '拒绝' },
+      { id: 'f', type: 'FileList', label: '任意' },
+    ]) {
+      const container = mount(component as Component);
+      expect(container.querySelector('[data-testid="date-input"]')).toBeNull();
+      expect(container.querySelector('.iui-unknown')?.textContent).toBe('无法显示的内容');
+      cleanup();
+    }
+    expect(dateRenders).toBe(0);
+    expect(mount({ id: 'd', type: 'DateInput', label: '通过' }).querySelector('[data-testid="date-input"]')).not.toBeNull();
+  });
+
+  it('渲染器与只读回退的上下文不含任何控制器命令', () => {
+    probes.length = 0;
+    const fake = inline([
+      { id: 'g', type: 'Group', children: ['c', 'r'] },
+      { id: 'c', type: 'Choice', label: '类型', bind: '/kind', writable: 'user' },
+      { id: 'r', type: 'Choice', label: '系统给定', bind: '/given', writable: 'none' },
+    ]);
+    render(<SurfaceView controller={asController(fake)} mode="inline" />);
+    const COMMANDS = ['edit', 'flush', 'dispose', 'applyRemote', 'confirmResetAll', 'controller'];
+    expect(probes.map((probe) => probe.path)).toEqual(expect.arrayContaining(['readonlyFallback', 'render']));
+    for (const probe of probes) {
+      expect(COMMANDS.filter((name) => probe.keys.includes(name))).toEqual([]);
+      expect(COMMANDS.filter((name) => probe.stateKeys.includes(name))).toEqual([]);
+      expect(probe.stateKeys).toEqual(expect.arrayContaining(['data', 'snapshot', 'unsaved', 'revoked']));
+    }
+  });
+
+  it('渲染器经 emit 提交的意图映射到控制器方法并原样返回结果', async () => {
+    pendingIntents.splice(0);
+    emitResults.length = 0;
+    const fake = inline([{ id: 'c', type: 'Choice', label: '类型', bind: '/kind', writable: 'user' }]);
+    const edited = { ok: true, changed: true };
+    const saved = { ok: true };
+    const edit = vi.spyOn(fake, 'edit').mockReturnValue(edited);
+    const flush = vi.spyOn(fake, 'flush').mockResolvedValue(saved);
+    render(<SurfaceView controller={asController(fake)} mode="inline" />);
+    pendingIntents.push({ type: 'edit', path: '/kind', value: 'A' }, { type: 'flush' });
+    fireEvent.click(screen.getByTestId('choice'));
+    expect(edit).toHaveBeenCalledWith('/kind', 'A');
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(emitResults[0]).toBe(edited);
+    await expect(emitResults[1]).resolves.toBe(saved);
+  });
+
+  it('只读回退发出的写意图被拒绝，不会触发保存或还原', async () => {
+    pendingIntents.splice(0);
+    emitResults.length = 0;
+    pendingIntents.push(
+      { type: 'flush' },
+      { type: 'edit', path: '/given', value: 'x' },
+      { type: 'reset', path: '/given' },
+      { type: 'reset-all-confirm', request: { token: 't', count: 1, revision: 1, generation: 1 } },
+      { type: 'local-action', actionId: 'explain' },
+    );
+    const fake = inline([{ id: 'r', type: 'Choice', label: '系统给定', bind: '/given', writable: 'none' }]);
+    const flush = vi.spyOn(fake, 'flush').mockResolvedValue({ ok: true });
+    const edit = vi.spyOn(fake, 'edit').mockReturnValue({ ok: true, changed: true });
+    const reset = vi.spyOn(fake, 'reset').mockReturnValue({ ok: true, changed: true });
+    const confirmResetAll = vi.spyOn(fake, 'confirmResetAll').mockResolvedValue({ ok: true });
+    const onLocalIntent = vi.fn();
+    const { container } = render(<SurfaceView controller={asController(fake)} mode="inline" onLocalIntent={onLocalIntent} />);
+
+    expect(container.querySelector('[data-testid="choice-readonly"]')).not.toBeNull();
+    expect(flush).not.toHaveBeenCalled();
+    expect(edit).not.toHaveBeenCalled();
+    expect(reset).not.toHaveBeenCalled();
+    expect(confirmResetAll).not.toHaveBeenCalled();
+    // 拒绝的结果沿用控制器只读时的形状。
+    await expect(emitResults[0]).resolves.toMatchObject({ ok: false, error: { code: 'ACCESS_DENIED' } });
+    expect(emitResults[1]).toEqual({ ok: false, changed: false, reason: 'read-only' });
+    await expect(emitResults[3]).resolves.toMatchObject({ ok: false, error: { code: 'ACCESS_DENIED' } });
+    // 非写意图照常转交。
+    expect(onLocalIntent).toHaveBeenCalledWith('explain', undefined);
   });
 });
 
@@ -470,6 +653,41 @@ describe('全屏', () => {
     expect(fake.closeViewCalls).toBe(1);
     expect(screen.queryByRole('dialog')).toBeNull();
   });
+
+  it('打开期间背景不可交互，焦点落到对话框外时收回，关闭后恢复', () => {
+    const { container, trigger, open } = fullscreenHost([{ id: 'actions', type: 'ActionBar' }]);
+    open();
+    expect(container.hasAttribute('inert')).toBe(true);
+    expect(document.querySelector('.iui-surface--fullscreen')?.hasAttribute('inert')).toBe(false);
+
+    // 焦点被程序移到背景：收回对话框容器，键盘处理不丢。
+    trigger.focus();
+    expect(document.activeElement).toBe(dialog());
+    fireEvent.keyDown(dialog(), { key: 'Escape' });
+    expect(container.hasAttribute('inert')).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('焦点节点被卸载后焦点回到对话框，Tab 与 Esc 仍被处理', async () => {
+    const card = (): Component[] => [input('name', '姓名')];
+    const { fake, trigger, open } = fullscreenHost(card());
+    open();
+    screen.getByTestId('input').focus();
+    expect(document.activeElement).toBe(screen.getByTestId('input'));
+
+    // 卡片变为只读：输入控件被卸载，对话框保留。
+    await act(async () => fake.update({ snapshot: snapshot(card(), { status: 'submitted' }) }));
+    expect(document.querySelector('[data-testid="input"]')).toBeNull();
+    expect(screen.getByRole('dialog')).not.toBeNull();
+    expect(document.activeElement).toBe(dialog());
+
+    fireEvent.keyDown(dialog(), { key: 'Tab' });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '关闭全屏' }));
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Escape' });
+    expect(fake.closeViewCalls).toBe(1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
 });
 
 describe('只读', () => {
@@ -579,7 +797,7 @@ describe('订阅', () => {
     expect(() => other.update({ unsaved: true })).not.toThrow();
   });
 
-  it('本地意图经 emitLocal 转交给宿主', () => {
+  it('本地动作意图经 onLocalIntent 转交给宿主', () => {
     const onLocalIntent = vi.fn();
     render(<SurfaceView controller={asController(inline([{ id: 'actions', type: 'ActionBar' }]))} mode="inline" onLocalIntent={onLocalIntent} />);
     fireEvent.click(screen.getByText('解释'));
@@ -588,5 +806,28 @@ describe('订阅', () => {
       ['explain', undefined],
       ['pick', { id: 7 }],
     ]);
+  });
+
+  it('订阅建立前发生的状态变化不会漏掉', () => {
+    const card = (): Component[] => [input('name', '姓名')];
+    const fake = inline(card());
+    const other = inline(card());
+    // 宿主的布局 effect：在卡片挂载（或换到新控制器）的同一次提交里把它切成只读，之后不再发通知。
+    function Host({ target }: { target: FakeSurfaceController }) {
+      useLayoutEffect(() => {
+        target.update({ snapshot: snapshot(card(), { status: 'submitted' }) });
+      }, [target]);
+      return <SurfaceView controller={asController(target)} mode="inline" />;
+    }
+    const { container, rerender } = render(<Host target={fake} />);
+    expect(fake.listenerCount).toBe(1);
+    expect(container.querySelector('input')).toBeNull();
+    expect(container.querySelector('.iui-surface__status')?.textContent).toBe('已提交');
+
+    rerender(<Host target={other} />);
+    expect(fake.listenerCount).toBe(0);
+    expect(other.listenerCount).toBe(1);
+    expect(container.querySelector('input')).toBeNull();
+    expect(container.querySelector('.iui-surface__status')?.textContent).toBe('已提交');
   });
 });

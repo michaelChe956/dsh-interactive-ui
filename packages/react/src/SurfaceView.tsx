@@ -1,8 +1,8 @@
 /**
  * 交互卡片外壳。
  *
- * 只消费控制器的只读视图模型与事件端口：订阅变化、按唯一根渲染组件树、把状态变化播报给读屏器。
- * 已撤权或状态非 open 时收成安全摘要，不渲染任何可编辑控件。
+ * 外壳是唯一持有控制器的地方：它订阅控制器、把只读状态投影和意图入口交给渲染器、按唯一根渲染组件树、
+ * 把状态变化播报给读屏器。已撤权或状态非 open 时收成安全摘要，不渲染任何可编辑控件。
  */
 import {
   useCallback,
@@ -16,8 +16,18 @@ import {
   type ReactElement,
 } from 'react';
 import type { SurfaceController } from '@iui/core';
-import type { Component, SurfaceStatus, View, ViewMode } from '@iui/protocol';
-import { Unknown, isComponent, isUserWritable, renderComponent, type RendererContext } from './catalog.js';
+import type { Component, SurfaceSnapshot, SurfaceStatus, View, ViewMode } from '@iui/protocol';
+import {
+  Unknown,
+  isComponent,
+  isUserWritable,
+  isWriteIntent,
+  projectState,
+  refusedIntent,
+  renderComponent,
+  type RendererContext,
+  type SurfaceIntent,
+} from './catalog.js';
 import { Overlay } from './Overlay.js';
 import { defaultTheme, type Theme } from './theme.js';
 
@@ -25,8 +35,8 @@ export interface SurfaceViewProps {
   controller: SurfaceController;
   mode: ViewMode;
   theme?: Theme;
-  /** 本地意图的出口；宿主未提供时意图无处可去，直接丢弃。 */
-  onLocalIntent?: (actionId: string, payload?: unknown) => void;
+  /** 本地动作意图的出口；宿主未提供时意图无处可去，直接丢弃。 */
+  onLocalIntent?: (actionId: string, payload?: unknown) => unknown;
 }
 
 interface ResolvedTheme extends Theme {
@@ -55,7 +65,7 @@ const STATUS_LABEL: Partial<Record<SurfaceStatus, string>> = {
 };
 const REVOKED_LABEL = '已撤权';
 
-/** 外壳关心的控制器状态，每次渲染重新读取。 */
+/** 外壳关心的控制器状态。 */
 interface SurfaceFlags {
   revoked: boolean;
   status: SurfaceStatus;
@@ -68,15 +78,51 @@ interface SurfaceFlags {
   stale: boolean;
 }
 
-function readFlags(controller: SurfaceController): SurfaceFlags {
+function readFlags(controller: SurfaceController, snapshot: SurfaceSnapshot): SurfaceFlags {
   return {
     revoked: controller.revoked,
-    status: controller.snapshot.status,
+    status: snapshot.status,
     unsaved: controller.unsaved,
     saving: controller.inFlight !== null,
     conflict: controller.conflict !== null,
     stale: !controller.validationFresh,
   };
+}
+
+/** 把意图映射到控制器方法并原样返回结果；渲染器拿不到控制器，只能经这里表达意图。 */
+function deliver(
+  controller: SurfaceController,
+  onLocalIntent: SurfaceViewProps['onLocalIntent'],
+  intent: SurfaceIntent,
+): unknown {
+  switch (intent.type) {
+    case 'edit':
+      return controller.edit(intent.path, intent.value);
+    case 'reset':
+      return controller.reset(intent.path);
+    case 'composition-start':
+      controller.beginComposition(intent.path);
+      return undefined;
+    case 'composition-update':
+      controller.updateComposition(intent.path, intent.text);
+      return undefined;
+    case 'composition-end':
+      return controller.endComposition(intent.path, intent.text);
+    case 'blur':
+      controller.blur(intent.path);
+      return undefined;
+    case 'flush':
+      return controller.flush();
+    case 'reset-all-request':
+      return controller.requestResetAll();
+    case 'reset-all-confirm':
+      return controller.confirmResetAll(intent.request);
+    case 'local-action':
+      return onLocalIntent?.(intent.actionId, intent.payload);
+    case 'close-view':
+      controller.closeView();
+      return undefined;
+  }
 }
 
 /** 两次渲染之间新出现的状态转成播报文字；没有新状态时为空串。 */
@@ -138,7 +184,7 @@ const textOf = (value: unknown): string => (typeof value === 'string' ? value : 
 const idToken = (value: string): string => value.replace(/[^A-Za-z0-9-]/g, (char) => `_${char.charCodeAt(0).toString(16)}_`);
 const NO_ANCESTORS: ReadonlySet<string> = new Set();
 
-/** 组件索引：只收形状合法的组件；重复 ID 取第一个，与「唯一根、单父」的校验方向一致。 */
+/** 组件索引：只收通过协议固定属性基线的组件；重复 ID 取第一个，与「唯一根、单父」的校验方向一致。 */
 function indexComponents(view: View): Map<string, Component> {
   const index = new Map<string, Component>();
   for (const candidate of view.components ?? []) {
@@ -155,38 +201,43 @@ interface NodeProps {
   /** 从根到本节点的 ID 路径，用来在成环时停下。 */
   ancestors: ReadonlySet<string>;
   base: RendererContext;
+  /** 本人不可写的组件拿到的 emit：拒绝写意图。 */
+  emitReadOnly: RendererContext['emit'];
 }
 
-function ComponentNode({ component, index, ancestors, base }: NodeProps): ReactElement {
+function ComponentNode({ component, index, ancestors, base, emitReadOnly }: NodeProps): ReactElement {
   const path = new Set(ancestors).add(component.id);
+  const editable = isUserWritable(component);
   const ctx: RendererContext = {
     ...base,
     idPrefix: `${base.idPrefix}-${idToken(component.id)}`,
-    editable: isUserWritable(component),
+    // 只读回退不能借意图触发保存、还原或释放：它拿到的 emit 拒绝写意图。
+    emit: editable ? base.emit : emitReadOnly,
   };
   return (
     <div className="iui-node" data-iui-id={component.id}>
-      {renderComponent(component, ctx)}
+      {renderComponent(component, ctx, editable)}
       {component.children?.map((childId) => {
         const child = index.get(childId);
-        // 悬空引用、形状非法或成环：这个位置落成安全文本，不再下钻。
+        // 悬空引用、基线不通过或成环：这个位置落成安全文本，不再下钻。
         return child === undefined || path.has(childId) ? (
           <Unknown key={childId} text="无法显示的内容" />
         ) : (
-          <ComponentNode key={child.id} component={child} index={index} ancestors={path} base={base} />
+          <ComponentNode key={child.id} component={child} index={index} ancestors={path} base={base} emitReadOnly={emitReadOnly} />
         );
       })}
     </div>
   );
 }
 
-function Tree({ view, base }: { view: View; base: RendererContext }): ReactElement {
+function Tree({ view, base, emitReadOnly }: { view: View; base: RendererContext; emitReadOnly: RendererContext['emit'] }): ReactElement {
   const index = useMemo(() => indexComponents(view), [view]);
   const root = index.get(view.root ?? '');
   if (root === undefined) {
     return <Unknown text="无法显示的内容" />;
   }
-  return <ComponentNode component={root} index={index} ancestors={NO_ANCESTORS} base={base} />;
+  // 根节点也按组件 ID 建立身份：根 ID 换了就是另一张内容，不沿用旧 DOM 与旧控件值。
+  return <ComponentNode key={root.id} component={root} index={index} ancestors={NO_ANCESTORS} base={base} emitReadOnly={emitReadOnly} />;
 }
 
 /** 安全摘要：只含标题、摘要文字与状态，不含任何组件内容。 */
@@ -203,13 +254,19 @@ function Summary({ title, summary, status, titled }: { title: string; summary: s
 }
 
 export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalIntent }: SurfaceViewProps): ReactElement {
-  const [, tick] = useReducer((count: number) => count + 1, 0);
-  useEffect(() => controller.subscribe(() => tick()), [controller]);
-
+  const [, refresh] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => {
+    const unsubscribe = controller.subscribe(refresh);
+    // 追赶首次渲染或换卡后、订阅建立前已发生的更新。每次通知都刷新，亦覆盖仅变动输入法状态的更新。
+    refresh();
+    return unsubscribe;
+  }, [controller]);
   const snapshot = controller.snapshot;
+  const flags = readFlags(controller, snapshot);
+  const state = useMemo(() => projectState(controller), [controller]);
+
   const title = textOf(snapshot.title);
   const surfaceId = textOf(snapshot.surfaceId);
-  const flags = readFlags(controller);
   const instanceId = useId();
   const [announcement, announce] = useLiveRegion(flags);
   const requestClose = useCallback(() => controller.closeView(), [controller]);
@@ -218,17 +275,21 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
     () => resolveTheme(theme, fullscreen ? 'iui-surface--fullscreen' : 'iui-surface--inline'),
     [theme, fullscreen],
   );
+  const emit = useCallback((intent: SurfaceIntent) => deliver(controller, onLocalIntent, intent), [controller, onLocalIntent]);
+  const emitReadOnly = useCallback(
+    (intent: SurfaceIntent) => (isWriteIntent(intent) ? refusedIntent(intent) : emit(intent)),
+    [emit],
+  );
 
   // 已撤权或状态非 open：只留安全摘要，不渲染组件树，也就没有任何可编辑控件。
   const readonly = flags.revoked || flags.status !== 'open';
   const base: RendererContext = {
-    controller,
+    state,
+    emit,
     mode,
     theme: resolved,
     idPrefix: `iui-${idToken(instanceId)}`,
     announce,
-    emitLocal: (actionId, payload) => onLocalIntent?.(actionId, payload),
-    editable: true,
   };
   const content = (
     <>
@@ -241,7 +302,7 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
             titled={!fullscreen}
           />
         ) : (
-          <Tree view={snapshot.view} base={base} />
+          <Tree view={snapshot.view} base={base} emitReadOnly={emitReadOnly} />
         )}
       </div>
       <div className="iui-surface__live" aria-live="polite">
