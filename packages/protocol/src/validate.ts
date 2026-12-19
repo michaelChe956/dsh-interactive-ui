@@ -431,6 +431,21 @@ const ALLOWED_UI_SCHEMA_TYPES = new Set([
 
 /** UI Schema 选项允许的键。 */
 const ALLOWED_UI_SCHEMA_OPTIONS = new Set(['format', 'readonly', 'hidden', 'disabled', 'multi']);
+/** 工具意图专用的顶层字段：快照不得携带。与发布 Schema $defs.intent 的专用字段一致。 */
+const INTENT_ONLY_FIELDS: readonly string[] = ['kind', 'sourceRef', 'baseRevision', 'changes', 'reason'];
+/** 快照专用的顶层字段：工具意图不得携带。与发布 Schema $defs.snapshot 的专用字段一致。 */
+const SNAPSHOT_ONLY_FIELDS: readonly string[] = [
+  'protocol',
+  'catalog',
+  'revision',
+  'status',
+  'actions',
+  'validation',
+  'receipts',
+  'protected',
+  'origin',
+  'dropped',
+];
 
 /** 数据值的类型标签，用于变更的类型一致性判断。 */
 export type DataType =
@@ -2364,6 +2379,16 @@ function validateIssueList(
   return { ok: true, value: issues };
 }
 
+/** 根分派互斥：输入不得携带另一类实例专用的顶层字段，错误指向清单里第一个出现的字段。 */
+function rejectForeignFields(raw: Record<string, unknown>, fields: readonly string[], owner: string): IUIError | null {
+  for (const field of fields) {
+    if (raw[field] !== undefined) {
+      return fail('INVALID_FIELD', `${owner}不得携带另一类实例的专用字段：${field}`, { path: `/${field}` });
+    }
+  }
+  return null;
+}
+
 /**
  * 校验宿主展开后的快照。
  */
@@ -2398,6 +2423,11 @@ export function validateSnapshot(
   const precheck = preCheckRawLimits(raw.view, raw.actions, rawData, effective, '/view', '/actions');
   if (precheck.error) {
     return { ok: false, error: precheck.error };
+  }
+  // 根分派互斥排在各项限额之后：超限仍一律返回 LIMIT_EXCEEDED。
+  const foreignField = rejectForeignFields(raw, INTENT_ONLY_FIELDS, '快照');
+  if (foreignField) {
+    return { ok: false, error: foreignField };
   }
   if (raw.protocol !== 'iui/1.0' || !caps.protocolMajors.includes('1')) {
     return {
@@ -2713,6 +2743,10 @@ export function validateIntent(
 ): Result<ToolIntent> {
   if (!isPlainObject(raw)) {
     return { ok: false, error: fail('INVALID_FIELD', '意图必须是普通对象') };
+  }
+  const foreignField = rejectForeignFields(raw, SNAPSHOT_ONLY_FIELDS, '意图');
+  if (foreignField) {
+    return { ok: false, error: foreignField };
   }
   const kind = raw.kind;
   if (kind === 'present') {

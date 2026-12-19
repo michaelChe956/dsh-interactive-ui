@@ -4724,6 +4724,142 @@ describe('声明索引回归', () => {
     });
   });
 
+  describe('根分派按专用字段互斥', () => {
+    /** 两边共用的顶层字段：意图与快照都可以带。 */
+    const SHARED_FIELDS = ['surfaceId', 'title', 'summary', 'view', 'data'];
+    const defs = readSchema().$defs as {
+      intent: { properties: Record<string, unknown>; not?: { anyOf?: { required: string[] }[] } };
+      snapshot: { properties: Record<string, unknown>; not?: { anyOf?: { required: string[] }[] } };
+    };
+    /** 快照专用字段：snapshot 定义里除去两边共用字段之外的字段；意图专用字段同理来自 intent 定义。 */
+    const SNAPSHOT_ONLY = Object.keys(defs.snapshot.properties).filter((field) => !SHARED_FIELDS.includes(field));
+    const INTENT_ONLY = Object.keys(defs.intent.properties).filter((field) => !SHARED_FIELDS.includes(field));
+    /** 发布 Schema 在两类定义上实际排除的顶层字段。 */
+    const EXCLUDED = {
+      intent: (defs.intent.not?.anyOf ?? []).map((item) => item.required[0] ?? ''),
+      snapshot: (defs.snapshot.not?.anyOf ?? []).map((item) => item.required[0] ?? ''),
+    };
+    /** 各字段可被接受的最小值；互斥只看字段是否存在，不看取值。 */
+    const SAMPLE: Record<string, unknown> = {
+      protocol: 'iui/1.0',
+      catalog: 'base/1',
+      revision: 1,
+      status: 'open',
+      actions: [],
+      validation: { dataRevision: 1, templateFingerprint: 'abc', sourceVersion: 'v1', ruleVersion: 'r1', issues: [] },
+      receipts: [],
+      protected: [],
+      origin: { templateFingerprint: 'abc', sourceVersion: 'v1' },
+      dropped: [],
+      kind: 'present',
+      sourceRef: 'src_a9f',
+      baseRevision: 1,
+      changes: [{ op: 'set', path: '/period', value: '30d' }],
+      reason: '已完成',
+    };
+    const PURE_INTENTS: Record<string, Record<string, unknown>> = {
+      内联展示: {
+        kind: 'present',
+        title: '标题',
+        summary: '摘要',
+        view: { modes: ['inline'], root: 'root', components: [{ id: 'root', type: 'Stack', children: [] }], actions: [] },
+        data: {},
+      },
+      模板展示: {
+        kind: 'present',
+        title: '标题',
+        summary: '摘要',
+        view: { modes: ['inline'], template: 'review@3' },
+        sourceRef: 'src_a9f',
+      },
+      更新: { kind: 'update', surfaceId: 'sf_7n2', baseRevision: 1, changes: SAMPLE.changes },
+      关闭: { kind: 'close', surfaceId: 'sf_7n2', baseRevision: 1, reason: '已完成' },
+    };
+    const pureSnapshots = (): Record<string, Record<string, unknown>> => ({
+      'agent 快照': snapshotWith(),
+      'tool 快照': expandedRaw(sourceFixture(templateOf([])).expand({}, [])),
+    });
+    const compileSchema = () => new Ajv2020({ strict: false, allErrors: true }).compile(readSchema());
+
+    it('发布 Schema 的排除清单由对方定义推导，意图与快照对称互斥', () => {
+      expect(SNAPSHOT_ONLY).toEqual([
+        'protocol',
+        'catalog',
+        'revision',
+        'status',
+        'actions',
+        'validation',
+        'receipts',
+        'protected',
+        'origin',
+        'dropped',
+      ]);
+      expect(INTENT_ONLY).toEqual(['kind', 'sourceRef', 'baseRevision', 'changes', 'reason']);
+      expect(EXCLUDED.intent).toEqual(SNAPSHOT_ONLY);
+      expect(EXCLUDED.snapshot).toEqual(INTENT_ONLY);
+    });
+
+    it('混装的 present 快照在发布 Schema 与校验器两个入口都被拒绝', () => {
+      const validate = compileSchema();
+      for (const [name, pure] of Object.entries(pureSnapshots())) {
+        const mixed = { ...pure, kind: 'present' };
+        expect(validate(mixed), `${name}（发布 Schema）`).toBe(false);
+        expect(expectCode(validateSnapshot(mixed, CAPS), 'INVALID_FIELD').path, `${name}（宿主快照）`).toBe('/kind');
+        expect(expectCode(validateIntent(mixed, CAPS), 'INVALID_FIELD').path, `${name}（模型内联）`).toBe('/protocol');
+        expect(validateIntentText(JSON.stringify(mixed), CAPS).ok, `${name}（文本入口）`).toBe(false);
+      }
+    });
+
+    it('快照带齐更新或关闭的必填字段同样被拒绝', () => {
+      const validate = compileSchema();
+      for (const [name, pure] of Object.entries(pureSnapshots())) {
+        for (const kind of ['update', 'close']) {
+          const mixed = { ...pure, kind, surfaceId: 'sf_7n2', baseRevision: 1, changes: SAMPLE.changes, reason: '已完成' };
+          const label = `${name} 带 ${kind}`;
+          expect(validate(mixed), `${label}（发布 Schema）`).toBe(false);
+          expect(expectCode(validateSnapshot(mixed, CAPS), 'INVALID_FIELD').path, `${label}（宿主快照）`).toBe('/kind');
+          expect(validateIntent(mixed, CAPS).ok, `${label}（模型内联）`).toBe(false);
+        }
+      }
+    });
+
+    it('意图带任一快照专用字段在发布 Schema 与校验器都被拒绝', () => {
+      const validate = compileSchema();
+      for (const [name, pure] of Object.entries(PURE_INTENTS)) {
+        for (const field of SNAPSHOT_ONLY) {
+          const mixed = { ...pure, [field]: SAMPLE[field] };
+          const label = `${name} 带 ${field}`;
+          expect(validate(mixed), `${label}（发布 Schema）`).toBe(false);
+          expect(expectCode(validateIntent(mixed, CAPS), 'INVALID_FIELD').path, label).toBe(`/${field}`);
+        }
+      }
+    });
+
+    it('快照带任一意图专用字段在发布 Schema 与校验器都被拒绝', () => {
+      const validate = compileSchema();
+      for (const [name, pure] of Object.entries(pureSnapshots())) {
+        for (const field of INTENT_ONLY) {
+          const mixed = { ...pure, [field]: SAMPLE[field] };
+          const label = `${name} 带 ${field}`;
+          expect(validate(mixed), `${label}（发布 Schema）`).toBe(false);
+          expect(expectCode(validateSnapshot(mixed, CAPS), 'INVALID_FIELD').path, label).toBe(`/${field}`);
+        }
+      }
+    });
+
+    it('纯意图与纯快照照常通过', () => {
+      const validate = compileSchema();
+      for (const [name, pure] of Object.entries(PURE_INTENTS)) {
+        expect(validate(pure), `${name}（发布 Schema）`).toBe(true);
+        expect(validateIntent(pure, CAPS).ok, `${name}（校验器）`).toBe(true);
+      }
+      for (const [name, pure] of Object.entries(pureSnapshots())) {
+        expect(validate(pure), `${name}（发布 Schema）`).toBe(true);
+        expect(validateSnapshot(pure, CAPS).ok, `${name}（校验器）`).toBe(true);
+      }
+    });
+  });
+
   describe('F03 记录清空后同样归一化', () => {
     /** 用上一份校验结果里的视图配新数据再做一次快照校验，仍经 JSON 序列化。 */
     const revalidate = (previous: SurfaceSnapshot, items: unknown[]): SurfaceSnapshot =>
