@@ -4598,6 +4598,32 @@ describe('声明索引回归', () => {
       }
     });
 
+    it('被能力裁剪的叶子同样不能带非对象 schema', () => {
+      // 宿主支持根 Stack、不支持 Text：带合法对象扩展的 Text 叶子按既有规则降级，被裁剪而不是拒绝。
+      const caps: Capabilities = { ...CAPS, components: CAPS.components.filter((type) => type !== 'Text') };
+      const intent = expectOk(validateIntent(present([{ id: 'text', type: 'Text', schema: extension }], {}), caps));
+      if (intent.kind !== 'present') {
+        throw new Error('期望展示意图');
+      }
+      expect(inlineView(intent.view).components.map((component) => component.id)).toEqual(['root']);
+      const snapshot = expectOk(validateSnapshot(snapshotRaw(stackView([{ id: 'text', type: 'Text', schema: extension }]), {}), caps));
+      expect(inlineView(snapshot.view).components.map((component) => component.id)).toEqual(['root']);
+      expect(snapshot.dropped).toEqual(['text']);
+      // 非对象 schema 不能借裁剪静默丢弃：两个入口都拒绝并指向该叶子。
+      for (const { name, schema } of NON_OBJECTS) {
+        const leaf: Component = { id: 'text', type: 'Text', schema };
+        const results: [string, Result<unknown>][] = [
+          ['模型内联', validateIntent(present([leaf], {}), caps)],
+          ['宿主快照', validateSnapshot(snapshotRaw(stackView([leaf]), {}), caps)],
+        ];
+        for (const [entry, result] of results) {
+          const error = expectErr(result);
+          expect(error.code, `Text 的 schema 为${name}（${entry}）`).toBe('INVALID_FIELD');
+          expect(error.path, `Text 的 schema 为${name}（${entry}）`).toBe('/view/components/text/schema');
+        }
+      }
+    });
+
     it('非表单的对象扩展不产生字段声明', () => {
       const view = stackView([{ id: 'text', type: 'Text', bind: '/form', schema: extension }]);
       const data = { form: { note: 'x' } };
@@ -4684,6 +4710,17 @@ describe('声明索引回归', () => {
       // 能力缺失：宿主快照同样拒绝，路径与模型内联一致。
       const error = expectCode(validateSnapshot(snapshot, { ...CAPS, actions: ['analyze'] }), 'ACTION_UNAVAILABLE');
       expect(error.path).toBe('/view/actions/0/id');
+    });
+
+    it('根 Schema 拒绝混装的 tool present，合法 tool 快照照常通过', () => {
+      // 不带意图判别字段的合规模板 tool 快照通过。
+      const snapshot = expandedRaw(sourceFixture(templateOf([])).expand({}, []));
+      const validate = compileSchema();
+      expect(validate(snapshot)).toBe(true);
+      // 同一份快照再带意图判别字段 kind：意图分支因 tool 不匹配，快照分支也不得收编。
+      for (const kind of ['present', 'update', 'close'] as const) {
+        expect(validate({ ...snapshot, kind }), kind).toBe(false);
+      }
     });
   });
 

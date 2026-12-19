@@ -362,7 +362,8 @@
     },
     "snapshot": {
       "type": "object",
-      "description": "宿主展开后的公开快照；视图始终是展开后的内联形式。",
+      "description": "宿主展开后的公开快照；视图始终是展开后的内联形式。不得携带工具意图的判别字段 kind：根入口据此让快照与意图互斥。",
+      "not": { "required": ["kind"] },
       "required": [
         "protocol",
         "catalog",

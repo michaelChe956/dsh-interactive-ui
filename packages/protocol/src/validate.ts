@@ -998,7 +998,10 @@ export interface ComponentTreeShape {
   depth: number;
 }
 
-/** 校验组件树：ID 唯一、根存在、单父、无环、全部可达，并守住深度上限。 */
+/**
+ * 校验组件树：ID 唯一、根存在、单父、无环、全部可达，并守住深度上限；
+ * 非 Form 组件的 schema 必须是普通对象，这一条在能力裁剪之前检查。
+ */
 export function validateComponentTree(
   components: unknown,
   root: string,
@@ -1043,6 +1046,14 @@ export function validateComponentTree(
           error: fail('INVALID_FIELD', `组件含禁止的键：${key}`, { path: `${path}/${index}/${key}` }),
         };
       }
+    }
+    // 只有 Form 的 schema 是表单数据 Schema；其余组件的 schema 是对象扩展，原样保留，但外层必须是普通对象。
+    // 在能力裁剪之前检查：会被降级丢弃的叶子同样不能带着不合规的 schema 混过视图入口。
+    if (type !== 'Form' && component.schema !== undefined && !isPlainObject(component.schema)) {
+      return {
+        ok: false,
+        error: fail('INVALID_FIELD', '非表单组件的 schema 必须是普通对象', { path: `${path}/${id}/schema` }),
+      };
     }
     // 运行时类型可能是目录外的未知类型，由能力协商决定丢弃或拒绝，这里只做一次断言。
     const normalized: Component = { ...component, id, type: type as ComponentType };
@@ -1781,10 +1792,6 @@ export function validateComponentRules(component: Component, path: string): IUIE
         return scopeError;
       }
     }
-  }
-  // 只有 Form 的 schema 是表单数据 Schema；其余组件的 schema 是对象扩展，原样保留，但外层必须是普通对象。
-  if (component.type !== 'Form' && component.schema !== undefined && !isPlainObject(component.schema)) {
-    return fail('INVALID_FIELD', '非表单组件的 schema 必须是普通对象', { path: `${path}/schema` });
   }
   if (component.type === 'Form') {
     if (component.schema !== undefined) {
