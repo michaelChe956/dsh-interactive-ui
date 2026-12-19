@@ -129,6 +129,16 @@ interface SaveTimer {
   cancel: () => void;
 }
 
+/** 全量还原的签发记录：凭据只认记录，不认调用方传回的值。 */
+interface ResetTokenRecord {
+  token: string;
+  revision: number;
+  generation: number;
+  count: number;
+  issuedAt: number;
+  expiresAt: number;
+}
+
 function makeError(code: IUIErrorCode, message: string, path?: string): IUIError {
   const error: IUIError = { code, message };
   if (path !== undefined) {
@@ -217,7 +227,7 @@ export class SurfaceController {
   private unsubscribe: (() => void) | null = null;
   private readonly listeners = new Set<() => void>();
   private disposedFlag = false;
-  private readonly resetTokens = new Map<string, number>();
+  private readonly resetTokens = new Map<string, ResetTokenRecord>();
   private workingCache: Record<string, unknown> | null = null;
 
   constructor(port: HostPort, snapshot: SurfaceSnapshot, options: ControllerOptions) {
@@ -491,14 +501,38 @@ export class SurfaceController {
 
   /** 申请全量还原：只给凭据与影响条数，不写宿主。 */
   requestResetAll(): ResetAllRequest {
+    this.purgeResetTokens();
     const token = randomHex(16);
-    this.resetTokens.set(token, this.now());
-    return {
+    const issuedAt = this.now();
+    const record: ResetTokenRecord = {
       token,
-      count: this.editedCount,
       revision: this.savedSnapshot.revision,
       generation: this.editGeneration,
+      count: this.editedCount,
+      issuedAt,
+      expiresAt: issuedAt + RESET_ALL_TOKEN_TTL_MS,
     };
+    this.resetTokens.set(token, record);
+    return {
+      token,
+      count: record.count,
+      revision: record.revision,
+      generation: record.generation,
+    };
+  }
+
+  /** 清理失效凭据：过期、代次变化或版本变化的都不可再用。 */
+  private purgeResetTokens(): void {
+    const now = this.now();
+    for (const [token, record] of [...this.resetTokens]) {
+      if (
+        now >= record.expiresAt ||
+        record.revision !== this.savedSnapshot.revision ||
+        record.generation !== this.editGeneration
+      ) {
+        this.resetTokens.delete(token);
+      }
+    }
   }
 
   /** 确认全量还原：只发一笔 resetAll。 */
@@ -509,24 +543,30 @@ export class SurfaceController {
     if (this.revokedFlag) {
       return { ok: false, error: this.lockedError() };
     }
-    const issuedAt = this.resetTokens.get(request.token);
-    if (issuedAt === undefined) {
+    const record = this.resetTokens.get(request.token);
+    if (record === undefined) {
       return {
         ok: false,
         error: makeError('CONFIRMATION_STALE', '确认凭据不是本控制器签发的或已被使用'),
       };
     }
-    if (this.now() - issuedAt >= RESET_ALL_TOKEN_TTL_MS) {
-      this.resetTokens.delete(request.token);
+    // 凭据一次性：先从可用集合移除，第一次等待之前就占用。
+    this.resetTokens.delete(request.token);
+    if (this.now() >= record.expiresAt) {
       return { ok: false, error: makeError('CONFIRMATION_STALE', '确认凭据已过期') };
     }
-    // 凭据一次性：后续任何拒绝都不再复用。
-    this.resetTokens.delete(request.token);
     const waiting = await this.awaitOwnerSettled();
     if (waiting !== null) {
       return waiting;
     }
-    if (this.savedSnapshot.revision !== request.revision || this.editGeneration !== request.generation) {
+    // 等待之后重读当前状态：期限、版本与代次一律与签发记录比对。
+    if (this.now() >= record.expiresAt) {
+      return { ok: false, error: makeError('CONFIRMATION_STALE', '确认凭据已过期') };
+    }
+    if (
+      this.savedSnapshot.revision !== record.revision ||
+      this.editGeneration !== record.generation
+    ) {
       return {
         ok: false,
         error: makeError('CONFIRMATION_STALE', '卡片版本或编辑代次已变化，需要重新确认'),
@@ -785,6 +825,7 @@ export class SurfaceController {
     this.disposedFlag = true;
     this.lifeToken += 1;
     this.cancelTimer();
+    this.resetTokens.clear();
     this.unsubscribe?.();
     this.unsubscribe = null;
     this.listeners.clear();

@@ -1869,6 +1869,91 @@ describe('草稿控制器', () => {
     expect(controller.humanTouched).toEqual(['/视图外', '/count']);
   });
 
+  it('8-令牌：旧申请填当前值仍失效，签发记录才是准据', async () => {
+    const { controller, host } = setup();
+    const request = controller.requestResetAll();
+    controller.edit('/note', '甲');
+    const refreshed = {
+      ...request,
+      revision: controller.snapshot.revision,
+      generation: controller.generation,
+    };
+
+    const result = await controller.confirmResetAll(refreshed);
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('CONFIRMATION_STALE');
+    expect(host.saveCalls).toHaveLength(0);
+    expect(controller.pending).toEqual([{ op: 'set', path: '/note', value: '甲' }]);
+  });
+
+  it('8-令牌：等待普通写期间到期则整卡零发', async () => {
+    const { controller, host, clock } = setup();
+    host.manualSave = true;
+
+    controller.edit('/note', '甲');
+    const request = controller.requestResetAll();
+    const flushing = controller.flush();
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+
+    const confirming = controller.confirmResetAll({
+      ...request,
+      revision: controller.snapshot.revision,
+      generation: controller.generation,
+    });
+    await settle();
+    expect(host.saveCalls).toHaveLength(1);
+
+    // 等待期间凭据到期，旧写明确拒绝之后也不发整卡还原。
+    clock.advance(5 * 60 * 1000 + 1);
+    host.rejectSave(0, { code: 'INVALID_FIELD', message: '不合法' });
+    await flushing;
+    const result = await confirming;
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('CONFIRMATION_STALE');
+    expect(host.saveCalls).toHaveLength(1);
+  });
+
+  it('8-令牌：第一次整卡被拒后同一凭据不能再用', async () => {
+    const { controller, host } = setup();
+    host.saveHandler = async () => {
+      throw { code: 'INVALID_FIELD', message: '整卡还原不被允许' };
+    };
+    const request = controller.requestResetAll();
+    const first = await controller.confirmResetAll(request);
+    expect(first.ok).toBe(false);
+    expect(host.saveCalls).toHaveLength(1);
+
+    const second = await controller.confirmResetAll(request);
+    expect(second.ok).toBe(false);
+    expect(second.error?.code).toBe('CONFIRMATION_STALE');
+    expect(host.saveCalls).toHaveLength(1);
+  });
+
+  it('8-令牌：并发双确认只发一笔整卡还原', async () => {
+    const { controller, host } = setup();
+    const request = controller.requestResetAll();
+    const results = await Promise.all([
+      controller.confirmResetAll(request),
+      controller.confirmResetAll(request),
+    ]);
+    expect(host.saveCalls).toHaveLength(1);
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    const failed = results.find((result) => !result.ok);
+    expect(failed?.error?.code).toBe('CONFIRMATION_STALE');
+  });
+
+  it('8-令牌：凭据不能跨实例使用', async () => {
+    const first = setup();
+    const second = setup();
+    const request = first.controller.requestResetAll();
+    const result = await second.controller.confirmResetAll(request);
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('CONFIRMATION_STALE');
+    expect(second.host.saveCalls).toHaveLength(0);
+    expect(first.host.saveCalls).toHaveLength(0);
+  });
+
   it('7-值所有权：入队值与公开 getter 不共享可变引用', () => {
     const { controller } = setup();
     const original = { tag: '甲', nested: { deep: 1 } };
