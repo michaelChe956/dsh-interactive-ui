@@ -45,3 +45,38 @@ export {
   writableError,
   type FreshnessInput,
 } from './validation.js';
+
+export {
+  createProviderRegistry,
+  type ActionBinding,
+  type ProviderContext,
+  type ProviderPort,
+  type ProviderRegistry,
+  type ProviderResult,
+  type SideEffect,
+} from './ports.js';
+
+export {
+  LOCAL_ACTION_IDS,
+  agentProjection,
+  buildDispatchIntent,
+  isLocalActionAllowed,
+} from './actions.js';
+
+export {
+  nextOperationStatus,
+  nextSurfaceStatus,
+  operationKey,
+  prepareOperation,
+  requestDigest,
+  summarizeItems,
+  validateExecute,
+  warningId,
+  type ConfirmationRecord,
+  type ExecutionApproval,
+  type OperationEvent,
+  type PreparedOperation,
+  type PrepareOperationArgs,
+  type SurfaceEvent,
+  type ValidateExecuteArgs,
+} from './operations.js';

@@ -1,0 +1,352 @@
+/**
+ * 动作绑定、提供方端口与登记表。
+ *
+ * 只做可证明的本地判定：绑定形状、描述符一致性与输入键白名单。readPaths 是登记的读白名单，
+ * 字段级读授权、最终授权与保护裁决由宿主收窄；本模块不发请求、不落库、没有模块级可变状态。
+ */
+import type { ActionDescriptor, IUIErrorCode, IUIError, Result, Scope, SurfaceSnapshot } from '@iui/protocol';
+
+import { deepClone, isPlainObject } from './catalog.js';
+
+export type SideEffect = 'none' | 'read' | 'write';
+
+export interface ActionBinding {
+  actionId: string;
+  kind: 'local' | 'agent' | 'tool';
+  /** 提供方标识；local / agent 可为空串。 */
+  providerId: string;
+  /** 提供方内的固定操作名；local / agent 可为空串。 */
+  operation: string;
+  /** 读字段白名单（受限 JSON Pointer）。 */
+  readPaths: string[];
+  /** 投给模型或写入参数时必须省略的路径。 */
+  redactPaths?: string[];
+  /** 可选：{ type: 'object', properties: { ... } }，只用顶层键名做输入键白名单。 */
+  inputSchema?: unknown;
+  sideEffect: SideEffect;
+  /** 终结型：成功后卡片进入只读终态。 */
+  terminal: boolean;
+  prepare: 'required' | 'none';
+  /** 预检时效；缺省用宿主给的值。 */
+  validationTtlMs?: number;
+  /** 下游支持按操作号幂等。 */
+  idempotent: boolean;
+  /** 下游支持按请求号对账。 */
+  reconcilable: boolean;
+  bindingVersion: string;
+}
+
+export interface ProviderContext {
+  scope: Scope;
+  surfaceId: string;
+  operationId: string;
+  revision: number;
+  /** 冻结后的规范化参数。 */
+  params: Readonly<Record<string, unknown>>;
+  /** 幂等键，默认等于 operationId。 */
+  downstreamRequestId: string;
+}
+
+export interface ProviderResult {
+  status: 'succeeded' | 'failed' | 'unknown';
+  /** 脱敏回执。 */
+  receipt?: Record<string, unknown>;
+  items?: Array<{
+    id: string;
+    sourceVersion?: string;
+    status: 'succeeded' | 'failed' | 'unknown';
+    receipt?: Record<string, unknown>;
+  }>;
+}
+
+export interface ProviderPort {
+  execute(ctx: ProviderContext): Promise<ProviderResult>;
+  reconcile?(ctx: ProviderContext): Promise<ProviderResult>;
+}
+
+export interface ProviderRegistry {
+  register(binding: ActionBinding, provider?: ProviderPort): void;
+  get(actionId: string): ActionBinding | undefined;
+  list(): readonly ActionBinding[];
+  authorize(
+    scope: Scope,
+    snapshot: SurfaceSnapshot,
+    actionId: string,
+    input: unknown,
+  ): Result<{ binding: ActionBinding; descriptor: ActionDescriptor }>;
+}
+
+interface Registration {
+  binding: ActionBinding;
+  provider: ProviderPort | undefined;
+}
+
+const FORBIDDEN_KEYS: ReadonlySet<unknown> = new Set(['__proto__', 'constructor', 'prototype']);
+const ACTION_KINDS: ReadonlySet<unknown> = new Set(['local', 'agent', 'tool']);
+const SIDE_EFFECTS: ReadonlySet<unknown> = new Set(['none', 'read', 'write']);
+const PREPARE_MODES: ReadonlySet<unknown> = new Set(['required', 'none']);
+
+export interface ErrorDetails {
+  path?: string;
+  detail?: string;
+  data?: Record<string, unknown>;
+}
+
+/** 组装只带安全信息的逻辑错误；未给出的字段不出现。 */
+export function logicalError(code: IUIErrorCode, message: string, details: ErrorDetails = {}): IUIError {
+  const result: IUIError = { code, message };
+  if (details.path !== undefined) {
+    result.path = details.path;
+  }
+  if (details.detail !== undefined) {
+    result.detail = details.detail;
+  }
+  if (details.data !== undefined) {
+    result.data = details.data;
+  }
+  return result;
+}
+
+/** 深冻结：结果里的任何一层都不能再被改写。 */
+export function deepFreeze<T>(value: T): T {
+  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/** 受限 JSON Pointer（与协议同口径）：以 / 开头，每一段非空、不含 ~ 与 /、不是原型链字段。 */
+export function isRestrictedPointer(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.startsWith('/') &&
+    value
+      .slice(1)
+      .split('/')
+      .every(
+        (segment) => segment.length > 0 && !segment.includes('~') && !segment.includes('/') && !FORBIDDEN_KEYS.has(segment),
+      )
+  );
+}
+
+/** 范围完整的判据：租户、主体与会话都是非空字符串。 */
+export function scopeComplete(scope: Scope): boolean {
+  return isNonEmptyString(scope.tenantId) && isNonEmptyString(scope.actorId) && isNonEmptyString(scope.sessionId);
+}
+
+/** 输入键白名单：只用 inputSchema 的顶层键名；没有 schema 或形状不对时为空。 */
+function inputWhitelist(binding: ActionBinding): ReadonlySet<string> {
+  const schema = binding.inputSchema;
+  if (!isPlainObject(schema) || schema.type !== 'object' || !isPlainObject(schema.properties)) {
+    return new Set();
+  }
+  return new Set(Object.keys(schema.properties));
+}
+
+/** 输入不合规时给出 INVALID_FIELD：必须是普通对象，键都在白名单内且不是禁段。 */
+export function inputError(binding: ActionBinding, input: unknown): IUIError | null {
+  if (!isPlainObject(input)) {
+    return logicalError('INVALID_FIELD', '动作输入必须是普通对象', { path: '/input' });
+  }
+  const whitelist = inputWhitelist(binding);
+  for (const key of Object.keys(input)) {
+    const path = `/input/${key}`;
+    if (FORBIDDEN_KEYS.has(key)) {
+      return logicalError('INVALID_FIELD', `动作输入含禁止的键：${key}`, { path });
+    }
+    if (!whitelist.has(key)) {
+      return logicalError('INVALID_FIELD', `动作输入含白名单外的键：${key}`, { path });
+    }
+  }
+  return null;
+}
+
+function unavailable(message: string, path: string): IUIError {
+  return logicalError('ACTION_UNAVAILABLE', message, { path });
+}
+
+/**
+ * 当前快照里该动作的描述符必须存在、可执行，并与绑定同类、同终结标记；
+ * 绑定要求确认时描述符也必须要求（可以更严，不能更松）。
+ * `claimed` 是调用方手里的描述符，必须属于同一动作。
+ */
+export function descriptorProblem(
+  binding: ActionBinding,
+  snapshot: SurfaceSnapshot,
+  claimed?: ActionDescriptor,
+): IUIError | null {
+  const index = snapshot.actions.findIndex((action) => action.id === binding.actionId);
+  const descriptor = snapshot.actions[index];
+  if (index < 0 || descriptor === undefined || (claimed !== undefined && claimed.id !== binding.actionId)) {
+    return unavailable(`卡片未声明该动作：${binding.actionId}`, '/actionId');
+  }
+  const path = `/actions/${index}/id`;
+  if (!descriptor.executable) {
+    return unavailable(`动作当前不可执行：${binding.actionId}`, path);
+  }
+  if (descriptor.kind !== binding.kind) {
+    return unavailable('动作类别与绑定不一致', path);
+  }
+  if (descriptor.terminal !== binding.terminal) {
+    return unavailable('动作终结标记与绑定不一致', path);
+  }
+  if (binding.prepare === 'required' && descriptor.prepare !== 'required') {
+    return unavailable('绑定要求确认准备，卡片描述符未要求', path);
+  }
+  return null;
+}
+
+function pointerListProblem(value: unknown, label: string): string | null {
+  if (!Array.isArray(value)) {
+    return `${label}必须是指针数组`;
+  }
+  for (const pointer of value) {
+    if (!isRestrictedPointer(pointer)) {
+      return `${label}不是受限指针或含禁段：${String(pointer)}`;
+    }
+  }
+  return null;
+}
+
+function inputSchemaProblem(schema: unknown): string | null {
+  if (schema === undefined) {
+    return null;
+  }
+  if (!isPlainObject(schema) || schema.type !== 'object' || !isPlainObject(schema.properties)) {
+    return "inputSchema 必须是 { type: 'object', properties } 形状";
+  }
+  for (const name of Object.keys(schema.properties)) {
+    if (FORBIDDEN_KEYS.has(name)) {
+      return `inputSchema 的属性名含禁止键：${name}`;
+    }
+  }
+  return null;
+}
+
+/** 登记前对绑定本身的校验；返回违规原因，合法时为 null。 */
+function registrationProblem(
+  candidate: unknown,
+  provider: ProviderPort | undefined,
+  registrations: ReadonlyMap<string, Registration>,
+): string | null {
+  if (!isPlainObject(candidate)) {
+    return '动作绑定必须是普通对象';
+  }
+  const actionId = candidate.actionId;
+  if (!isNonEmptyString(actionId)) {
+    return '动作 ID（actionId）必须是非空字符串';
+  }
+  if (!ACTION_KINDS.has(candidate.kind)) {
+    return `动作类别不合法：${String(candidate.kind)}`;
+  }
+  const isTool = candidate.kind === 'tool';
+  if (typeof candidate.providerId !== 'string') {
+    return '提供方 ID（providerId）必须是字符串';
+  }
+  if (typeof candidate.operation !== 'string') {
+    return '操作名（operation）必须是字符串';
+  }
+  if (isTool && candidate.providerId === '') {
+    return 'tool 动作的提供方 ID（providerId）不能为空';
+  }
+  if (isTool && candidate.operation === '') {
+    return 'tool 动作的操作名（operation）不能为空';
+  }
+  const readProblem = pointerListProblem(candidate.readPaths, '读路径（readPaths）');
+  if (readProblem !== null) {
+    return readProblem;
+  }
+  if (candidate.redactPaths !== undefined) {
+    const redactProblem = pointerListProblem(candidate.redactPaths, '脱敏路径（redactPaths）');
+    if (redactProblem !== null) {
+      return redactProblem;
+    }
+  }
+  if (!SIDE_EFFECTS.has(candidate.sideEffect)) {
+    return `副作用类型不合法：${String(candidate.sideEffect)}`;
+  }
+  for (const key of ['terminal', 'idempotent', 'reconcilable']) {
+    if (typeof candidate[key] !== 'boolean') {
+      return `标记 ${key} 必须是布尔值`;
+    }
+  }
+  if (!PREPARE_MODES.has(candidate.prepare)) {
+    return `确认准备要求不合法：${String(candidate.prepare)}`;
+  }
+  if (!isNonEmptyString(candidate.bindingVersion)) {
+    return '绑定版本（bindingVersion）必须是非空字符串';
+  }
+  const validationTtlMs = candidate.validationTtlMs;
+  if (
+    validationTtlMs !== undefined &&
+    !(typeof validationTtlMs === 'number' && Number.isFinite(validationTtlMs) && validationTtlMs > 0)
+  ) {
+    return '预检时效（validationTtlMs）必须是正的有限数';
+  }
+  const schemaProblem = inputSchemaProblem(candidate.inputSchema);
+  if (schemaProblem !== null) {
+    return schemaProblem;
+  }
+  if (registrations.has(actionId)) {
+    return `动作 ID 重复：${actionId}`;
+  }
+  if (isTool && provider === undefined) {
+    return 'tool 动作必须登记提供方';
+  }
+  if (candidate.terminal && (candidate.idempotent === false || candidate.reconcilable === false)) {
+    return candidate.idempotent === false ? '终结型动作必须支持按操作号幂等' : '终结型动作必须支持按请求号对账';
+  }
+  if (candidate.sideEffect === 'write' && candidate.prepare === 'none') {
+    return "有写副作用的动作必须要求确认准备（prepare: 'required'）";
+  }
+  return null;
+}
+
+/**
+ * 动作登记表：状态只在闭包里，每个登记表互不影响。
+ * 登记时保存绑定的冻结副本，之后调用方修改原对象不影响已登记的白名单。
+ */
+export function createProviderRegistry(): ProviderRegistry {
+  const registrations = new Map<string, Registration>();
+
+  const register: ProviderRegistry['register'] = (binding, provider) => {
+    const problem = registrationProblem(binding, provider, registrations);
+    if (problem !== null) {
+      throw new Error(problem);
+    }
+    // 形状已逐项校验，这里按 ActionBinding 存入登记表。
+    const validated = binding as ActionBinding;
+    registrations.set(validated.actionId, { binding: deepFreeze(deepClone(validated)), provider });
+  };
+
+  return {
+    register,
+    get: (actionId) => registrations.get(actionId)?.binding,
+    list: () => Object.freeze([...registrations.values()].map((registration) => registration.binding)),
+    authorize: (scope, snapshot, actionId, input) => {
+      if (!scopeComplete(scope)) {
+        return { ok: false, error: logicalError('ACCESS_DENIED', '操作范围不完整', { path: '/scope' }) };
+      }
+      const registration = registrations.get(actionId);
+      if (registration === undefined) {
+        return { ok: false, error: unavailable(`未登记的动作：${actionId}`, '/actionId') };
+      }
+      const problem =
+        descriptorProblem(registration.binding, snapshot) ?? inputError(registration.binding, input);
+      if (problem !== null) {
+        return { ok: false, error: problem };
+      }
+      const descriptor = snapshot.actions.find((action) => action.id === actionId);
+      return descriptor === undefined
+        ? { ok: false, error: unavailable(`卡片未声明该动作：${actionId}`, '/actionId') }
+        : { ok: true, value: { binding: registration.binding, descriptor } };
+    },
+  };
+}
