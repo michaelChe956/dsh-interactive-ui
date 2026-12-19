@@ -23,18 +23,49 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return proto === Object.prototype || proto === null;
 }
 
-/** 深拷贝 JSON 形态的值；传入对象不会被共享。 */
+/**
+ * 把值写到目标对象的自有属性上。
+ *
+ * 用 `defineProperty` 而不是赋值：`__proto__` 这类键名走赋值会改掉原型，
+ * 让副本的结构与原值不同，规范化时还会抛错。
+ */
+function assignOwn(target: Record<string, unknown> | unknown[], key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/** 深拷贝 JSON 形态的值；传入对象不会被共享，也不会被改结构。 */
 export function deepClone<T>(value: T): T {
   if (Array.isArray(value)) {
-    return value.map((item) => deepClone(item)) as unknown as T;
+    const copy: unknown[] = [];
+    for (let index = 0; index < value.length; index += 1) {
+      assignOwn(copy, String(index), deepClone(value[index]));
+    }
+    return copy as unknown as T;
   }
   if (isPlainObject(value)) {
     const copy: Record<string, unknown> = {};
     for (const key of Object.keys(value)) {
-      copy[key] = deepClone(value[key]);
+      assignOwn(copy, key, deepClone(value[key]));
     }
     return copy as unknown as T;
   }
+  return value;
+}
+
+/** 递归冻结自有结构；调用方的原件不会被冻结。 */
+export function deepFreeze<T>(value: T): T {
+  if (typeof value !== 'object' || value === null || Object.isFrozen(value)) {
+    return value;
+  }
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    deepFreeze((value as Record<string, unknown>)[key]);
+  }
+  Object.freeze(value);
   return value;
 }
 
@@ -75,15 +106,29 @@ export function isAncestorPath(ancestor: string, descendant: string): boolean {
   return descendant.startsWith(`${ancestor}/`);
 }
 
-/** 在副本上写入受限指针；缺失的中间容器按对象补齐，数组不扩容。 */
+/** 在自有副本上写入受限指针；缺失的中间容器按对象补齐，数组不扩容。 */
 export function writePointer(
   data: Record<string, unknown>,
   pointer: string,
   value: unknown,
 ): Record<string, unknown> {
   const root = deepClone(data);
-  setIn(root, pointer.slice(1).split('/'), value);
+  setIn(root, pointer.slice(1).split('/'), deepClone(value));
   return root;
+}
+
+/**
+ * 在目标上就地写入受限指针。
+ *
+ * 目标必须是控制器自有的副本；这里不再复制整棵树。
+ */
+export function setPointer(
+  target: Record<string, unknown>,
+  pointer: string,
+  value: unknown,
+): Record<string, unknown> {
+  setIn(target, pointer.slice(1).split('/'), deepClone(value));
+  return target;
 }
 
 function setIn(target: unknown, segments: string[], value: unknown): boolean {
@@ -100,11 +145,11 @@ function setIn(target: unknown, segments: string[], value: unknown): boolean {
       if (index >= target.length) {
         return false;
       }
-      target[index] = value;
+      assignOwn(target, String(index), value);
       return true;
     }
     if (isPlainObject(target)) {
-      target[head] = value;
+      assignOwn(target, head, value);
       return true;
     }
     return false;
@@ -122,7 +167,7 @@ function setIn(target: unknown, segments: string[], value: unknown): boolean {
   if (isPlainObject(target)) {
     const child = Object.prototype.hasOwnProperty.call(target, head) ? target[head] : undefined;
     if (!isPlainObject(child) && !Array.isArray(child)) {
-      target[head] = {};
+      assignOwn(target, head, {});
     }
     return setIn(target[head], rest, value);
   }
@@ -183,9 +228,17 @@ export function generateMutationId(): string {
   return `${MUTATION_ID_PREFIX}${randomHex(12)}`;
 }
 
-/** 规范文本的 UTF-8 字节数。 */
+/**
+ * 规范文本的 UTF-8 字节数。
+ *
+ * 输入无法规范化时不抛错，按不可测量的上界返回，让调用方得到逻辑错误而不是异常。
+ */
 export function canonicalByteLength(value: unknown): number {
-  return new TextEncoder().encode(canonicalize(value)).length;
+  try {
+    return new TextEncoder().encode(canonicalize(value)).length;
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
 }
 
 /** 限额归并：默认值与宿主能力取更严的一侧。 */

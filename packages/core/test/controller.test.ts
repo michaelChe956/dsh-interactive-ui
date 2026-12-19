@@ -50,10 +50,24 @@ function deepCopy<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+/** 运行时收窄：把未知值当作普通对象读字段。 */
+function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('期望对象值');
+  }
+  return value as Record<string, unknown>;
+}
+
 /** 同卡获准的不可变初值。 */
 function initialData(): Record<string, unknown> {
   return {
-    form: { qty: 1, amount: 10, note: '初始备注' },
+    form: {
+      qty: 1,
+      amount: 10,
+      note: '初始备注',
+      meta: { tag: '初值', nested: { deep: 1 } },
+      tags: ['初始'],
+    },
     note: '原始备注',
     count: 1,
     period: null,
@@ -87,6 +101,8 @@ function baseSnapshot(): SurfaceSnapshot {
               qty: { type: 'integer' },
               amount: { type: 'number' },
               note: { type: 'string' },
+              meta: { type: 'object' },
+              tags: { type: 'array' },
             },
           },
           fieldMeta: [{ path: '/form/note', label: '表单备注', writable: 'ai' }],
@@ -145,7 +161,8 @@ class FakeHost implements HostPort {
   }
 
   async save(id: SurfaceId, mutation: Mutation): Promise<SurfaceSnapshot> {
-    this.saveCalls.push(mutation);
+    // 每次调用立即记录独立深副本：端口之后改收到的对象不会改掉记录。
+    this.saveCalls.push(deepCopy(mutation));
     if (this.saveHandler !== null) {
       return this.saveHandler(mutation);
     }
@@ -645,7 +662,13 @@ describe('草稿控制器', () => {
     expect(controller.canSubmit).toBe(false);
 
     const reopened = new SurfaceController(host, host.snapshot, { initialData: initialData() });
-    expect(reopened.data.form).toEqual({ qty: null, amount: 10, note: '初始备注' });
+    expect(reopened.data.form).toEqual({
+      qty: null,
+      amount: 10,
+      note: '初始备注',
+      meta: { tag: '初值', nested: { deep: 1 } },
+      tags: ['初始'],
+    });
     expect(reopened.canSubmit).toBe(false);
   });
 
@@ -1229,6 +1252,67 @@ describe('草稿控制器', () => {
     expect(reapply.error?.code).toBe('OUTCOME_UNKNOWN');
     expect(host.saveCalls).toHaveLength(before);
     expect(controller.conflict).not.toBeNull();
+  });
+
+  it('7-值所有权：入队值与公开 getter 不共享可变引用', () => {
+    const { controller } = setup();
+    const original = { tag: '甲', nested: { deep: 1 } };
+    const edited = controller.edit('/form/meta', original);
+    expect(edited.ok).toBe(true);
+    expect(edited.changed).toBe(true);
+
+    // 调用方事后改自己的对象：已入队的差量不受影响。
+    original.tag = '调用方改';
+    original.nested.deep = 99;
+    expect(controller.pending).toEqual([
+      { op: 'set', path: '/form/meta', value: { tag: '甲', nested: { deep: 1 } } },
+    ]);
+
+    // 公开 getter 交付的副本被外部改写：内部状态不受影响。
+    const form = asRecord(controller.data.form);
+    asRecord(form.meta).tag = '外部改';
+    const pendingChange = controller.pending[0];
+    if (pendingChange === undefined || pendingChange.op !== 'set') {
+      throw new Error('期望一条 set 差量');
+    }
+    const pendingValue = asRecord(pendingChange.value);
+    pendingValue.tag = '外部改二';
+    asRecord(pendingValue.nested).deep = 42;
+
+    expect(controller.pending).toEqual([
+      { op: 'set', path: '/form/meta', value: { tag: '甲', nested: { deep: 1 } } },
+    ]);
+    expect(asRecord(controller.data.form).meta).toEqual({
+      tag: '甲',
+      nested: { deep: 1 },
+    });
+    expect(controller.generation).toBe(1);
+  });
+
+  it('7-值所有权：端口改收到的请求体不改变原号核对载荷', async () => {
+    const { controller, host } = setup();
+    host.saveHandler = async (mutation) => {
+      const change = mutation.changes[0];
+      if (change !== undefined && change.op === 'set') {
+        const value = asRecord(change.value);
+        value.tag = '端口改';
+        asRecord(value.nested).deep = 77;
+      }
+      throw { code: 'TIMEOUT', message: '结果不明' };
+    };
+
+    controller.edit('/form/meta', { tag: '甲', nested: { deep: 1 } });
+    const first = await controller.flush();
+    expect(first.ok).toBe(false);
+    expect(controller.inFlight).not.toBeNull();
+
+    await controller.flush();
+    expect(host.saveCalls).toHaveLength(2);
+    expect(host.saveCalls[1]?.mutationId).toBe(host.saveCalls[0]?.mutationId);
+    expect(host.saveCalls[1]?.baseRevision).toBe(host.saveCalls[0]?.baseRevision);
+    expect(host.saveCalls[1]?.changes).toEqual([
+      { op: 'set', path: '/form/meta', value: { tag: '甲', nested: { deep: 1 } } },
+    ]);
   });
 
   it('21-终止：撤权后迟到的保存成功不复活控制器', async () => {

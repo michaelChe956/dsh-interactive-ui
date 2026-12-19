@@ -233,7 +233,7 @@ export class SurfaceController {
     this.currentRuleVersion = options.currentRuleVersion;
     this.initial = deepClone(options.initialData);
     this.savedSnapshot = deepClone(snapshot);
-    this.view = snapshot.view;
+    this.view = deepClone(snapshot.view);
     this.protectedBase = [...(snapshot.protected ?? [])];
     this.knownRevision = snapshot.revision;
     this.validation = snapshot.validation ?? null;
@@ -249,7 +249,7 @@ export class SurfaceController {
 
   /** 最近一次宿主确认的快照（只读）。 */
   get snapshot(): SurfaceSnapshot {
-    return { ...this.savedSnapshot };
+    return deepClone(this.savedSnapshot);
   }
 
   /** 工作数据：已保存值叠加在途批与待发队列。 */
@@ -257,7 +257,7 @@ export class SurfaceController {
     if (this.revokedFlag) {
       return {};
     }
-    return this.workingData();
+    return deepClone(this.workingData());
   }
 
   /** 尚未发送的差量。 */
@@ -265,7 +265,7 @@ export class SurfaceController {
     if (this.revokedFlag) {
       return [];
     }
-    return this.queue.map((change) => ({ ...change }));
+    return deepClone(this.queue);
   }
 
   /** 已发送、未结清的一批。 */
@@ -273,7 +273,7 @@ export class SurfaceController {
     if (this.revokedFlag || this.inFlightBatch === null) {
       return null;
     }
-    return this.inFlightBatch.changes.map((change) => ({ ...change }));
+    return deepClone(this.inFlightBatch.changes);
   }
 
   /** 有未获宿主确认的修改。 */
@@ -354,7 +354,7 @@ export class SurfaceController {
     if (!this.validationFresh) {
       return [];
     }
-    return this.validation?.issues ?? [];
+    return deepClone(this.validation?.issues ?? []);
   }
 
   /** 预检是否仍然新鲜。 */
@@ -376,7 +376,7 @@ export class SurfaceController {
     if (this.revokedFlag) {
       return null;
     }
-    return this.conflictState;
+    return this.cloneConflict(this.conflictState);
   }
 
   /** 正在组合的路径。 */
@@ -394,7 +394,7 @@ export class SurfaceController {
     if (this.revokedFlag) {
       return [];
     }
-    return this.protectedPaths();
+    return [...this.protectedPaths()];
   }
 
   /** 编辑一个字段。 */
@@ -409,7 +409,7 @@ export class SurfaceController {
       }
       return { ok: true, changed: false, reason: 'composing' };
     }
-    const change: Change = { op: 'set', path, value };
+    const change: Change = { op: 'set', path, value: deepClone(value) };
     const structural = structuralError(change, this.savedSnapshot, this.view, this.workingData());
     if (structural !== null) {
       return this.invalidResult(structural);
@@ -817,6 +817,22 @@ export class SurfaceController {
     this.workingCache = null;
   }
 
+  /** 冲突的对外副本：远端、差异取值与错误都不与内部共享引用。 */
+  private cloneConflict(state: ConflictState | null): ConflictState | null {
+    if (state === null) {
+      return null;
+    }
+    return {
+      remote: state.remote === null ? null : deepClone(state.remote),
+      paths: state.paths.map((entry) => ({
+        path: entry.path,
+        local: deepClone(entry.local),
+        remote: deepClone(entry.remote),
+      })),
+      errors: deepClone(state.errors),
+    };
+  }
+
   /** 人工可写路径。 */
   private writablePaths(): string[] {
     return userWritablePaths(this.view);
@@ -948,7 +964,7 @@ export class SurfaceController {
     const mutation: Mutation = {
       baseRevision: batch.baseRevision,
       mutationId: batch.mutationId,
-      changes: batch.changes,
+      changes: deepClone(batch.changes),
     };
     let snapshot: SurfaceSnapshot;
     try {
@@ -1081,7 +1097,7 @@ export class SurfaceController {
   /** 采用一份权威快照。 */
   private adoptSnapshot(snapshot: SurfaceSnapshot): void {
     this.savedSnapshot = deepClone(snapshot);
-    this.view = snapshot.view;
+    this.view = deepClone(snapshot.view);
     this.protectedBase = [...(snapshot.protected ?? [])];
     this.knownRevision = Math.max(this.knownRevision, snapshot.revision);
     this.mergeReceipts(snapshot.receipts);
@@ -1135,7 +1151,7 @@ export class SurfaceController {
     if (known !== undefined && known.statusVersion >= receipt.statusVersion) {
       return;
     }
-    this.receipts.set(receipt.operationId, receipt);
+    this.receipts.set(receipt.operationId, deepClone(receipt));
   }
 
   /** 宿主事件：只是通知，不改数据。 */

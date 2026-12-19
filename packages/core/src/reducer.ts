@@ -5,15 +5,20 @@
  */
 import type { Change } from '@iui/protocol';
 
-import { deepClone, readPointer, valuesDiffer, writePointer } from './catalog.js';
+import { deepClone, readPointer, setPointer, valuesDiffer } from './catalog.js';
 
-/** 把一批差量应用到数据；reset 回到初值，resetAll 回到整份初值。 */
+/**
+ * 把一批差量应用到数据；reset 回到初值，resetAll 回到整份初值。
+ *
+ * 入参不被修改：函数先取一份自有副本，再在这份副本上就地写入，
+ * 避免每条差量都复制整棵树。
+ */
 export function applyChanges(
   data: Record<string, unknown>,
   changes: readonly Change[],
   initial: Record<string, unknown>,
 ): Record<string, unknown> {
-  let result = data;
+  let result = deepClone(data);
   for (const change of changes) {
     if (change.op === 'resetAll') {
       result = deepClone(initial);
@@ -21,10 +26,10 @@ export function applyChanges(
     }
     if (change.op === 'reset') {
       const initialValue = readPointer(initial, change.path);
-      result = writePointer(result, change.path, initialValue.found ? initialValue.value : null);
+      setPointer(result, change.path, initialValue.found ? initialValue.value : null);
       continue;
     }
-    result = writePointer(result, change.path, change.value);
+    setPointer(result, change.path, change.value);
   }
   return result;
 }
@@ -79,7 +84,7 @@ export function mergeChangeList(newer: readonly Change[], older: readonly Change
 
 /** 人工保护折叠：set 加入，reset 移除，resetAll 清空。 */
 export function foldProtected(base: readonly string[], changes: readonly Change[]): string[] {
-  const protectedPaths = new Set<string>(base);
+  const protectedPaths = new Set(base);
   for (const change of changes) {
     if (change.op === 'resetAll') {
       protectedPaths.clear();
