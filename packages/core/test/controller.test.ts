@@ -2089,6 +2089,294 @@ describe('草稿控制器', () => {
     expect(controller.revoked).toBe(false);
   });
 
+  it('11-预检：同版坏预检不能挤掉有效结果，合法结果可以替换', () => {
+    const { controller } = setup({
+      snapshot: snapshotWith({
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-1',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-1',
+          issues: [{ severity: 'warning', path: '/note', message: '原结果' }],
+        },
+      }),
+      currentRuleVersion: 'rv-1',
+    });
+    expect(controller.validationFresh).toBe(true);
+    expect(controller.issues).toHaveLength(1);
+
+    const badCandidates: SurfaceSnapshot[] = [
+      // 自洽但来源版本与当前基线不符。
+      snapshotWith({
+        revision: 7,
+        origin: { templateFingerprint: 'fp-别的', sourceVersion: 'sv-1' },
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-别的',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-1',
+          issues: [{ severity: 'warning', path: '/note', message: '错误来源' }],
+        },
+      }),
+      // 规则版本不符。
+      snapshotWith({
+        revision: 7,
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-1',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-别的',
+          issues: [],
+        },
+      }),
+      // 到期时间不可解析。
+      snapshotWith({
+        revision: 7,
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-1',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-1',
+          expiresAt: '不是日期',
+          issues: [],
+        },
+      }),
+      // 到期时刻正好等于现在。
+      snapshotWith({
+        revision: 7,
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-1',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-1',
+          expiresAt: new Date(1_700_000_000_000).toISOString(),
+          issues: [],
+        },
+      }),
+      // 已经过期。
+      snapshotWith({
+        revision: 7,
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-1',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-1',
+          expiresAt: new Date(1_699_999_999_999).toISOString(),
+          issues: [],
+        },
+      }),
+    ];
+    for (const candidate of badCandidates) {
+      controller.applyRemote(candidate);
+      expect(controller.validationFresh).toBe(true);
+      expect(controller.issues).toHaveLength(1);
+      expect(controller.issues[0]?.message).toBe('原结果');
+    }
+
+    // 合法的新结果可以替换。
+    controller.applyRemote(
+      snapshotWith({
+        revision: 7,
+        validation: {
+          dataRevision: 7,
+          templateFingerprint: 'fp-1',
+          sourceVersion: 'sv-1',
+          ruleVersion: 'rv-1',
+          issues: [{ severity: 'warning', path: '/count', message: '新结果' }],
+        },
+      }),
+    );
+    expect(controller.validationFresh).toBe(true);
+    expect(controller.issues[0]?.message).toBe('新结果');
+  });
+
+  it('11-预检：舍弃到自带新鲜预检的远端后立即恢复新鲜', async () => {
+    const { controller, host } = setup();
+    host.saveHandler = async () => {
+      throw { code: 'REVISION_CONFLICT', message: '版本落后' };
+    };
+    host.snapshot = snapshotWith({
+      revision: 8,
+      validation: {
+        dataRevision: 8,
+        templateFingerprint: 'fp-1',
+        sourceVersion: 'sv-1',
+        ruleVersion: 'rv-1',
+        issues: [{ severity: 'warning', path: '/note', message: '远端结果' }],
+      },
+    });
+
+    controller.edit('/note', '本地值');
+    await controller.flush();
+    expect(controller.conflict).not.toBeNull();
+    expect(controller.validationFresh).toBe(false);
+
+    const discarded = await controller.resolveConflict('discard');
+    expect(discarded.ok).toBe(true);
+    expect(controller.validationFresh).toBe(true);
+    expect(controller.issues[0]?.message).toBe('远端结果');
+  });
+
+  it('12-回执：公开快照投影合并后的回执且状态版本不回退', async () => {
+    const { controller, host } = setup();
+    host.operationHandler = async (_id, operationId) => ({
+      operationId,
+      actionId: 'analyze',
+      status: 'succeeded',
+      statusVersion: 5,
+      revision: 7,
+      receipt: { detail: '终态' },
+    });
+
+    controller.applyRemote(
+      snapshotWith({
+        revision: 7,
+        receipts: [
+          {
+            operationId: 'op_1',
+            actionId: 'analyze',
+            status: 'pending',
+            statusVersion: 2,
+            revision: 7,
+          },
+        ],
+      }),
+    );
+    expect(controller.snapshot.receipts).toEqual([
+      {
+        operationId: 'op_1',
+        actionId: 'analyze',
+        status: 'pending',
+        statusVersion: 2,
+        revision: 7,
+      },
+    ]);
+
+    // 事件触发的查询拿到终态：公开快照立即可读。
+    host.emit({
+      type: 'ui_operation',
+      surfaceId: 'sf_1',
+      revision: 7,
+      operationId: 'op_1',
+      statusVersion: 5,
+    });
+    await settle();
+    const receipts = controller.snapshot.receipts ?? [];
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]?.statusVersion).toBe(5);
+    expect(receipts[0]?.status).toBe('succeeded');
+    expect(receipts[0]?.receipt).toEqual({ detail: '终态' });
+
+    // 更高版本快照带来的低状态版本不回退，重复状态也不改。
+    controller.applyRemote(
+      snapshotWith({
+        revision: 8,
+        receipts: [
+          {
+            operationId: 'op_1',
+            actionId: 'analyze',
+            status: 'pending',
+            statusVersion: 3,
+            revision: 8,
+          },
+        ],
+      }),
+    );
+    expect(controller.snapshot.receipts?.[0]?.statusVersion).toBe(5);
+    controller.applyRemote(
+      snapshotWith({
+        revision: 8,
+        receipts: [
+          {
+            operationId: 'op_1',
+            actionId: 'analyze',
+            status: 'succeeded',
+            statusVersion: 5,
+            revision: 8,
+          },
+        ],
+      }),
+    );
+    expect(controller.snapshot.receipts?.[0]?.statusVersion).toBe(5);
+    expect(controller.snapshot.receipts).toHaveLength(1);
+  });
+
+  it('12-回执：查询返回错号时不入表', async () => {
+    const { controller, host } = setup();
+    host.operationHandler = async () => ({
+      operationId: 'op_别的',
+      actionId: 'analyze',
+      status: 'succeeded',
+      statusVersion: 9,
+      revision: 7,
+    });
+    host.emit({
+      type: 'ui_operation',
+      surfaceId: 'sf_1',
+      revision: 7,
+      operationId: 'op_1',
+      statusVersion: 9,
+    });
+    await settle();
+    expect(controller.snapshot.receipts ?? []).toEqual([]);
+  });
+
+  it('12-回执：applyReceipt 按状态版本合并且不改数据与版本', () => {
+    const { controller } = setup();
+    controller.applyReceipt({
+      operationId: 'op_1',
+      actionId: 'analyze',
+      status: 'succeeded',
+      statusVersion: 4,
+      revision: 7,
+    });
+    expect(controller.snapshot.receipts).toEqual([
+      {
+        operationId: 'op_1',
+        actionId: 'analyze',
+        status: 'succeeded',
+        statusVersion: 4,
+        revision: 7,
+      },
+    ]);
+
+    // 低版本不回退。
+    controller.applyReceipt({
+      operationId: 'op_1',
+      actionId: 'analyze',
+      status: 'pending',
+      statusVersion: 3,
+      revision: 7,
+    });
+    expect(controller.snapshot.receipts?.[0]?.statusVersion).toBe(4);
+    expect(controller.snapshot.revision).toBe(7);
+    expect(controller.data.note).toBe('原始备注');
+  });
+
+  it('11-宿主错误：终止码撤权，冲突码进入冲突，其他错误不改状态', async () => {
+    const { controller, host } = setup();
+    host.snapshot = snapshotWith({
+      revision: 8,
+      data: { ...initialData(), note: '远端值' },
+    });
+
+    controller.handleHostError({ code: 'HOST_UNAVAILABLE', message: '临时不可用' });
+    expect(controller.revoked).toBe(false);
+    expect(controller.conflict).toBeNull();
+    expect(controller.data.note).toBe('原始备注');
+    expect(host.saveCalls).toHaveLength(0);
+
+    controller.handleHostError({ code: 'REVISION_CONFLICT', message: '版本落后' });
+    expect(controller.conflict).not.toBeNull();
+    await settle();
+    expect(controller.conflict?.remote?.revision).toBe(8);
+    expect(host.saveCalls).toHaveLength(0);
+
+    controller.handleHostError({ code: 'ACCESS_DENIED', message: '无权访问' });
+    expect(controller.revoked).toBe(true);
+    expect(controller.data).toEqual({});
+  });
+
   it('7-值所有权：入队值与公开 getter 不共享可变引用', () => {
     const { controller } = setup();
     const original = { tag: '甲', nested: { deep: 1 } };

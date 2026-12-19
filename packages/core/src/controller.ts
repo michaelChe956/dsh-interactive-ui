@@ -257,9 +257,11 @@ export class SurfaceController {
     });
   }
 
-  /** 最近一次宿主确认的快照（只读）。 */
+  /** 最近一次宿主确认的快照（只读）：回执按状态版本合并后投影。 */
   get snapshot(): SurfaceSnapshot {
-    return deepClone(this.savedSnapshot);
+    const snapshot = deepClone(this.savedSnapshot);
+    snapshot.receipts = this.receipts.project();
+    return snapshot;
   }
 
   /** 工作数据：已保存值叠加在途批与待发队列。 */
@@ -695,7 +697,7 @@ export class SurfaceController {
    * 不同卡与低于水位的入参不改状态；同版本只合并回执与预检；
    * 更高版本在没有未决与冲突时采纳，否则在锁内更新完整远端。
    */
-  private acceptRemote(snapshot: SurfaceSnapshot): void {
+  private acceptRemote(snapshot: SurfaceSnapshot, expectedGeneration?: number): void {
     if (this.disposedFlag || this.revokedFlag) {
       return;
     }
@@ -711,7 +713,7 @@ export class SurfaceController {
     this.knownRevision = Math.max(this.knownRevision, snapshot.revision);
     if (snapshot.revision === this.savedSnapshot.revision) {
       this.mergeReceipts(snapshot.receipts);
-      this.adoptValidation(snapshot, true);
+      this.adoptValidation(snapshot, expectedGeneration);
       this.emit();
       return;
     }
@@ -806,6 +808,53 @@ export class SurfaceController {
     this.invalidateCache();
     this.emit();
     return this.sendBatch();
+  }
+
+  /**
+   * 把宿主错误交给控制器生命周期。
+   *
+   * 终止码走统一撤权；冲突码按远端与冲突流程处理；其他错误不改状态。
+   */
+  handleHostError(error: unknown): void {
+    if (this.disposedFlag || this.revokedFlag) {
+      return;
+    }
+    const issue = toIUIError(error);
+    if (isTerminal(issue)) {
+      this.revoke();
+      return;
+    }
+    if (issue.code !== 'REVISION_CONFLICT') {
+      return;
+    }
+    // 进入冲突：错误里没有当前快照就回源，加载失败保持锁定。
+    const owner = this.owner;
+    if (owner !== null) {
+      this.clearOwner(owner);
+      const restore = owner.kind === 'resetAll' ? owner.pendingBefore : owner.changes;
+      this.queue = mergeChangeList(this.queue, restore);
+      this.attempt?.resolve({ ok: false, error: this.safeError(issue) });
+    }
+    this.cancelTimer();
+    this.invalidateCache();
+    this.enterConflict(null);
+    this.emit();
+    this.loadRemoteForConflict(issue);
+  }
+
+  /**
+   * 按 operationId 合并回执。
+   *
+   * 状态版本更大才替换；不改变数据、状态与卡片版本，只在合并生效时通知订阅者。
+   */
+  applyReceipt(receipt: Receipt): void {
+    if (this.disposedFlag || this.revokedFlag) {
+      return;
+    }
+    if (!this.receipts.merge(receipt)) {
+      return;
+    }
+    this.emit();
   }
 
   /** 收起视图：不改状态、不丢差量、不清组合状态、不写宿主。 */
@@ -1208,7 +1257,7 @@ export class SurfaceController {
     }
     this.conflictState = null;
     this.mergeReceipts(snapshot.receipts);
-    this.adoptValidation(snapshot, false);
+    this.adoptValidation(snapshot);
     this.invalidateCache();
     if (this.queue.length > 0) {
       // 后续队列按新基线重新复核：失效时保留队列，不发后批。
@@ -1347,40 +1396,40 @@ export class SurfaceController {
     this.knownRevision = Math.max(this.knownRevision, snapshot.revision);
     this.mergeReceipts(snapshot.receipts);
     this.invalidateCache();
-    this.adoptValidation(snapshot, true);
+    this.adoptValidation(snapshot);
   }
 
-  /** 采用快照自带的预检：版本对得上才采用，脏状态不复活旧结果。 */
-  private adoptValidation(snapshot: SurfaceSnapshot, requireClean: boolean): void {
-    const validation = snapshot.validation;
-    if (validation === undefined) {
+  /**
+   * 采信一份预检：与读取预检用同一判据。
+   *
+   * 先确定最终基线：同版本取当前基线的来源，不采信候选自带的替换来源。
+   * 坏候选只丢自己，不挤掉已有的有效结果。
+   */
+  private adoptValidation(snapshot: SurfaceSnapshot, expectedGeneration?: number): void {
+    const candidate = snapshot.validation;
+    if (candidate === undefined) {
       return;
     }
-    if (
-      requireClean &&
-      (this.queue.length > 0 || this.owner !== null || this.conflictState !== null)
-    ) {
+    if (expectedGeneration !== undefined && expectedGeneration !== this.editGeneration) {
+      // 异步读取期间本地已经变化：不采信这次迟到结果。
       return;
     }
-    if (validation.dataRevision !== snapshot.revision) {
+    const baseline =
+      snapshot.revision === this.savedSnapshot.revision ? this.savedSnapshot : snapshot;
+    const fresh = isValidationFresh({
+      validation: candidate,
+      saved: baseline,
+      validationGeneration: this.editGeneration,
+      generation: this.editGeneration,
+      dirty: this.queue.length > 0 || this.owner !== null,
+      conflict: this.conflictState !== null,
+      now: this.now(),
+      currentRuleVersion: this.currentRuleVersion,
+    });
+    if (!fresh) {
       return;
     }
-    const origin = snapshot.origin;
-    if (
-      validation.templateFingerprint === '' ||
-      origin?.templateFingerprint === undefined ||
-      validation.templateFingerprint !== origin.templateFingerprint
-    ) {
-      return;
-    }
-    if (
-      validation.sourceVersion === '' ||
-      origin?.sourceVersion === undefined ||
-      validation.sourceVersion !== origin.sourceVersion
-    ) {
-      return;
-    }
-    this.validation = validation;
+    this.validation = candidate;
     this.validationGeneration = this.editGeneration;
   }
 
@@ -1440,10 +1489,11 @@ export class SurfaceController {
       let attempts = 0;
       let lastTarget = -1;
       for (;;) {
-        const snapshot = await this.loadOnce(flow);
-        if (snapshot === null) {
+        const loaded = await this.loadOnce(flow);
+        if (loaded === null) {
           return;
         }
+        const snapshot = loaded.snapshot;
         // 与此刻的水位比较，而不是本次启动时的通知值。
         const target = Math.max(this.loadTarget, this.knownRevision);
         if (target > snapshot.revision) {
@@ -1456,7 +1506,7 @@ export class SurfaceController {
           }
           continue;
         }
-        this.acceptRemote(snapshot);
+        this.acceptRemote(snapshot, loaded.generation);
         return;
       }
     } finally {
@@ -1467,8 +1517,12 @@ export class SurfaceController {
   }
 
   /** 一次读取：只由本流程自己释放位置，后继流程不受影响。 */
-  private async loadOnce(flow: LoadFlow): Promise<SurfaceSnapshot | null> {
+  private async loadOnce(
+    flow: LoadFlow,
+  ): Promise<{ snapshot: SurfaceSnapshot; generation: number } | null> {
     const token = this.lifeToken;
+    // 读取携带开始时的基线与代次：期间的本地变化不会被这次迟到结果穿过。
+    const generation = this.editGeneration;
     let snapshot: SurfaceSnapshot;
     try {
       snapshot = await this.port.load(this.surfaceId);
@@ -1485,7 +1539,7 @@ export class SurfaceController {
     if (token !== this.lifeToken || this.loadFlow !== flow) {
       return null;
     }
-    return snapshot;
+    return { snapshot, generation };
   }
 
   /** 拉取操作回执。 */
@@ -1494,6 +1548,10 @@ export class SurfaceController {
     try {
       const receipt = await this.port.getOperation(this.surfaceId, operationId);
       if (token !== this.lifeToken) {
+        return;
+      }
+      if (receipt.operationId !== operationId) {
+        // 错号不入表，也不改变卡片版本。
         return;
       }
       this.receipts.merge(receipt);
