@@ -8,16 +8,25 @@
 import { readFileSync } from 'node:fs';
 import { useLayoutEffect, useState } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi, type Mock } from 'vitest';
 import type { ConflictState } from '@iui/core';
-import type { Component, ComponentType, SurfaceSnapshot, SurfaceStatus, Writable } from '@iui/protocol';
+import type {
+  ActionDescriptor,
+  ActionRequest,
+  Component,
+  ComponentType,
+  SurfaceSnapshot,
+  SurfaceStatus,
+  Writable,
+} from '@iui/protocol';
 import {
   SurfaceView,
   defaultTheme,
   hasRenderer,
   registerRenderer,
+  type RendererContext,
   type RendererDefinition,
-  type SurfaceIntent,
+  type SurfaceViewProps,
   type Theme,
 } from '../src/index.js';
 import { FakeSurfaceController, asController, type FakeFlags } from './fake-controller.js';
@@ -30,8 +39,8 @@ const TEXT: RendererDefinition = {
   type: 'Text',
   version: '1.0.0',
   validateProps: () => true,
-  render: (props) => (
-    <p data-testid="text">
+  render: (props, ctx) => (
+    <p data-testid="text" {...sliceAttributes(ctx)}>
       {String(props.label ?? '')}
       {String(props.text ?? '')}
       {String(props.html ?? '')}
@@ -39,19 +48,41 @@ const TEXT: RendererDefinition = {
   ),
 };
 
+/** 各节点最近一次渲染拿到的 emit，按它获准的地址登记：用例借它模拟渲染器发出意图，也用来保留旧闭包。 */
+const emitters = new Map<string, RendererContext['emit']>();
+
+/** 把节点拿到的切片摘要写进 DOM：用例据此核对渲染器实际读到了什么。 */
+function sliceAttributes(ctx: RendererContext): Record<string, string> {
+  const slice = ctx.state.data;
+  const address = slice.kind === 'value' ? slice.address : undefined;
+  return {
+    'data-keys': Object.keys(ctx.state).sort().join(','),
+    'data-kind': slice.kind,
+    'data-path': address?.path ?? '',
+    'data-value': address === undefined ? '' : (JSON.stringify(address.value) ?? ''),
+    'data-exists': address === undefined ? '' : String(address.exists),
+    'data-writable': address === undefined ? '' : String(address.writable),
+    'data-composing': ctx.state.composing == null ? '' : `${ctx.state.composing.path}:${ctx.state.composing.text}`,
+  };
+}
+
 /** 非受控输入：DOM 值留在节点上，用来验证组件 ID 是稳定 key。 */
 const INPUT: RendererDefinition = {
   type: 'TextInput',
   version: '1.0.0',
   validateProps: () => true,
-  render: (props, ctx) => (
-    <label>
-      <span>{props.label}</span>
-      <input id={`${ctx.idPrefix}-input`} data-testid="input" defaultValue="" />
-    </label>
-  ),
+  render: (props, ctx) => {
+    const slice = ctx.state.data;
+    if (slice.kind === 'value') emitters.set(slice.address.path, ctx.emit);
+    return (
+      <label>
+        <span>{props.label}</span>
+        <input id={`${ctx.idPrefix}-input`} data-testid="input" defaultValue="" {...sliceAttributes(ctx)} />
+      </label>
+    );
+  },
   readonlyFallback: (props, ctx) => (
-    <span data-testid="readonly-input">
+    <span data-testid="readonly-input" {...sliceAttributes(ctx)}>
       {props.label}
       （只读）
     </span>
@@ -76,7 +107,9 @@ const ACTIONS: RendererDefinition = {
   type: 'ActionBar',
   version: '1.0.0',
   validateProps: () => true,
-  render: (_props, ctx) => (
+  render: (props, ctx) => {
+    emitters.set(`actions:${props.id}`, ctx.emit);
+    return (
     <div data-testid="actions">
       <button type="button" onClick={() => ctx.announce('已展开说明')}>
         播报
@@ -88,7 +121,8 @@ const ACTIONS: RendererDefinition = {
         选择
       </button>
     </div>
-  ),
+    );
+  },
 };
 
 /** label 不是「正常」就抛错，用来验证错误边界。 */
@@ -104,34 +138,35 @@ const CHART: RendererDefinition = {
   },
 };
 
-/** 记录渲染与只读回退各自拿到的上下文形状。 */
-const probes: Array<{ path: 'render' | 'readonlyFallback'; keys: string[]; stateKeys: string[] }> = [];
-/** 渲染路径上要发出的意图及其结果。 */
-const pendingIntents: SurfaceIntent[] = [];
-const emitResults: unknown[] = [];
+/** 记录渲染与只读回退各自拿到的上下文：键名与整份状态，用来核对可读范围。 */
+const probes: Array<{ path: 'render' | 'readonlyFallback'; keys: string[]; state: RendererContext['state'] }> = [];
+const describeContext = (path: 'render' | 'readonlyFallback', ctx: RendererContext): void => {
+  probes.push({ path, keys: Object.keys(ctx).sort(), state: ctx.state });
+};
 
 const PROBE: RendererDefinition = {
   type: 'Choice',
   version: '1.0.0',
   validateProps: () => true,
   render: (_props, ctx) => {
-    probes.push({ path: 'render', keys: Object.keys(ctx), stateKeys: 'state' in ctx ? Object.keys(ctx.state) : [] });
+    describeContext('render', ctx);
+    const slice = ctx.state.data;
+    if (slice.kind === 'value') emitters.set(slice.address.path, ctx.emit);
     return (
-      <button
-        type="button"
-        data-testid="choice"
-        onClick={() => {
-          for (const intent of pendingIntents) emitResults.push(ctx.emit(intent));
-        }}
-      >
+      <button type="button" data-testid="choice" {...sliceAttributes(ctx)}>
         选项
       </button>
     );
   },
   readonlyFallback: (_props, ctx) => {
-    probes.push({ path: 'readonlyFallback', keys: Object.keys(ctx), stateKeys: 'state' in ctx ? Object.keys(ctx.state) : [] });
-    for (const intent of pendingIntents) emitResults.push(ctx.emit(intent));
-    return <span data-testid="choice-readonly">选项（只读）</span>;
+    describeContext('readonlyFallback', ctx);
+    const slice = ctx.state.data;
+    if (slice.kind === 'value') emitters.set(`readonly:${slice.address.path}`, ctx.emit);
+    return (
+      <span data-testid="choice-readonly" {...sliceAttributes(ctx)}>
+        选项（只读）
+      </span>
+    );
   },
 };
 
@@ -140,7 +175,47 @@ const FORM: RendererDefinition = {
   type: 'Form',
   version: '1.0.0',
   validateProps: () => true,
-  render: () => <input data-testid="form-input" />,
+  render: (props, ctx) => {
+    emitters.set(`form:${props.id}`, ctx.emit);
+    const slice = ctx.state.data;
+    return (
+      <div data-testid="form" data-keys={Object.keys(ctx.state).sort().join(',')} data-slice={JSON.stringify(slice)}>
+        {slice.kind === 'form'
+          ? slice.addresses.map((address) => (
+              <label key={address.path} data-path={address.path} data-writable={String(address.writable)} data-exists={String(address.exists)}>
+                <span>{address.path}</span>
+                <input data-testid="form-input" data-path={address.path} defaultValue={JSON.stringify(address.value)} />
+              </label>
+            ))
+          : null}
+      </div>
+    );
+  },
+};
+
+const TABLE: RendererDefinition = {
+  type: 'Table',
+  version: '1.0.0',
+  validateProps: () => true,
+  render: (props, ctx) => {
+    emitters.set(`table:${props.id}`, ctx.emit);
+    const slice = ctx.state.data;
+    return (
+      <div
+        data-testid="table"
+        data-columns={slice.kind === 'table' ? slice.columns.join(',') : ''}
+        data-slice={JSON.stringify(slice)}
+      >
+        {slice.kind === 'table'
+          ? slice.rows.map((row) => (
+              <p key={row.key} data-key={row.key}>
+                {JSON.stringify(row.cells)}
+              </p>
+            ))
+          : null}
+      </div>
+    );
+  },
 };
 
 let dateRenders = 0;
@@ -177,6 +252,33 @@ function snapshot(components: Component[], patch: Partial<SurfaceSnapshot> = {})
 
 const inline = (components: Component[], flags: Partial<FakeFlags> = {}) =>
   new FakeSurfaceController(snapshot(components), flags);
+
+/** 被拒绝的写意图的返回值，与控制器只读时的拒绝同形。 */
+const REFUSED = { ok: false, changed: false, reason: 'read-only' };
+
+/** 一张声明了本地动作 explain 的卡片；申请与有效描述符可按用例改写，未给出的动作不进卡片。 */
+function localCard(
+  actions: Record<string, { request?: Partial<ActionRequest>; descriptor?: Partial<ActionDescriptor> }> = { explain: {} },
+  component: Component = { id: 'actions', type: 'ActionBar', actionId: 'explain' },
+): SurfaceSnapshot {
+  const entries = Object.entries(actions);
+  return snapshot([component], {
+    view: {
+      modes: ['inline', 'fullscreen'],
+      root: component.id,
+      components: [component],
+      actions: entries.map(([id, { request }]) => ({ id, kind: 'local' as const, ...request })),
+    },
+    actions: entries.map(([id, { descriptor }]) => ({
+      id,
+      kind: 'local' as const,
+      prepare: 'none' as const,
+      executable: true,
+      terminal: false,
+      ...descriptor,
+    })),
+  });
+}
 
 /** 读根元素上的自定义属性：兼容不保存内联自定义属性的样式实现。 */
 function customProperty(element: HTMLElement, name: string): string {
@@ -229,7 +331,7 @@ const STATUS_LABEL: Record<SurfaceStatus, string> = {
 const EDITABLE = 'input, textarea, select, button:not(.iui-surface__close)';
 
 beforeAll(() => {
-  for (const definition of [TEXT, INPUT, NUMBER, GROUP, ACTIONS, CHART, PROBE, FORM, DATE]) {
+  for (const definition of [TEXT, INPUT, NUMBER, GROUP, ACTIONS, CHART, PROBE, FORM, TABLE, DATE]) {
     registerRenderer(definition);
   }
 });
@@ -238,6 +340,8 @@ afterEach(() => {
   cleanup();
   document.body.style.overflow = '';
   vi.restoreAllMocks();
+  emitters.clear();
+  probes.length = 0;
 });
 
 describe('渲染器登记', () => {
@@ -252,7 +356,7 @@ describe('渲染器登记', () => {
       registerRenderer({ ...TEXT, type: 'Badge', validateProps: undefined as unknown as RendererDefinition['validateProps'] }),
     ).toThrow(/validateProps/);
     expect(hasRenderer('Text')).toBe(true);
-    expect(hasRenderer('Table')).toBe(false);
+    expect(hasRenderer('Stack')).toBe(false);
   });
 
   it('未登记的组件渲染为安全文本回退', () => {
@@ -388,8 +492,9 @@ describe('渲染器登记', () => {
       { id: 'f4', type: 'Form', options: [null] },
       { id: 't1', type: 'TextInput', label: '字段', fieldMeta: [{ path: '/name', label: '姓名', writable: 'user' }] },
       { id: 't2', type: 'TextInput', label: '字段', schema: '不是对象' },
-      { id: 't4', type: 'TextInput', label: '字段', schema: {} },
-      { id: 't5', type: 'TextInput', label: '字段', uiSchema: {} },
+      { id: 't4', type: 'TextInput', label: '字段', schema: null },
+      { id: 't5', type: 'TextInput', label: '字段', schema: [] },
+      { id: 't6', type: 'TextInput', label: '字段', uiSchema: 'x' },
       { id: 'f5', type: 'Form', schema: [] },
       { id: 'f6', type: 'Form', uiSchema: false },
       { id: 'g1', type: 'Group', label: '分组', writable: 'user' },
@@ -428,69 +533,576 @@ describe('渲染器登记', () => {
     expect(mount({ id: 'd', type: 'DateInput', label: '通过' }).querySelector('[data-testid="date-input"]')).not.toBeNull();
   });
 
-  it('渲染器与只读回退的上下文不含任何控制器命令', () => {
-    probes.length = 0;
-    const fake = inline([
-      { id: 'g', type: 'Group', children: ['c', 'r'] },
-      { id: 'c', type: 'Choice', label: '类型', bind: '/kind', writable: 'user' },
-      { id: 'r', type: 'Choice', label: '系统给定', bind: '/given', writable: 'none' },
-    ]);
-    render(<SurfaceView controller={asController(fake)} mode="inline" />);
-    const COMMANDS = ['edit', 'flush', 'dispose', 'applyRemote', 'confirmResetAll', 'controller'];
-    expect(probes.map((probe) => probe.path)).toEqual(expect.arrayContaining(['readonlyFallback', 'render']));
-    for (const probe of probes) {
-      expect(COMMANDS.filter((name) => probe.keys.includes(name))).toEqual([]);
-      expect(COMMANDS.filter((name) => probe.stateKeys.includes(name))).toEqual([]);
-      expect(probe.stateKeys).toEqual(expect.arrayContaining(['data', 'snapshot', 'unsaved', 'revoked']));
+  it('非 Form 的对象扩展原样到达渲染器，非对象、数组与 null 被拒绝', () => {
+    const received: unknown[] = [];
+    registerRenderer({
+      type: 'Badge',
+      version: '1.0.0',
+      validateProps: (props) => {
+        received.push(props.schema, props.uiSchema);
+        return true;
+      },
+      render: (props, ctx) => (
+        <p data-testid="badge" data-kind={ctx.state.data.kind}>
+          {JSON.stringify([props.schema, props.uiSchema])}
+        </p>
+      ),
+    });
+    const schema = { properties: {} };
+    const uiSchema = { options: { nav: false } };
+    const mount = (extension: Record<string, unknown>) =>
+      render(<SurfaceView controller={asController(inline([{ id: 'b', type: 'Badge', label: '徽标', ...extension }]))} mode="inline" />).container;
+
+    const extended = mount({ schema, uiSchema });
+    expect([...new Set(received)]).toEqual([schema, uiSchema]);
+    expect(extended.querySelector('[data-testid="badge"]')?.textContent).toBe(JSON.stringify([schema, uiSchema]));
+    // 扩展不派生字段：徽标仍是无绑定的展示组件。
+    expect(extended.querySelector('[data-testid="badge"]')?.getAttribute('data-kind')).toBe('none');
+
+    for (const extension of [{ schema: 1 }, { schema: [{}] }, { schema: null }, { uiSchema: 'x' }, { uiSchema: [] }]) {
+      cleanup();
+      const container = mount(extension);
+      expect(container.querySelector('[data-testid="badge"]')).toBeNull();
+      expect(container.querySelector('.iui-unknown')).not.toBeNull();
     }
   });
 
-  it('渲染器经 emit 提交的意图映射到控制器方法并原样返回结果', async () => {
-    pendingIntents.splice(0);
-    emitResults.length = 0;
-    const fake = inline([{ id: 'c', type: 'Choice', label: '类型', bind: '/kind', writable: 'user' }]);
-    const edited = { ok: true, changed: true };
-    const saved = { ok: true };
-    const edit = vi.spyOn(fake, 'edit').mockReturnValue(edited);
-    const flush = vi.spyOn(fake, 'flush').mockResolvedValue(saved);
-    render(<SurfaceView controller={asController(fake)} mode="inline" />);
-    pendingIntents.push({ type: 'edit', path: '/kind', value: 'A' }, { type: 'flush' });
-    fireEvent.click(screen.getByTestId('choice'));
-    expect(edit).toHaveBeenCalledWith('/kind', 'A');
-    expect(flush).toHaveBeenCalledTimes(1);
-    expect(emitResults[0]).toBe(edited);
-    await expect(emitResults[1]).resolves.toBe(saved);
+});
+
+describe('获准数据切片', () => {
+  const OWN = '本地址的值';
+  const OTHER = '另一个控件的值';
+  const SECRET = '未绑定字段的值';
+  const QUEUED = '排队中的私密值';
+  const COMPOSING = '别人正在组合的文字';
+  const conflict: ConflictState = {
+    remote: null,
+    paths: [{ path: '/secret', local: '冲突里的本地值', remote: '冲突里的远端值' }],
+    errors: [],
+  };
+  const COMMANDS = ['edit', 'flush', 'dispose', 'applyRemote', 'confirmResetAll', 'controller'];
+  const mount = (fake: FakeSurfaceController, onLocalIntent?: Mock) => {
+    const props: SurfaceViewProps =
+      onLocalIntent === undefined ? { controller: asController(fake), mode: 'inline' } : { controller: asController(fake), mode: 'inline', onLocalIntent };
+    const view = render(<SurfaceView {...props} />);
+    return { ...view, attributes: (selector: string) => (view.container.querySelector(selector) as HTMLElement).dataset };
+  };
+  const formPaths = (container: HTMLElement, id: string) =>
+    [...container.querySelectorAll(`[data-iui-id="${id}"] label[data-path]`)].map((node) => [
+      node.getAttribute('data-path'),
+      node.getAttribute('data-writable'),
+    ]);
+
+  it('渲染器与只读回退只拿到卡片标量和自己的地址，拿不到整卡状态或其他字段', () => {
+    const fake = new FakeSurfaceController(
+      snapshot(
+        [
+          { id: 'g', type: 'Group', children: ['c', 'r', 'n'] },
+          { id: 'c', type: 'Choice', label: '类型', bind: '/kind', writable: 'user' },
+          { id: 'r', type: 'Choice', label: '系统给定', bind: '/given', writable: 'none' },
+          text('n', '说明'),
+        ],
+        { data: { kind: { name: OWN }, given: OTHER, secret: SECRET } },
+      ),
+      {
+        unsaved: true,
+        inFlight: [{ op: 'set', path: '/secret', value: QUEUED }],
+        conflict,
+        composing: '/given',
+        composingText: COMPOSING,
+      },
+    );
+    const { container } = mount(fake);
+
+    expect(new Set(probes.map((probe) => probe.path))).toEqual(new Set(['readonlyFallback', 'render']));
+    const writable = probes.find((probe) => probe.path === 'render');
+    const readonly = probes.find((probe) => probe.path === 'readonlyFallback');
+    for (const probe of probes) {
+      // 上下文只有这六项；状态只有卡片标量、自己的切片与本地址的输入法文字。
+      expect(probe.keys).toEqual(['announce', 'emit', 'idPrefix', 'mode', 'state', 'theme']);
+      expect(Object.keys(probe.state).sort()).toEqual(['card', 'composing', 'data']);
+      expect(COMMANDS.filter((name) => name in probe.state)).toEqual([]);
+      expect(probe.state.card).toEqual({ status: 'open', revoked: false, unsaved: true, canSubmit: false, validationFresh: true });
+    }
+    // 各自只读得到自己的地址；未绑定字段、排队中的请求与冲突内容都不在上下文里。
+    expect(JSON.stringify(writable?.state)).toContain(OWN);
+    expect(JSON.stringify(readonly?.state)).toContain(OTHER);
+    expect(JSON.stringify(writable?.state)).not.toContain(OTHER);
+    expect(JSON.stringify(readonly?.state)).not.toContain(OWN);
+    for (const probe of probes) {
+      for (const hidden of [SECRET, QUEUED, '冲突里的本地值', '冲突里的远端值']) {
+        expect(JSON.stringify(probe.state)).not.toContain(hidden);
+      }
+    }
+    // 正在组合的文字只属于组合中的那个地址。
+    const composing = (selector: string) => container.querySelector(selector)?.getAttribute('data-composing');
+    expect(composing('[data-testid="choice"]')).toBe('');
+    expect(composing('[data-testid="choice-readonly"]')).toBe(`/given:${COMPOSING}`);
   });
 
-  it('只读回退发出的写意图被拒绝，不会触发保存或还原', async () => {
-    pendingIntents.splice(0);
-    emitResults.length = 0;
-    pendingIntents.push(
-      { type: 'flush' },
-      { type: 'edit', path: '/given', value: 'x' },
-      { type: 'reset', path: '/given' },
-      { type: 'reset-all-confirm', request: { token: 't', count: 1, revision: 1, generation: 1 } },
-      { type: 'local-action', actionId: 'explain' },
+  it('切片是深冻结的副本，与控制器内部的对象隔离', () => {
+    const fake = new FakeSurfaceController(
+      snapshot([{ id: 'c', type: 'Choice', label: '类型', bind: '/kind' }], { data: { kind: { name: OWN, tags: ['x'] } } }),
     );
-    const fake = inline([{ id: 'r', type: 'Choice', label: '系统给定', bind: '/given', writable: 'none' }]);
-    const flush = vi.spyOn(fake, 'flush').mockResolvedValue({ ok: true });
+    mount(fake);
+    const state = probes[0]?.state;
+    const value = state?.data.kind === 'value' ? state.data.address.value : undefined;
+    const tags = typeof value === 'object' && value !== null && 'tags' in value ? value.tags : undefined;
+    expect(value).toEqual({ name: OWN, tags: ['x'] });
+    expect(value).not.toBe(fake.data['kind']);
+    expect(Object.isFrozen(state)).toBe(true);
+    expect(Object.isFrozen(value)).toBe(true);
+    expect(Object.isFrozen(tags)).toBe(true);
+  });
+
+  it('普通绑定只读写自己的精确地址；只读展示与无绑定组件没有写权限', () => {
+    const fake = new FakeSurfaceController(
+      snapshot(
+        [
+          { id: 'g', type: 'Group', children: ['a', 'b', 'm', 'z', 'n'] },
+          { id: 'a', type: 'TextInput', label: '甲', bind: '/a' },
+          { id: 'b', type: 'TextInput', label: '乙', bind: '/b' },
+          { id: 'm', type: 'Text', label: '摘要', bind: '/c' },
+          { id: 'z', type: 'TextInput', label: '缺失', bind: '/missing' },
+          text('n', '说明'),
+        ],
+        { data: { a: '甲值', b: '乙值', c: '丙值', d: '丁值' } },
+      ),
+    );
+    const { attributes } = mount(fake);
+    expect(attributes('[data-iui-id="a"] input')).toMatchObject({ kind: 'value', path: '/a', value: '"甲值"', exists: 'true', writable: 'true' });
+    expect(attributes('[data-iui-id="b"] input')).toMatchObject({ kind: 'value', path: '/b', value: '"乙值"', writable: 'true' });
+    expect(attributes('[data-iui-id="m"] [data-testid="text"]')).toMatchObject({ kind: 'value', path: '/c', value: '"丙值"', writable: 'false' });
+    expect(attributes('[data-iui-id="n"] [data-testid="text"]')).toMatchObject({ kind: 'none', path: '', value: '' });
+    // 当前数据里没有的地址：exists 为 false，不给值。
+    expect(attributes('[data-iui-id="z"] input')).toMatchObject({ kind: 'value', path: '/missing', value: '', exists: 'false' });
+    // 他人字段与未绑定字段的值都不在输入甲拿到的切片里。
+    for (const secret of ['乙值', '丁值', '"丙值"']) {
+      expect(attributes('[data-iui-id="a"] input')['value']).not.toContain(secret);
+    }
+  });
+
+  it('同址可用：输入与表单声明同一个地址时，双方都能读写它', () => {
+    const fake = new FakeSurfaceController(
+      snapshot(
+        [
+          { id: 'g', type: 'Group', children: ['f', 't'] },
+          { id: 'f', type: 'Form', bind: '/invoice', schema: { type: 'object', properties: { title: { type: 'string' } } } },
+          { id: 't', type: 'TextInput', label: '标题', bind: '/invoice/title' },
+        ],
+        { data: { invoice: { title: '原题' } } },
+      ),
+    );
+    const edit = vi.spyOn(fake, 'edit').mockReturnValue({ ok: true, changed: true });
+    const { container, attributes } = mount(fake);
+    expect(formPaths(container, 'f')).toEqual([['/invoice/title', 'true']]);
+    expect((container.querySelector('[data-testid="form-input"]') as HTMLInputElement).defaultValue).toBe('"原题"');
+    expect(attributes('[data-iui-id="t"] input')).toMatchObject({ path: '/invoice/title', value: '"原题"', writable: 'true' });
+
+    expect(emitters.get('form:f')?.({ type: 'edit', path: '/invoice/title', value: '新题' })).toEqual({ ok: true, changed: true });
+    expect(emitters.get('/invoice/title')?.({ type: 'edit', path: '/invoice/title', value: '新题' })).toEqual({ ok: true, changed: true });
+    expect(edit.mock.calls).toEqual([
+      ['/invoice/title', '新题'],
+      ['/invoice/title', '新题'],
+    ]);
+  });
+
+  it('同前缀不同表：表单只拿到本表声明的地址，另一张表声明的地址即使可写也不归它', () => {
+    const fake = new FakeSurfaceController(
+      snapshot(
+        [
+          { id: 'g', type: 'Group', children: ['fa', 'fb'] },
+          { id: 'fa', type: 'Form', bind: '/sheet', schema: { type: 'object', properties: { a: { type: 'string' } } } },
+          { id: 'fb', type: 'Form', bind: '/sheet', schema: { type: 'object', properties: { b: { type: 'string' } } } },
+        ],
+        { data: { sheet: { a: '甲', b: '乙', c: '丙' } } },
+      ),
+    );
+    const edit = vi.spyOn(fake, 'edit').mockReturnValue({ ok: true, changed: true });
+    const { container } = mount(fake);
+    expect(formPaths(container, 'fa')).toEqual([['/sheet/a', 'true']]);
+    expect(formPaths(container, 'fb')).toEqual([['/sheet/b', 'true']]);
+    expect(container.querySelector('[data-iui-id="fa"]')?.textContent).not.toContain('丙');
+
+    const emit = emitters.get('form:fa') as RendererContext['emit'];
+    expect(emit({ type: 'edit', path: '/sheet/a', value: '改甲' })).toEqual({ ok: true, changed: true });
+    // /sheet/b 在全视图本人可写清单里，但声明它的是另一张表。
+    expect(emit({ type: 'edit', path: '/sheet/b', value: '改乙' })).toEqual(REFUSED);
+    // 数据里有、没有任何表单声明的地址。
+    expect(emit({ type: 'reset', path: '/sheet/c' })).toEqual(REFUSED);
+    expect(edit.mock.calls).toEqual([['/sheet/a', '改甲']]);
+  });
+
+  it('过期行：当前数据里已不存在的行地址不进入切片，也不可写', () => {
+    const fake = new FakeSurfaceController(
+      snapshot(
+        [
+          {
+            id: 'f',
+            type: 'Form',
+            bind: '/doc',
+            schema: { type: 'object', properties: { rows: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' } } } } } },
+            fieldMeta: [
+              { path: '/doc/rows/0/name', label: '第 1 行', writable: 'user', materialized: true },
+              { path: '/doc/rows/1/name', label: '第 2 行', writable: 'user', materialized: true },
+              { path: '/doc/rows/2/name', label: '第 3 行', writable: 'user', materialized: true },
+            ],
+          },
+        ],
+        { data: { doc: { rows: [{ name: '甲' }, { name: '乙' }] } } },
+      ),
+    );
+    const edit = vi.spyOn(fake, 'edit').mockReturnValue({ ok: true, changed: true });
+    const { container } = mount(fake);
+    expect(formPaths(container, 'f')).toEqual([
+      ['/doc/rows/0/name', 'true'],
+      ['/doc/rows/1/name', 'true'],
+    ]);
+    const emit = emitters.get('form:f') as RendererContext['emit'];
+    expect(emit({ type: 'edit', path: '/doc/rows/1/name', value: '改乙' })).toEqual({ ok: true, changed: true });
+    // 第 3 行的声明还在，但当前数据只剩两行。
+    expect(emit({ type: 'edit', path: '/doc/rows/2/name', value: '改丙' })).toEqual(REFUSED);
+    expect(edit.mock.calls).toEqual([['/doc/rows/1/name', '改乙']]);
+  });
+
+  it('父集合元数据不让表单拿到整个集合：只保留本表的真实叶字段，未声明的列不外露', () => {
+    const fake = new FakeSurfaceController(
+      snapshot(
+        [
+          {
+            id: 'f',
+            type: 'Form',
+            bind: '/doc',
+            schema: { type: 'object', properties: { rows: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' } } } } } },
+            // 展开后的常见形态：父集合一条物化元数据，加上每个行叶字段自己的物化元数据。
+            fieldMeta: [
+              { path: '/doc/rows', label: '行', writable: 'user', materialized: true },
+              { path: '/doc/rows/0/name', label: '第 1 行', writable: 'user', materialized: true },
+              { path: '/doc/rows/1/name', label: '第 2 行', writable: 'user', materialized: true },
+            ],
+          },
+        ],
+        { data: { doc: { rows: [{ name: '甲', secret: '不外露的列' }, { name: '乙', secret: '同样不外露' }] } } },
+      ),
+    );
+    const edit = vi.spyOn(fake, 'edit').mockReturnValue({ ok: true, changed: true });
+    const { container, attributes } = mount(fake);
+    expect(formPaths(container, 'f')).toEqual([
+      ['/doc/rows/0/name', 'true'],
+      ['/doc/rows/1/name', 'true'],
+    ]);
+    for (const hidden of ['不外露', 'secret']) {
+      expect(attributes('[data-testid="form"]').slice).not.toContain(hidden);
+      expect(container.textContent).not.toContain(hidden);
+    }
+    // 整个集合地址与未声明的列既不在切片里也不可写；本表的真实叶字段照常可写。
+    const emit = emitters.get('form:f') as RendererContext['emit'];
+    expect(emit({ type: 'edit', path: '/doc/rows', value: [] })).toEqual(REFUSED);
+    expect(emit({ type: 'edit', path: '/doc/rows/0/secret', value: 'x' })).toEqual(REFUSED);
+    expect(emit({ type: 'edit', path: '/doc/rows/1/name', value: '改乙' })).toEqual({ ok: true, changed: true });
+    expect(edit.mock.calls).toEqual([['/doc/rows/1/name', '改乙']]);
+  });
+
+  it('表格只读：只投影声明列；宿主可信页到位前不给行，组件页码与绑定字典都不能自授权', () => {
+    const tables: Array<[Component, string]> = [
+      [{ id: 't', type: 'Table', bind: '/items', columns: ['name', 'qty'], page: 0, pageSize: 2 }, 'name,qty'],
+      [{ id: 't', type: 'Table', bind: '/items', columns: ['name'] }, 'name'],
+      [{ id: 't', type: 'Table', bind: '/list', columns: ['name'], page: 0 }, 'name'],
+      [{ id: 't', type: 'Table', bind: '/items' }, ''],
+      // 没有绑定的表格没有数据切片，声明列仍在它自己的配置里。
+      [{ id: 't', type: 'Table', columns: ['name'], page: 0 }, ''],
+    ];
+    for (const [component, columns] of tables) {
+      cleanup();
+      const fake = new FakeSurfaceController(
+        snapshot([component], {
+          data: { items: { k2: { name: '乙', qty: 2, secret: '不外露的列' }, k1: { name: '甲', qty: 1 } }, list: [{ name: '丙' }] },
+        }),
+      );
+      const edit = vi.spyOn(fake, 'edit').mockReturnValue({ ok: true, changed: true });
+      const { container, attributes } = mount(fake);
+      // 声明列照常投影；行要等宿主交付可信页，组件自己的页码、页大小与绑定字典都换不来行。
+      expect(attributes('[data-testid="table"]').columns).toBe(columns);
+      expect(container.querySelectorAll('[data-key]')).toHaveLength(0);
+      for (const hidden of ['甲', '乙', '丙', '不外露']) {
+        expect(attributes('[data-testid="table"]').slice).not.toContain(hidden);
+        expect(container.textContent).not.toContain(hidden);
+      }
+      // 表格不写：任何地址的写意图都不到达控制器。
+      expect(emitters.get('table:t')?.({ type: 'edit', path: '/items/k1/name', value: 'x' })).toEqual(REFUSED);
+      expect(emitters.get('table:t')?.({ type: 'edit', path: '/items', value: {} })).toEqual(REFUSED);
+      expect(edit).not.toHaveBeenCalled();
+    }
+  });
+
+  it('跨域拒绝：输入只能写自己的精确地址，越界意图与整卡意图不到达控制器', () => {
+    const fake = new FakeSurfaceController(
+      snapshot([
+        { id: 'g', type: 'Group', children: ['a', 'b', 'n'] },
+        { id: 'a', type: 'TextInput', label: '甲', bind: '/a' },
+        { id: 'b', type: 'TextInput', label: '乙', bind: '/b' },
+        text('n', '说明'),
+      ]),
+    );
     const edit = vi.spyOn(fake, 'edit').mockReturnValue({ ok: true, changed: true });
     const reset = vi.spyOn(fake, 'reset').mockReturnValue({ ok: true, changed: true });
+    const flush = vi.spyOn(fake, 'flush').mockResolvedValue({ ok: true });
     const confirmResetAll = vi.spyOn(fake, 'confirmResetAll').mockResolvedValue({ ok: true });
+    const closeView = vi.spyOn(fake, 'closeView');
     const onLocalIntent = vi.fn();
-    const { container } = render(<SurfaceView controller={asController(fake)} mode="inline" onLocalIntent={onLocalIntent} />);
+    mount(fake, onLocalIntent);
+    const emit = emitters.get('/a') as RendererContext['emit'];
+    const anything = emit as (intent: unknown) => unknown;
 
-    expect(container.querySelector('[data-testid="choice-readonly"]')).not.toBeNull();
+    expect(emit({ type: 'edit', path: '/a', value: '甲' })).toEqual({ ok: true, changed: true });
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(edit).toHaveBeenCalledWith('/a', '甲');
+    expect(emit({ type: 'reset', path: '/a' })).toEqual({ ok: true, changed: true });
+
+    // 同卡另一个可写地址、没人声明的地址、整卡命令、节点没有声明的本地动作：一律拒绝。
+    expect(emit({ type: 'edit', path: '/b', value: '越界' })).toEqual(REFUSED);
+    expect(emit({ type: 'reset', path: '/b' })).toEqual(REFUSED);
+    expect(emit({ type: 'blur', path: '/b' })).toBeUndefined();
+    expect(emit({ type: 'composition-start', path: '/b' })).toBeUndefined();
+    expect(emit({ type: 'edit', path: '/c', value: '未声明' })).toEqual(REFUSED);
+    expect(emit({ type: 'local-action', actionId: 'explain' })).toBeUndefined();
+    expect(anything({ type: 'flush' })).toBeUndefined();
+    expect(anything({ type: 'reset-all-request' })).toBeUndefined();
+    expect(anything({ type: 'reset-all-confirm', request: { token: 't', count: 1, revision: 1, generation: 1 } })).toBeUndefined();
+    expect(anything({ type: 'close-view' })).toBeUndefined();
+
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(reset).toHaveBeenCalledTimes(1);
     expect(flush).not.toHaveBeenCalled();
-    expect(edit).not.toHaveBeenCalled();
-    expect(reset).not.toHaveBeenCalled();
     expect(confirmResetAll).not.toHaveBeenCalled();
-    // 拒绝的结果沿用控制器只读时的形状。
-    await expect(emitResults[0]).resolves.toMatchObject({ ok: false, error: { code: 'ACCESS_DENIED' } });
-    expect(emitResults[1]).toEqual({ ok: false, changed: false, reason: 'read-only' });
-    await expect(emitResults[3]).resolves.toMatchObject({ ok: false, error: { code: 'ACCESS_DENIED' } });
-    // 非写意图照常转交。
-    expect(onLocalIntent).toHaveBeenCalledWith('explain', undefined);
+    expect(closeView).not.toHaveBeenCalled();
+    expect(onLocalIntent).not.toHaveBeenCalled();
+  });
+});
+
+describe('意图发送者', () => {
+  const mount = (fake: FakeSurfaceController, onLocalIntent: Mock) => {
+    render(<SurfaceView controller={asController(fake)} mode="inline" onLocalIntent={onLocalIntent} />);
+    return emitters.get('actions:actions') as RendererContext['emit'];
+  };
+  const action = { id: 'actions', type: 'ActionBar', actionId: 'explain' } as Component;
+
+  it('本地动作在节点声明的 actionId 与申请、有效描述符一致且可执行时才转交宿主', () => {
+    const onLocalIntent = vi.fn().mockReturnValue('已受理');
+    const emit = mount(new FakeSurfaceController(localCard({ explain: {}, pick: {} })), onLocalIntent);
+    // 合法：节点声明了 explain，申请与有效描述符都是 local 且可执行。
+    expect(emit({ type: 'local-action', actionId: 'explain', payload: { id: 7 } })).toBe('已受理');
+    expect(onLocalIntent).toHaveBeenCalledWith('explain', { id: 7 });
+    // 错号：pick 同样是获准的本地动作，但不是这个节点声明的。
+    expect(emit({ type: 'local-action', actionId: 'pick' })).toBeUndefined();
+    expect(onLocalIntent).toHaveBeenCalledTimes(1);
+  });
+
+  it('申请或有效描述符不是 local、不可执行，或卡片里没有这个动作时不转交', () => {
+    const variants: Array<[Record<string, { request?: Partial<ActionRequest>; descriptor?: Partial<ActionDescriptor> }>, Component]> = [
+      [{ explain: { request: { kind: 'tool' } } }, action],
+      [{ explain: { descriptor: { kind: 'tool' } } }, action],
+      [{ explain: { descriptor: { executable: false } } }, action],
+      [{ explain: {} }, { id: 'actions', type: 'ActionBar' }],
+      [{ explain: {} }, { id: 'actions', type: 'ActionBar', actionId: 'other' }],
+    ];
+    for (const [actions, component] of variants) {
+      const onLocalIntent = vi.fn();
+      const emit = mount(new FakeSurfaceController(localCard(actions, component)), onLocalIntent);
+      expect(emit({ type: 'local-action', actionId: component.actionId ?? 'explain' })).toBeUndefined();
+      expect(onLocalIntent).not.toHaveBeenCalled();
+      cleanup();
+    }
+  });
+
+  it('只读回退发出的本地动作不转交宿主', () => {
+    const onLocalIntent = vi.fn();
+    render(
+      <SurfaceView
+        controller={asController(
+          new FakeSurfaceController(
+            localCard({ explain: {} }, { id: 'c', type: 'Choice', label: '类型', bind: '/kind', writable: 'none', actionId: 'explain' }),
+          ),
+        )}
+        mode="inline"
+        onLocalIntent={onLocalIntent}
+      />,
+    );
+    expect(screen.getByTestId('choice-readonly')).not.toBeNull();
+    const emit = emitters.get('readonly:/kind') as RendererContext['emit'];
+    expect(emit).toBeTypeOf('function');
+    expect(emit({ type: 'local-action', actionId: 'explain' })).toBeUndefined();
+    expect(emit({ type: 'edit', path: '/kind', value: 'x' })).toEqual(REFUSED);
+    expect(onLocalIntent).not.toHaveBeenCalled();
+  });
+
+  const refusedEdit = { ok: false, changed: false, reason: 'read-only' as const };
+  const acceptedEdit = { ok: true, changed: true };
+  /** 单节点的姓名输入，路径可以换，用来构造换绑往返。 */
+  const bound = (path: string, patch: Partial<SurfaceSnapshot> = {}): SurfaceSnapshot =>
+    snapshot([{ id: 'name', type: 'TextInput', label: '姓名', bind: path }], patch);
+  /** 姓名输入挂在分组下面；分组的孩子列表决定它是否还在树上。 */
+  const grouped = (children: string[]): SurfaceSnapshot => snapshot([{ id: 'g', type: 'Group', children }, input('name', '姓名')]);
+  /** 渲染后取姓名输入的回调并确认它可用。 */
+  const mounted = (fake: FakeSurfaceController, mode: 'inline' | 'fullscreen' = 'inline') => {
+    const view = render(<SurfaceView controller={asController(fake)} mode={mode} />);
+    const emit = emitters.get('/name') as RendererContext['emit'];
+    return { ...view, emit };
+  };
+
+  it('离开 open、撤权、冲突、换绑、改声明或移除节点后再恢复，旧回调永久失效且新回调可用', () => {
+    const conflict: ConflictState = { remote: null, paths: [], errors: [] };
+    const declaredReadonly = snapshot([{ id: 'name', type: 'TextInput', label: '姓名', bind: '/name', writable: 'none' }]);
+    const roundTrips: Array<[string, (fake: FakeSurfaceController) => void]> = [
+      [
+        'open → submitting → open',
+        (fake) => {
+          fake.update({ snapshot: bound('/name', { status: 'submitting' }) });
+          fake.update({ snapshot: bound('/name') });
+        },
+      ],
+      [
+        '撤权 → 恢复',
+        (fake) => {
+          fake.update({ revoked: true });
+          fake.update({ revoked: false });
+        },
+      ],
+      [
+        '冲突 → 解决',
+        (fake) => {
+          fake.update({ conflict });
+          fake.update({ conflict: null });
+        },
+      ],
+      [
+        '/name → /other → /name',
+        (fake) => {
+          fake.update({ snapshot: bound('/other') });
+          fake.update({ snapshot: bound('/name') });
+        },
+      ],
+      [
+        '改写声明 → 改回',
+        (fake) => {
+          fake.update({ snapshot: declaredReadonly });
+          fake.update({ snapshot: bound('/name') });
+        },
+      ],
+      [
+        '移除节点 → 加回',
+        (fake) => {
+          fake.update({ snapshot: grouped([]) });
+          fake.update({ snapshot: grouped(['name']) });
+        },
+      ],
+    ];
+    for (const [name, roundTrip] of roundTrips) {
+      cleanup();
+      const fake = new FakeSurfaceController(name === '移除节点 → 加回' ? grouped(['name']) : bound('/name'));
+      const edit = vi.spyOn(fake, 'edit').mockReturnValue(acceptedEdit);
+      const { emit: before } = mounted(fake);
+      expect(before({ type: 'edit', path: '/name', value: '往返前' }), name).toEqual(acceptedEdit);
+
+      // 两次通知之间不渲染：界面只看到恢复后的状态，旧回调仍必须作废。
+      act(() => roundTrip(fake));
+      expect(before({ type: 'edit', path: '/name', value: '往返后' }), name).toEqual(refusedEdit);
+      const after = emitters.get('/name') as RendererContext['emit'];
+      expect(after, name).not.toBe(before);
+      expect(after({ type: 'edit', path: '/name', value: '新回调' }), name).toEqual(acceptedEdit);
+      expect(edit.mock.calls, name).toEqual([
+        ['/name', '往返前'],
+        ['/name', '新回调'],
+      ]);
+    }
+  });
+
+  it('全屏关闭后旧回调永久失效；重新展开得到的新回调可用', () => {
+    const fake = new FakeSurfaceController(bound('/name'));
+    const edit = vi.spyOn(fake, 'edit').mockReturnValue(acceptedEdit);
+    const view = render(<SurfaceView controller={asController(fake)} mode="fullscreen" />);
+    const before = emitters.get('/name') as RendererContext['emit'];
+    expect(before({ type: 'edit', path: '/name', value: '展开中' })).toEqual(acceptedEdit);
+
+    // 关闭：对话框自己收起，外壳还挂着。关闭前交出的回调作废。
+    fireEvent.click(screen.getByRole('button', { name: '关闭全屏' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(before({ type: 'edit', path: '/name', value: '关闭后' })).toEqual(refusedEdit);
+    expect(edit).toHaveBeenCalledTimes(1);
+
+    // 宿主再次展开：重新挂载的全屏视图交出新的回调，旧的仍无效。
+    view.unmount();
+    render(<SurfaceView controller={asController(fake)} mode="fullscreen" />);
+    expect(emitters.get('/name')?.({ type: 'edit', path: '/name', value: '重新展开' })).toEqual(acceptedEdit);
+    expect(before({ type: 'edit', path: '/name', value: '再次尝试' })).toEqual(refusedEdit);
+    expect(edit.mock.calls).toEqual([
+      ['/name', '展开中'],
+      ['/name', '重新展开'],
+    ]);
+  });
+
+  it('全屏切回内嵌再展开后，切换前的回调永久失效', () => {
+    const fake = new FakeSurfaceController(bound('/name'));
+    const edit = vi.spyOn(fake, 'edit').mockReturnValue(acceptedEdit);
+    const { emit: before, rerender } = mounted(fake, 'fullscreen');
+    expect(before({ type: 'edit', path: '/name', value: '全屏中' })).toEqual(acceptedEdit);
+
+    rerender(<SurfaceView controller={asController(fake)} mode="inline" />);
+    rerender(<SurfaceView controller={asController(fake)} mode="fullscreen" />);
+    expect(before({ type: 'edit', path: '/name', value: '再展开后' })).toEqual(refusedEdit);
+    expect(emitters.get('/name')?.({ type: 'edit', path: '/name', value: '新回调' })).toEqual(acceptedEdit);
+    expect(edit.mock.calls).toEqual([
+      ['/name', '全屏中'],
+      ['/name', '新回调'],
+    ]);
+  });
+
+  it('主题更新与不改变声明或授权的数据刷新保留当前回调', () => {
+    const fake = new FakeSurfaceController(bound('/name'));
+    const edit = vi.spyOn(fake, 'edit').mockReturnValue(acceptedEdit);
+    const { emit: before, rerender } = mounted(fake);
+
+    rerender(<SurfaceView controller={asController(fake)} mode="inline" theme={{ className: 'studio-theme' }} />);
+    expect(before({ type: 'edit', path: '/name', value: '换主题后' })).toEqual(acceptedEdit);
+    // 新的快照对象、同样的声明：只是数据刷新。
+    act(() => fake.update({ snapshot: bound('/name', { revision: 2 }), unsaved: true }));
+    expect(before({ type: 'edit', path: '/name', value: '数据刷新后' })).toEqual(acceptedEdit);
+    // 别的节点换了声明，与本节点无关。
+    act(() => fake.update({ snapshot: snapshot([input('name', '姓名'), text('note', '说明')]) }));
+    expect(before({ type: 'edit', path: '/name', value: '旁节点变化后' })).toEqual(acceptedEdit);
+    expect(edit.mock.calls).toEqual([
+      ['/name', '换主题后'],
+      ['/name', '数据刷新后'],
+      ['/name', '旁节点变化后'],
+    ]);
+  });
+
+  it('换同 ID 控制器、卸载或重挂之后，旧回调不再到达控制器', () => {
+    const first = new FakeSurfaceController(bound('/name'));
+    const editFirst = vi.spyOn(first, 'edit').mockReturnValue(acceptedEdit);
+    const { emit: afterFirstMount, rerender, unmount } = mounted(first);
+
+    // 换成同一张卡的另一个控制器：旧回调属于旧实例，两个控制器都不被调用。
+    const second = new FakeSurfaceController(bound('/name'));
+    const editSecond = vi.spyOn(second, 'edit').mockReturnValue(acceptedEdit);
+    rerender(<SurfaceView controller={asController(second)} mode="inline" />);
+    expect(afterFirstMount({ type: 'edit', path: '/name', value: '旧实例' })).toEqual(refusedEdit);
+    expect(editFirst).not.toHaveBeenCalled();
+    expect(editSecond).not.toHaveBeenCalled();
+    expect(emitters.get('/name')?.({ type: 'edit', path: '/name', value: '新实例' })).toEqual(acceptedEdit);
+
+    // 卸载后失效；重挂得到的是新的回调，旧回调仍无效。
+    const beforeUnmount = emitters.get('/name') as RendererContext['emit'];
+    unmount();
+    expect(beforeUnmount({ type: 'edit', path: '/name', value: '卸载后' })).toEqual(refusedEdit);
+    const third = new FakeSurfaceController(bound('/name'));
+    const editThird = vi.spyOn(third, 'edit').mockReturnValue(acceptedEdit);
+    render(<SurfaceView controller={asController(third)} mode="inline" />);
+    expect(beforeUnmount({ type: 'edit', path: '/name', value: '重挂后' })).toEqual(refusedEdit);
+    expect(afterFirstMount({ type: 'edit', path: '/name', value: '重挂后' })).toEqual(refusedEdit);
+    expect(emitters.get('/name')?.({ type: 'edit', path: '/name', value: '新挂载' })).toEqual(acceptedEdit);
+    expect(editSecond).toHaveBeenCalledTimes(1);
+    expect(editThird).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -797,15 +1409,14 @@ describe('订阅', () => {
     expect(() => other.update({ unsaved: true })).not.toThrow();
   });
 
-  it('本地动作意图经 onLocalIntent 转交给宿主', () => {
+  it('本地动作按钮只在节点声明的范围内转交给宿主', () => {
     const onLocalIntent = vi.fn();
-    render(<SurfaceView controller={asController(inline([{ id: 'actions', type: 'ActionBar' }]))} mode="inline" onLocalIntent={onLocalIntent} />);
+    render(<SurfaceView controller={asController(new FakeSurfaceController(localCard({ explain: {}, pick: {} })))} mode="inline" onLocalIntent={onLocalIntent} />);
     fireEvent.click(screen.getByText('解释'));
+    expect(onLocalIntent.mock.calls).toEqual([['explain', undefined]]);
+    // 选择按钮发出的是 pick：卡片里获准，但不是这个节点声明的动作。
     fireEvent.click(screen.getByText('选择'));
-    expect(onLocalIntent.mock.calls).toEqual([
-      ['explain', undefined],
-      ['pick', { id: 7 }],
-    ]);
+    expect(onLocalIntent.mock.calls).toEqual([['explain', undefined]]);
   });
 
   it('订阅建立前发生的状态变化不会漏掉', () => {

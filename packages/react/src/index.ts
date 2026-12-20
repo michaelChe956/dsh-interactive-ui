@@ -7,9 +7,14 @@ export { defaultTheme, type Theme } from './theme.js';
 export {
   hasRenderer,
   registerRenderer,
+  type AddressSlice,
+  type CardScalars,
+  type DeepReadonly,
+  type NodeData,
   type RendererContext,
   type RendererDefinition,
   type RendererState,
   type SurfaceIntent,
+  type TableRow,
 } from './catalog.js';
 export { SurfaceView, type SurfaceViewProps } from './SurfaceView.js';

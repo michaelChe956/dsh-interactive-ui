@@ -1,39 +1,91 @@
 /**
- * 渲染器登记与安全回退。
+ * 渲染器登记、获准数据切片与安全回退。
  *
- * 每个组件类型最多一个渲染器，外壳按类型取到定义后才调用。未登记、协议固定属性不合法、渲染器自己的
- * 属性校验不通过、本人不可写、渲染抛错，都落成安全文本：不执行、不向外抛。
- * 渲染器只拿到只读状态投影、意图入口、主题与播报，拿不到控制器、网络、凭据、全局状态或原始端口。
+ * 每个组件类型最多一个渲染器，外壳按类型取到定义后才调用。渲染器只拿到自己的配置、卡片级标量和按绑定
+ * 获准的数据切片：无绑定只有自身配置，普通绑定只有精确地址，表单只有本表按声明与当前数据展开的有效地址，
+ * 表格只有可信页内的稳定键行与声明列。整卡快照、待发与在途请求、冲突内容和其他控件的输入法文字不进入
+ * 上下文；切片是深冻结的副本，与控制器内部对象隔离。
+ * 未登记、协议固定属性不合法、渲染器自己的属性校验不通过、本人不可写、渲染抛错，都落成安全文本：
+ * 不执行、不向外抛。
  */
 import { Component as ReactComponent, type ReactElement, type ReactNode } from 'react';
-import { COMPONENT_TYPES, type Component, type ComponentType, type ViewMode, type Writable } from '@iui/protocol';
-import type { EditResult, ResetAllRequest, SaveResult, SurfaceController } from '@iui/core';
+import {
+  COMPONENT_TYPES,
+  userWritablePaths,
+  type Component,
+  type ComponentType,
+  type SurfaceStatus,
+  type View,
+  type ViewMode,
+  type Writable,
+} from '@iui/protocol';
+import type { EditResult } from '@iui/core';
 import type { Theme } from './theme.js';
 
-/** 渲染器可见的控制器状态：与控制器同名的只读成员，没有任何命令。 */
-export type RendererState = Readonly<
-  Pick<
-    SurfaceController,
-    | 'surfaceId'
-    | 'snapshot'
-    | 'data'
-    | 'pending'
-    | 'inFlight'
-    | 'unsaved'
-    | 'generation'
-    | 'revoked'
-    | 'canSubmit'
-    | 'editedCount'
-    | 'issues'
-    | 'validationFresh'
-    | 'conflict'
-    | 'composing'
-    | 'composingText'
-    | 'humanTouched'
-  >
->;
+/** 深只读的 JSON 值。 */
+export type DeepReadonly =
+  | null
+  | undefined
+  | boolean
+  | number
+  | string
+  | { readonly [key: string]: DeepReadonly }
+  | readonly DeepReadonly[];
 
-/** 渲染器可以发出的意图；由外壳映射到控制器方法，渲染器自己不接触控制器。 */
+/** 卡片级标量：任何组件都可见；不含字段值、保存请求或冲突内容。 */
+export interface CardScalars {
+  readonly status: SurfaceStatus;
+  readonly revoked: boolean;
+  readonly unsaved: boolean;
+  readonly canSubmit: boolean;
+  readonly validationFresh: boolean;
+}
+
+/** 一个获准地址与它的当前值；value 是深冻结的副本。 */
+export interface AddressSlice {
+  readonly path: string;
+  /** 当前数据里没有这个地址时为 false，此时 value 为 undefined。 */
+  readonly exists: boolean;
+  readonly value: DeepReadonly;
+  /** 本节点能否写这个地址：声明允许，且地址在全视图本人可写清单里。 */
+  readonly writable: boolean;
+}
+
+/** 表格的一行：稳定键加声明列的单元格。 */
+export interface TableRow {
+  readonly key: string;
+  readonly cells: Readonly<Record<string, DeepReadonly>>;
+}
+
+/** 节点获准的数据切片，按组件类型分。 */
+export type NodeData =
+  /** 无绑定，或绑定不是受限指针：只有自身配置。 */
+  | { readonly kind: 'none' }
+  /** 普通绑定：只有精确地址。 */
+  | { readonly kind: 'value'; readonly address: AddressSlice }
+  /**
+   * 表单：只有本表按声明与当前数据展开的有效叶字段。指向非空集合的元数据只是精确地址，
+   * 不交出整个集合，也就带不出未声明的列。
+   */
+  | { readonly kind: 'form'; readonly addresses: readonly AddressSlice[] }
+  /**
+   * 表格：只读，只有声明列。行只能来自宿主交付的可信页；在外壳拿到可信页的来源之前不给行，
+   * 组件自己的页码、页大小与绑定字典都换不来行。
+   */
+  | { readonly kind: 'table'; readonly path: string; readonly columns: readonly string[]; readonly rows: readonly TableRow[] };
+
+/** 渲染器每次渲染拿到的状态：卡片级标量与本节点的获准切片，深只读。 */
+export interface RendererState {
+  readonly card: CardScalars;
+  readonly data: NodeData;
+  /** 只在本节点的地址上正在输入法组合时给出。 */
+  readonly composing: { readonly path: string; readonly text: string } | null;
+}
+
+/**
+ * 渲染器可以发出的意图：只涉及自己获准的地址，或自己声明的本地动作。
+ * 整卡保存、全量还原与关闭由外壳独占，不作为组件意图。
+ */
 export type SurfaceIntent =
   | { type: 'edit'; path: string; value: unknown }
   | { type: 'reset'; path: string }
@@ -41,19 +93,17 @@ export type SurfaceIntent =
   | { type: 'composition-update'; path: string; text: string }
   | { type: 'composition-end'; path: string; text: string }
   | { type: 'blur'; path: string }
-  | { type: 'flush' }
-  | { type: 'reset-all-request' }
-  | { type: 'reset-all-confirm'; request: ResetAllRequest }
-  | { type: 'local-action'; actionId: string; payload?: unknown | undefined }
-  | { type: 'close-view' };
+  | { type: 'local-action'; actionId: string; payload?: unknown | undefined };
 
-/** 渲染器每次渲染拿到的上下文。 */
+/** 涉及某个地址的意图。 */
+export type FieldIntent = Exclude<SurfaceIntent, { type: 'local-action' }>;
+
 export interface RendererContext {
-  /** 只读状态投影：每次读取都是控制器的当前值。 */
+  /** 本节点的获准状态：卡片级标量与自己的数据切片，深只读。 */
   readonly state: RendererState;
   /**
-   * 提交意图并原样返回控制器的结果：edit、reset 等是同步结果，flush 与 reset-all-confirm 是 Promise。
-   * 只读回退拿到的是拒绝写意图的版本。
+   * 发出意图：外壳按当前卡片状态与本节点声明复核后才交给控制器，并原样返回控制器的结果。
+   * 只读回退拿到的是一律拒绝的版本。
    */
   emit(intent: SurfaceIntent): unknown;
   readonly mode: ViewMode;
@@ -105,93 +155,24 @@ export function hasRenderer(type: ComponentType): boolean {
   return renderers.has(type);
 }
 
-/** 把控制器投影成只读状态：每个成员都是转发到控制器的 getter，投影上没有命令，控制器本身也不外露。 */
-export function projectState(controller: SurfaceController): RendererState {
-  return {
-    get surfaceId() {
-      return controller.surfaceId;
-    },
-    get snapshot() {
-      return controller.snapshot;
-    },
-    get data() {
-      return controller.data;
-    },
-    get pending() {
-      return controller.pending;
-    },
-    get inFlight() {
-      return controller.inFlight;
-    },
-    get unsaved() {
-      return controller.unsaved;
-    },
-    get generation() {
-      return controller.generation;
-    },
-    get revoked() {
-      return controller.revoked;
-    },
-    get canSubmit() {
-      return controller.canSubmit;
-    },
-    get editedCount() {
-      return controller.editedCount;
-    },
-    get issues() {
-      return controller.issues;
-    },
-    get validationFresh() {
-      return controller.validationFresh;
-    },
-    get conflict() {
-      return controller.conflict;
-    },
-    get composing() {
-      return controller.composing;
-    },
-    get composingText() {
-      return controller.composingText;
-    },
-    get humanTouched() {
-      return controller.humanTouched;
-    },
-  };
-}
-
-/** 会改动草稿、触发保存或还原的意图；只读回退拿到的 emit 拒绝它们，不会到达控制器。 */
-export function isWriteIntent(intent: SurfaceIntent): boolean {
-  return intent.type !== 'local-action' && intent.type !== 'close-view';
-}
-
-/** 只读上下文拒绝写意图时的返回值，形状与控制器自己的拒绝一致，调用方不必分支。 */
+/** 外壳或只读回退拒绝意图时的返回值，形状与控制器自己的只读拒绝一致，调用方不必分支。 */
 export function refusedIntent(intent: SurfaceIntent): unknown {
-  switch (intent.type) {
-    case 'edit':
-    case 'reset':
-    case 'composition-end': {
-      const denied: EditResult = { ok: false, changed: false, reason: 'read-only' };
-      return denied;
-    }
-    case 'flush':
-    case 'reset-all-confirm': {
-      const denied: SaveResult = { ok: false, error: { code: 'ACCESS_DENIED', message: '只读内容不能触发保存或还原' } };
-      return Promise.resolve(denied);
-    }
-    default:
-      return undefined;
-  }
+  const refused: EditResult = { ok: false, changed: false, reason: 'read-only' };
+  return intent.type === 'edit' || intent.type === 'reset' || intent.type === 'composition-end' ? refused : undefined;
 }
 
 const WRITABLE_SCOPES: readonly Writable[] = ['none', 'user', 'ai', 'both'];
 const USER_WRITABLE: readonly Writable[] = ['user', 'both'];
 /** 协议只允许可绑定组件声明写权限。 */
 const WRITABLE_TYPES: readonly ComponentType[] = ['Choice', 'TextInput', 'NumberInput', 'DateInput', 'Form'];
+/** 绑定路径本身就是可写字段的简单输入。 */
+const FIELD_INPUTS: readonly ComponentType[] = ['Choice', 'TextInput', 'NumberInput', 'DateInput'];
 /** 协议禁止出现在数据键里的原型链字段名。 */
 const FORBIDDEN_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 
 const isText = (value: unknown): value is string => typeof value === 'string';
 const isName = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
+const isArrayIndex = (segment: string): boolean => /^(0|[1-9][0-9]*)$/.test(segment);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -201,8 +182,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+const hasOwn = (target: object, key: string): boolean => Object.prototype.hasOwnProperty.call(target, key);
+
 /** 协议的受限 JSON Pointer：以斜杠开头，每一段非空、不含波浪号、不是原型链字段名。 */
-function isRestrictedPointer(value: unknown): boolean {
+function isRestrictedPointer(value: unknown): value is string {
   return (
     isText(value) &&
     value.startsWith('/') &&
@@ -233,8 +216,9 @@ function isFieldMeta(value: unknown): boolean {
 }
 
 /**
- * 协议固定属性的渲染安全网。共享外壳只在 Form 上接受 schema、uiSchema 与 fieldMeta。
- * 它不替代宿主校验，也不能据此声称权限。
+ * 协议固定属性的渲染安全网，不替代宿主校验，也不能据此声称权限。
+ * schema 与 uiSchema 对任何组件都只查外层：给了就得是普通对象，原样留给渲染器，不派生字段或权限；
+ * fieldMeta 只有表单能带，并且逐项合法。
  */
 export function isComponent(value: unknown): value is Component {
   if (!isPlainObject(value)) {
@@ -248,16 +232,16 @@ export function isComponent(value: unknown): value is Component {
   const options = value['options'];
   const writable = value['writable'];
   const fieldMeta = value['fieldMeta'];
-  const form = type === 'Form';
+  const isPlainObjectOrAbsent = (field: unknown): boolean => field === undefined || isPlainObject(field);
   return (
     (children === undefined || (Array.isArray(children) && children.every(isName))) &&
     ['label', 'bind', 'actionId'].every((key) => value[key] === undefined || isText(value[key])) &&
     (options === undefined || (Array.isArray(options) && options.every(isOption))) &&
     (writable === undefined ||
       (WRITABLE_SCOPES.some((scope) => scope === writable) && WRITABLE_TYPES.some((candidate) => candidate === type))) &&
-    (fieldMeta === undefined || (form && Array.isArray(fieldMeta) && fieldMeta.every(isFieldMeta))) &&
-    (value['schema'] === undefined || (form && isPlainObject(value['schema']))) &&
-    (value['uiSchema'] === undefined || (form && isPlainObject(value['uiSchema'])))
+    (fieldMeta === undefined || (type === 'Form' && Array.isArray(fieldMeta) && fieldMeta.every(isFieldMeta))) &&
+    isPlainObjectOrAbsent(value['schema']) &&
+    isPlainObjectOrAbsent(value['uiSchema'])
   );
 }
 
@@ -265,6 +249,356 @@ export function isComponent(value: unknown): value is Component {
 export function isUserWritable(component: Component): boolean {
   return component.writable === undefined || USER_WRITABLE.some((scope) => scope === component.writable);
 }
+
+// ---------- 获准数据切片 ----------
+
+const writableByView = new WeakMap<View, ReadonlySet<string>>();
+
+/** 全视图本人可写清单，取自协议；同一份视图只解析一次。 */
+function userWritable(view: View): ReadonlySet<string> {
+  let writable = writableByView.get(view);
+  if (writable === undefined) {
+    try {
+      writable = new Set(userWritablePaths(view));
+    } catch {
+      // 视图不合协议时按没有任何可写地址处理：宁可不给写，也不替宿主猜权限。
+      writable = new Set();
+    }
+    writableByView.set(view, writable);
+  }
+  return writable;
+}
+
+/** 按受限指针取值：只走自有属性与数组下标，不碰原型链。 */
+function resolvePointer(data: unknown, pointer: string): { found: boolean; value: unknown } {
+  let current = data;
+  for (const segment of pointer.slice(1).split('/')) {
+    if (Array.isArray(current)) {
+      if (!isArrayIndex(segment)) {
+        return { found: false, value: undefined };
+      }
+      const row = Number(segment);
+      if (row >= current.length) {
+        return { found: false, value: undefined };
+      }
+      current = current[row];
+    } else if (isPlainObject(current) && hasOwn(current, segment)) {
+      current = current[segment];
+    } else {
+      return { found: false, value: undefined };
+    }
+  }
+  return { found: true, value: current };
+}
+
+function defineFields(target: Record<string, DeepReadonly>, source: Record<string, unknown>, keys: readonly string[]): void {
+  // 用属性定义而不是赋值：数据里即便混进 __proto__ 这样的键也改不了副本的原型。
+  for (const key of keys) {
+    if (hasOwn(source, key)) {
+      Object.defineProperty(target, key, { value: isolated(source[key]), enumerable: true });
+    }
+  }
+  Object.freeze(target);
+}
+
+/** 值的深冻结副本：与控制器内部对象隔离；不是 JSON 数据的对象不当成数据交出。 */
+function isolated(value: unknown): DeepReadonly {
+  if (Array.isArray(value)) {
+    return Object.freeze(value.map(isolated));
+  }
+  if (isPlainObject(value)) {
+    const copy: Record<string, DeepReadonly> = {};
+    defineFields(copy, value, Object.keys(value));
+    return copy;
+  }
+  return value !== null && typeof value === 'object' ? undefined : (value as DeepReadonly);
+}
+
+function addressSlice(path: string, data: Readonly<Record<string, unknown>>, writable: boolean): AddressSlice {
+  const found = resolvePointer(data, path);
+  return Object.freeze({
+    path,
+    exists: found.found,
+    value: found.found ? isolated(found.value) : undefined,
+    writable,
+  });
+}
+
+/** Schema 节点的容器类型：显式 type 优先；没有 type 时只有 properties 才是对象、只有 items 才是数组。 */
+function containerKindOf(node: unknown): 'array' | 'object' | undefined {
+  if (!isPlainObject(node)) {
+    return undefined;
+  }
+  if (node.type === 'array' || node.type === 'object') {
+    return node.type;
+  }
+  if (node.type !== undefined) {
+    return undefined;
+  }
+  const hasProperties = isPlainObject(node.properties);
+  const hasItems = isPlainObject(node.items);
+  if (hasProperties === hasItems) {
+    return undefined;
+  }
+  return hasProperties ? 'object' : 'array';
+}
+
+/** 沿地址段在 Schema 里定位节点：数组节点进入 items，段是规范下标才消费；对象节点只读自有属性。 */
+function schemaNodeAt(schema: unknown, segments: readonly string[]): unknown {
+  let node = schema;
+  let index = 0;
+  while (index < segments.length) {
+    const segment = segments[index];
+    if (!isPlainObject(node) || segment === undefined) {
+      return undefined;
+    }
+    if (containerKindOf(node) === 'array') {
+      node = node.items;
+      if (isArrayIndex(segment)) {
+        index += 1;
+      }
+      continue;
+    }
+    const properties = node.properties;
+    if (!isPlainObject(properties) || !hasOwn(properties, segment)) {
+      return undefined;
+    }
+    node = properties[segment];
+    index += 1;
+  }
+  return node;
+}
+
+/** 表单 Schema 在绝对地址上的节点：地址就是绑定时是整个 Schema，越出绑定子树时为空。 */
+function schemaNodeAtAddress(component: Component, path: string): unknown {
+  const bind = component.bind ?? '';
+  if (path === bind) {
+    return component.schema;
+  }
+  if (bind !== '' && !path.startsWith(`${bind}/`)) {
+    return undefined;
+  }
+  return schemaNodeAt(component.schema, path.slice(bind.length + 1).split('/'));
+}
+
+/**
+ * 地址里的行号是否已对当前数据不成立：某一段是数组上的行号，且下标越界或数组为空，才算过期。
+ * 当前数据里没有容器时按本表单的 Schema 声明走，声明也确定不了就保守认为地址仍成立。
+ */
+function isStaleRowAddress(data: unknown, path: string, component: Component): boolean {
+  let current = data;
+  let container = '';
+  for (const segment of path.slice(1).split('/')) {
+    if (Array.isArray(current)) {
+      if (!isArrayIndex(segment)) {
+        return false;
+      }
+      const row = Number(segment);
+      if (row >= current.length) {
+        return true;
+      }
+      current = current[row];
+    } else if (isPlainObject(current)) {
+      current = hasOwn(current, segment) ? current[segment] : undefined;
+    } else {
+      const declared = containerKindOf(schemaNodeAtAddress(component, container));
+      if (declared === 'object') {
+        current = undefined;
+      } else {
+        return declared === 'array' && isArrayIndex(segment);
+      }
+    }
+    container = `${container}/${segment}`;
+  }
+  return false;
+}
+
+interface FormRecord {
+  readonly path: string;
+  readonly kind: 'field' | 'collection' | 'missingCollection';
+}
+
+/**
+ * 一张表单按声明与当前数据展开的具体叶地址，口径与协议的逐表单字段收集一致：
+ * Schema 按声明顺序枚举，数组按真实行展开；元数据条目并入同一条记录，行号已越界的条目丢弃。
+ * 指向非空集合的元数据（filledCollection）只是协议里的精确地址，不进入这里的叶地址：
+ * 交出整个集合会带出未声明的列。能不能写另算：地址还要落在全视图本人可写清单里。
+ */
+function formRecords(component: Component, data: Readonly<Record<string, unknown>>): FormRecord[] {
+  const records: FormRecord[] = [];
+  const bind = component.bind ?? '';
+  const rootValue = bind === '' ? data : resolvePointer(data, bind).value;
+  const walk = (schema: unknown, address: string, value: unknown): void => {
+    if (!isPlainObject(schema)) {
+      return;
+    }
+    if (containerKindOf(schema) === 'array' || Array.isArray(value)) {
+      const items = schema.items;
+      if (!isPlainObject(items) || !isPlainObject(items.properties)) {
+        if (address !== '') {
+          records.push({ path: address, kind: 'field' });
+        }
+        return;
+      }
+      if (!Array.isArray(value)) {
+        // 现值缺失或不是数组：没有行可遍历，也不造行。
+        if (address !== '') {
+          records.push({ path: address, kind: 'missingCollection' });
+        }
+        return;
+      }
+      if (value.length === 0) {
+        records.push({ path: address, kind: 'collection' });
+        return;
+      }
+      for (let index = 0; index < value.length; index += 1) {
+        walk(items, `${address}/${index}`, value[index]);
+      }
+      return;
+    }
+    const properties = schema.properties;
+    if (!isPlainObject(properties)) {
+      if (address !== '') {
+        records.push({ path: address, kind: 'field' });
+      }
+      return;
+    }
+    for (const [key, sub] of Object.entries(properties)) {
+      const childValue = isPlainObject(value) && hasOwn(value, key) ? value[key] : undefined;
+      walk(sub, `${address}/${key}`, childValue);
+    }
+  };
+  walk(component.schema, bind, rootValue);
+
+  // 只有元数据的字段也是真声明；与 Schema 同路径时并入已有记录；过期条目不进入清单。
+  const byPath = new Map(records.map((record) => [record.path, record]));
+  for (const meta of component.fieldMeta ?? []) {
+    const existing = byPath.get(meta.path);
+    if (existing === undefined) {
+      if (isStaleRowAddress(data, meta.path, component)) {
+        continue;
+      }
+      const current = resolvePointer(data, meta.path);
+      // 指向当前有行的集合：协议把它记作精确地址，但整个集合不交给渲染器，这里直接跳过。
+      if (current.found && Array.isArray(current.value) && current.value.length > 0) {
+        continue;
+      }
+      // 物化条目只在实际枚举结果里才算数；对不上当前数据的不交出。
+      if (meta.materialized === true) {
+        continue;
+      }
+      records.push({ path: meta.path, kind: 'field' });
+    }
+  }
+  return records;
+}
+
+/**
+ * 表格切片只有声明列，行恒为空：组件自己的 page、pageSize 与绑定指向的字典都不能证明哪些行是宿主
+ * 交付的当前可信页，从字典里自行选页等于自授权。可信页的来源由后续的分页任务定义，这里不替它定协议。
+ */
+function tableSlice(component: Component, bind: string): NodeData {
+  const columns = Object.freeze(Array.isArray(component.columns) ? component.columns.filter(isName) : []);
+  return Object.freeze({ kind: 'table', path: bind, columns, rows: Object.freeze([]) });
+}
+
+const NONE: NodeData = Object.freeze({ kind: 'none' });
+
+function sliceOf(component: Component, data: Readonly<Record<string, unknown>>, writable: ReadonlySet<string>): NodeData {
+  if (component.type === 'Form') {
+    // 表单从绑定处开始遍历；绑定缺省或为空串表示整份数据。
+    const bind = component.bind;
+    if (bind !== undefined && bind !== '' && !isRestrictedPointer(bind)) {
+      return NONE;
+    }
+    const addresses = formRecords(component, data).map((record) => addressSlice(record.path, data, writable.has(record.path)));
+    return Object.freeze({ kind: 'form', addresses: Object.freeze(addresses) });
+  }
+  const bind = component.bind;
+  if (bind === undefined || !isRestrictedPointer(bind)) {
+    return NONE;
+  }
+  if (component.type === 'Table') {
+    return tableSlice(component, bind);
+  }
+  const mayWrite = FIELD_INPUTS.some((type) => type === component.type) && isUserWritable(component) && writable.has(bind);
+  return Object.freeze({ kind: 'value', address: addressSlice(bind, data, mayWrite) });
+}
+
+/** 按视图与数据为组件取获准切片。 */
+export type Slicer = (component: Component) => NodeData;
+
+/** 为每个组件生成本节点的获准切片；视图与数据不变时，同一个组件只算一次。 */
+export function createSlicer(view: View, data: Readonly<Record<string, unknown>>): Slicer {
+  const writable = userWritable(view);
+  const cache = new Map<Component, NodeData>();
+  return (component) => {
+    let slice = cache.get(component);
+    if (slice === undefined) {
+      slice = sliceOf(component, data, writable);
+      cache.set(component, slice);
+    }
+    return slice;
+  };
+}
+
+/**
+ * 节点当前可写的地址集合，发送意图时按当前声明与当前数据现算：
+ * 简单输入只有自己的精确绑定；表单只有本表展开出的有效叶地址与全视图本人可写清单的交集；其余组件为空。
+ */
+export function writableAddresses(component: Component, view: View, data: Readonly<Record<string, unknown>>): ReadonlySet<string> {
+  const writable = userWritable(view);
+  if (component.type === 'Form') {
+    return new Set(formRecords(component, data).filter((record) => writable.has(record.path)).map((record) => record.path));
+  }
+  const bind = component.bind;
+  if (bind === undefined || !isRestrictedPointer(bind) || !FIELD_INPUTS.some((type) => type === component.type)) {
+    return new Set();
+  }
+  return isUserWritable(component) && writable.has(bind) ? new Set([bind]) : new Set();
+}
+
+const prints = new WeakMap<object, string>();
+
+/** 声明内容的指纹：按对象缓存，同一份声明不重复序列化；序列化不了的对象每次都算新声明。 */
+function printOf(value: unknown): string {
+  if (typeof value !== 'object' || value === null) {
+    return JSON.stringify(value ?? null) ?? 'null';
+  }
+  let print = prints.get(value);
+  if (print === undefined) {
+    try {
+      print = JSON.stringify(value);
+    } catch {
+      return `无法序列化:${Math.random()}`;
+    }
+    prints.set(value, print);
+  }
+  return print;
+}
+
+/**
+ * 节点的授权相关声明：标识、绑定、写权限、动作，加上表单与表格自己的声明内容（Schema、字段元数据、声明列）。
+ * 按内容比较：声明没变的新快照对象不算换声明。
+ */
+export function declarationOf(component: Component): string {
+  const own =
+    component.type === 'Form'
+      ? [component.schema, component.fieldMeta]
+      : component.type === 'Table'
+        ? [component.columns]
+        : [];
+  return JSON.stringify([
+    component.id,
+    component.type,
+    component.bind ?? null,
+    component.writable ?? null,
+    component.actionId ?? null,
+    ...own.map(printOf),
+  ]);
+}
+
+// ---------- 安全回退 ----------
 
 interface UnknownProps {
   label?: string | undefined;
@@ -320,7 +654,7 @@ function RendererSlot({ render, component, ctx }: { render: Render; component: C
   return render(component, ctx);
 }
 
-/** acceptedProps：渲染器自己的属性校验；抛错与返回假值同样算不通过。 */
+/** 渲染器自己的属性校验；抛错与返回假值同样算不通过。 */
 function acceptedProps(definition: RendererDefinition, component: Component): boolean {
   try {
     return definition.validateProps(component);
