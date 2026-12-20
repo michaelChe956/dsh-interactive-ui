@@ -8,12 +8,18 @@ import { expect, test, type Page } from '@playwright/test';
 import {
   NATIVE_HOST_STATE_FILE,
   NATIVE_PORT,
+  REAL_LLM_MODE,
   restartMockServer,
   restartWebHost,
   type HostState,
 } from '../packages/dsh-plugin/e2e/native-host.ts';
 
 test.use({ baseURL: `http://127.0.0.1:${NATIVE_PORT}` });
+
+/** 依赖假模型的场景只在默认模式下运行；真实模型模式只有一个可选的冒烟用例。 */
+function mockOnly(): void {
+  test.skip(REAL_LLM_MODE, '真实模型模式不启动假模型，只运行可选冒烟用例');
+}
 
 function host(): HostState {
   return JSON.parse(readFileSync(NATIVE_HOST_STATE_FILE, 'utf8')) as HostState;
@@ -100,6 +106,7 @@ test.describe('原生 DSH Web', () => {
   });
 
   test('消息驱动真实 DSH 代理发现并调用 ui_present，正文出现选择卡', async ({ page }) => {
+    mockOnly();
     const state = host();
     await openWorkspace(page, state.url);
     await sendPrompt(page, '请创建一张报销周期选择卡，提供近七天和近三十天两个选项。');
@@ -111,6 +118,7 @@ test.describe('原生 DSH Web', () => {
   });
 
   test('正文有且仅有一张带两项单选项的选择卡', async ({ page }) => {
+    mockOnly();
     let state = host();
     state = await restartMockServer(state, { sequence: ['tool_call_success', 'success'] });
     await openWorkspace(page, state.url);
@@ -123,6 +131,7 @@ test.describe('原生 DSH Web', () => {
   });
 
   test('完成轮次自动折叠工具过程，独立卡片仍在正文中可见', async ({ page }) => {
+    mockOnly();
     let state = host();
     state = await restartMockServer(state, { sequence: ['tool_call_success', 'success'] });
     await openWorkspace(page, state.url);
@@ -138,6 +147,7 @@ test.describe('原生 DSH Web', () => {
   });
 
   test('编辑选择值后确认继续，真实 Host 投递普通用户消息并启动下一轮', async ({ page }) => {
+    mockOnly();
     let state = host();
     state = await restartMockServer(state, { sequence: ['tool_call_success', 'success', 'success'], dumpMessages: true });
     await openWorkspace(page, state.url);
@@ -171,6 +181,7 @@ test.describe('原生 DSH Web', () => {
   });
 
   test('重启真实 DSH Web 进程后，同一会话的卡片从原 profile 存储恢复并保留已保存的值', async ({ page }) => {
+    mockOnly();
     let state = host();
     state = await restartMockServer(state, { sequence: ['tool_call_success', 'success'] });
     await openWorkspace(page, state.url);
@@ -196,6 +207,7 @@ test.describe('原生 DSH Web', () => {
   });
 
   test('工具调用被宿主拒绝时不产生成功卡', async ({ page }) => {
+    mockOnly();
     let state = host();
     // 根组件不存在：真实的 ui_present 会按协议拒绝这次创建
     const rejected = { title: '无效卡片', summary: '根组件不存在，应被拒绝', view: { modes: ['inline'], root: 'missing', components: [], actions: [] } };
@@ -208,5 +220,39 @@ test.describe('原生 DSH Web', () => {
     await expect(page.getByText('Completed', { exact: true })).toBeVisible({ timeout: 45_000 });
     await expect(page.locator('[data-iui-anchor]')).toHaveCount(0);
     await expect(page.locator('[data-iui-toolview="ui_present"][data-iui-result="ok"]')).toHaveCount(0);
+  });
+
+  test('真实模型可选冒烟：模型调用 ui_present 则验证卡片与一条普通用户后续消息，否则记为未验证', async ({ page }, testInfo) => {
+    test.skip(!REAL_LLM_MODE, '仅 IUI_E2E_REAL_LLM=1 时运行，不计入门槛');
+    // 模型没调工具、或卡片没有可继续的普通对话动作时，按约定记为未验证：不算失败，也不改写状态
+    const unverified = (reason: string): never => {
+      testInfo.annotations.push({ type: 'unverified', description: reason });
+      return test.skip(true, reason) as never;
+    };
+    await openWorkspace(page, host().url);
+    await sendPrompt(page, '请用交互卡片让我选择报销周期：近七天或近三十天；卡片上要有一个继续分析的按钮。');
+    const card = page.locator('[data-iui-anchor]');
+    const completed = page.getByText('Completed', { exact: true });
+    await expect
+      .poll(async () => (await card.count()) > 0 || (await completed.count()) > 0, { timeout: 120_000 })
+      .toBe(true);
+    if ((await card.count()) === 0) unverified('真实模型没有调用 ui_present');
+
+    await expect(card).toHaveCount(1);
+    // 改值：卡片里第二个单选项，没有单选项时取第一个复选框
+    const option = card.getByRole('radio').nth(1).or(card.getByRole('checkbox').first());
+    if ((await option.count()) === 0) unverified('卡片没有可修改的选项');
+    await option.click();
+
+    // 继续：卡片里第一个可用的普通对话动作按钮，经外壳出口预览
+    const go = card.getByRole('button', { name: /继续|分析/ }).first();
+    if ((await go.count()) === 0 || !(await go.isEnabled())) unverified('卡片没有可用的普通对话动作');
+    await go.click();
+    const confirmation = card.locator('.iui-action-outlet__confirm');
+    await expect(confirmation).toBeVisible({ timeout: 20_000 });
+    await confirmation.getByRole('button', { name: '确认并执行', exact: true }).click();
+    // 外壳回执与真实 Host 投递的普通用户消息
+    await expect(card.locator('.iui-action-outlet__receipt')).toContainText('操作号：op_', { timeout: 20_000 });
+    await expect(page.getByText(/来自卡片「.*」的继续请求/)).toBeVisible({ timeout: 60_000 });
   });
 });

@@ -18,6 +18,9 @@ const mockPackageEntry = process.env.MOCK_PACKAGE_ENTRY ?? '/tmp/iui-dsh/node_mo
 
 export const NATIVE_HOST_STATE_FILE = join(tmpdir(), 'iui-native-host.json');
 
+/** 可选的真实模型模式（不计入门槛）：不启动假模型，模型路由写进 profile，密钥只从进程环境读取。 */
+export const REAL_LLM_MODE = process.env.IUI_E2E_REAL_LLM === '1';
+
 export interface HostState {
   readonly pid: number;
   readonly mockPid: number;
@@ -52,7 +55,7 @@ async function stopProcessGroup(pid: number): Promise<void> {
 /** 打包并启动宿主与官方假模型，等到启动 URL 出现、插件写出激活记录为止。 */
 export async function bootHost(): Promise<HostState> {
   if (!existsSync(dshBin)) throw new Error(`找不到 dsh 命令行：${dshBin}`);
-  if (!existsSync(mockPackageEntry)) throw new Error(`找不到官方假模型包：${mockPackageEntry}`);
+  if (!REAL_LLM_MODE && !existsSync(mockPackageEntry)) throw new Error(`找不到官方假模型包：${mockPackageEntry}`);
   run('pnpm', ['--filter', '@iui/dsh-plugin', 'build']);
   run('pnpm', ['--filter', '@iui/dsh-plugin', 'pack:plugin']);
   const pkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8')) as { name: string; version: string };
@@ -62,6 +65,29 @@ export async function bootHost(): Promise<HostState> {
   const home = mkdtempSync(join(tmpdir(), 'iui-native-home-'));
   run(dshBin, ['plugin', '--profile', 'web', 'add', tarball], home);
 
+  if (REAL_LLM_MODE) writeRealModelPatch(home);
+
+  const log = join(home, 'web.log');
+  // 默认用官方假模型替代外部模型；真实模型模式不启动它，模型路由写在 profile 的用户层 patch 里
+  const mock = REAL_LLM_MODE ? { pid: 0, baseURL: '', log: '' } : await startMock(home);
+  let web: WebProcess;
+  try {
+    web = await startWeb(home, mock.baseURL === '' ? null : mock.baseURL, log);
+  } catch (error) {
+    await stopHost({ pid: 0, mockPid: mock.pid, home, url: '', log, mockBaseURL: mock.baseURL, mockLog: mock.log });
+    throw error;
+  }
+  return { pid: web.pid, mockPid: mock.pid, home, url: web.url, log, mockBaseURL: mock.baseURL, mockLog: mock.log };
+}
+
+interface MockProcess {
+  readonly pid: number;
+  readonly baseURL: string;
+  readonly log: string;
+}
+
+/** 启动官方 Messages 假模型并等到它报告监听地址。 */
+async function startMock(home: string): Promise<MockProcess> {
   const mockLog = join(home, 'mock.log');
   const mockEntry = join(pluginRoot, 'e2e', 'native-mock-server.mjs');
   const mock = spawn(process.execPath, [mockEntry], {
@@ -93,16 +119,51 @@ export async function bootHost(): Promise<HostState> {
     rmSync(home, { recursive: true, force: true });
     throw new Error(`本地假模型没有启动。日志：${mockOutput.slice(-2000)}`);
   }
+  return { pid: mock.pid ?? 0, baseURL: mockBaseURL, log: mockLog };
+}
 
-  const log = join(home, 'web.log');
-  let web: WebProcess;
-  try {
-    web = await startWeb(home, mockBaseURL, log);
-  } catch (error) {
-    await stopHost({ pid: 0, mockPid: mock.pid ?? 0, home, url: '', log, mockBaseURL, mockLog });
-    throw error;
+/**
+ * 真实模型模式：在 profile 的用户层 patch 里给 llm-pi-ai 加一条 anthropic-messages 路由，并覆盖默认模型。
+ * 密钥只以环境变量名引用，由 DSH 从进程环境解析；这里不读取、不记录密钥的值。
+ */
+function writeRealModelPatch(home: string): void {
+  const baseURL = process.env.IUI_E2E_LLM_BASE_URL;
+  const model = process.env.IUI_E2E_LLM_MODEL;
+  if (baseURL === undefined || baseURL === '' || model === undefined || model === '') {
+    throw new Error('真实模型模式需要 IUI_E2E_LLM_BASE_URL 与 IUI_E2E_LLM_MODEL');
   }
-  return { pid: web.pid, mockPid: mock.pid ?? 0, home, url: web.url, log, mockBaseURL, mockLog };
+  const patchPath = join(home, 'profiles', 'web', 'cordis.patch.yml');
+  const existing = existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '';
+  const route = 'iui-e2e-real';
+  const entries = [
+    '- id: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    `      ${route}:`,
+    '        api: anthropic-messages',
+    `        baseURL: ${JSON.stringify(baseURL)}`,
+    '        apiKeyEnv: IUI_E2E_LLM_API_KEY',
+    '        models:',
+    `          - id: ${JSON.stringify(model)}`,
+    `            name: ${JSON.stringify(model)}`,
+    '- id: agent-default-model',
+    '  config:',
+    `    provider: ${route}`,
+    `    model: ${JSON.stringify(model)}`,
+    '',
+  ];
+  // 装插件后这个文件是一个空的 YAML 序列 `[]` 加几行注释：直接在后面追加会是非法 YAML，替换掉那一行；
+  // 已经有别的条目时才在后面追加
+  const lines = existing.split('\n');
+  const emptyList = lines.findIndex((line) => line.trim() === '[]');
+  const body = entries.join('\n');
+  if (emptyList === -1) {
+    const separator = existing === '' || existing.endsWith('\n') ? '' : '\n';
+    writeFileSync(patchPath, `${existing}${separator}${body}`);
+    return;
+  }
+  lines[emptyList] = body;
+  writeFileSync(patchPath, lines.join('\n'));
 }
 
 interface WebProcess {
@@ -112,7 +173,7 @@ interface WebProcess {
 }
 
 /** 启动真实 DSH Web 进程并等到登录 URL 与插件激活记录出现；日志写到给定文件，前面带上已有的内容。 */
-async function startWeb(home: string, mockBaseURL: string, log: string, logPrefix = ''): Promise<WebProcess> {
+async function startWeb(home: string, mockBaseURL: string | null, log: string, logPrefix = ''): Promise<WebProcess> {
   const child: ChildProcess = spawn(
     dshBin,
     ['web', '--port', String(NATIVE_PORT), '--host', HOST, '--no-open'],
@@ -121,8 +182,8 @@ async function startWeb(home: string, mockBaseURL: string, log: string, logPrefi
       env: {
         ...process.env,
         DSH_HOME: home,
-        DEEPSEEK_BASE_URL: `${mockBaseURL}/v1`,
-        DEEPSEEK_API_KEY: 'mock-key',
+        // 只有假模型模式才把官方 DeepSeek 路由指到本地假模型；真实模型模式不设置这两个变量
+        ...(mockBaseURL === null ? {} : { DEEPSEEK_BASE_URL: `${mockBaseURL}/v1`, DEEPSEEK_API_KEY: 'mock-key' }),
       },
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -158,7 +219,7 @@ export async function restartWebHost(state: HostState): Promise<HostState> {
   await stopProcessGroup(state.pid);
   // 日志分段追加：之前的激活记录仍可读
   const previous = readFileSync(state.log, 'utf8');
-  const web = await startWeb(state.home, state.mockBaseURL, state.log, `${previous}\n--- restart ---\n`);
+  const web = await startWeb(state.home, state.mockBaseURL === '' ? null : state.mockBaseURL, state.log, `${previous}\n--- restart ---\n`);
   const updated = { ...state, pid: web.pid, url: web.url };
   writeFileSync(NATIVE_HOST_STATE_FILE, JSON.stringify(updated));
   return updated;
