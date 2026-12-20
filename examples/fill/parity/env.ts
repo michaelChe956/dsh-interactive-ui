@@ -73,12 +73,16 @@ export interface FontProbe {
   readonly text: string;
 }
 
+/** 与单号同形状的合成编号：3 个大写字母加 13 位数字，数字全部取 0，字形宽度与真实数字一致。 */
+export const ORDER_SHAPED_PROBE = 'GGX2026000000000';
+
 /** 同一探针字符串在两侧各自声明的字体栈下的 measureText 宽度。 */
 export const FONT_PROBES: readonly FontProbe[] = [
   { stack: 'sans', size: 13, text: '智能填单字段核对' },
   // 只测中文探不出西文字体被替换：单据文本里有数字与字母。
-  { stack: 'sans', size: 13, text: 'GGX2026100855759' },
-  { stack: 'mono', size: 11.5, text: 'GGX2026100855759' },
+  // 探针串是与单号同形状的合成编号（3 个字母 + 13 位数字），不含原件里的真实单号。
+  { stack: 'sans', size: 13, text: ORDER_SHAPED_PROBE },
+  { stack: 'mono', size: 11.5, text: ORDER_SHAPED_PROBE },
 ];
 
 /** 两侧冻结到的同一时刻：2026-12-18 20:14（东八区）。 */

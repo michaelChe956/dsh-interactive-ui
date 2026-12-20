@@ -4,7 +4,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  DEVICE_SCALE_FACTOR, REFERENCE_SHA256, REQUIRED_FONTS, inspectReference, normalizeFontFamily, readReferenceEnv,
+  DEVICE_SCALE_FACTOR, ORDER_SHAPED_PROBE, REFERENCE_SHA256, REQUIRED_FONTS, inspectReference, normalizeFontFamily,
+  readReferenceEnv,
 } from '../examples/fill/parity/env.js';
 import {
   assertSameEnvironment, measureEnvironment, openReference,
@@ -253,7 +254,7 @@ test('字体栈与参考页不一致时判失败', async ({ page, context }) => 
   const expected = await reference.environment();
   const other = await context.newPage();
   try {
-    await other.setContent('<!doctype html><meta charset="utf-8"><style>body{font-family:monospace}code{font-family:serif}</style><p>字体探针 <code>GGX2026100855759</code></p>');
+    await other.setContent(`<!doctype html><meta charset="utf-8"><style>body{font-family:monospace}code{font-family:serif}</style><p>字体探针 <code>${ORDER_SHAPED_PROBE}</code></p>`);
     const mismatched = await measureEnvironment(other, { sans: 'body', mono: 'code' });
     expect(mismatched.instance).toBe(expected.instance);
     expect(mismatched.probe).not.toEqual(expected.probe);
