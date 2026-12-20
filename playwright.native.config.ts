@@ -10,7 +10,8 @@ const fixture = resolve(import.meta.dirname, 'packages', 'dsh-plugin', 'e2e');
 
 export default defineConfig({
   testDir: './e2e',
-  testMatch: /native.*\.spec\.ts/,
+  // 只看文件名：整条路径里带 native 时（例如检出目录叫 iui-native-verify）不能把图鉴与对照用例也收进来
+  testMatch: /(^|\/)native[^/]*\.spec\.ts$/,
   workers: 1,
   timeout: 60_000,
   // 产物放在仓库之外：根配置的 Playwright 一启动就会清空整个 test-results/，并行的其他运行会删掉这里的临时 trace 文件

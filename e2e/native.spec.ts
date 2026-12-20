@@ -133,12 +133,14 @@ test.describe('原生 DSH Web', () => {
 
   test('消息驱动真实 DSH 代理发现并调用 ui_present，正文出现选择卡', async ({ page }) => {
     mockOnly();
+    // 这一个用例还要覆盖首次选工作区、首轮对话与会话标题生成，机器负载高时 60 秒不够；只放宽它，其余用例不变
+    test.setTimeout(180_000);
     const state = host();
     await openWorkspace(page, state.url);
     await sendPrompt(page, '请创建一张报销周期选择卡，提供近七天和近三十天两个选项。');
     const card = page.locator('[data-iui-anchor]');
-    await expect(card).toHaveCount(1, { timeout: 45_000 });
-    await expect(card.getByRole('radio', { name: '近七天' })).toBeVisible({ timeout: 20_000 });
+    await expect(card).toHaveCount(1, { timeout: 90_000 });
+    await expect(card.getByRole('radio', { name: '近七天' })).toBeVisible({ timeout: 30_000 });
     await expect(card.getByRole('radio', { name: '近三十天' })).toBeVisible();
     expect(readFileSync(state.mockLog, 'utf8')).toContain('"scriptBehavior":"tool_call_success"');
   });

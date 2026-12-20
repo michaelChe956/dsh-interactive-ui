@@ -55,12 +55,30 @@ async function stopProcessGroup(pid: number): Promise<void> {
   }
 }
 
+/** 本插件依赖的工作区包里，dist 入口还不存在的那些；全新检出里 tsc 找不到它们会直接以退出码 2 失败。 */
+function missingDependencyDist(): string[] {
+  const manifest = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8')) as {
+    dependencies?: Record<string, string>;
+  };
+  return Object.entries(manifest.dependencies ?? {})
+    .filter(([, version]) => version === 'workspace:*')
+    .map(([name]) => {
+      // pnpm 把工作区包链接在 node_modules 下，经它读到的就是各包自己的清单
+      const pkg = JSON.parse(readFileSync(join(pluginRoot, 'node_modules', name, 'package.json'), 'utf8')) as { main?: string };
+      return { name, entry: join(pluginRoot, 'node_modules', name, pkg.main ?? 'dist/index.js') };
+    })
+    .filter(({ entry }) => !existsSync(entry))
+    .map(({ name }) => name);
+}
+
 /** 打包并启动宿主与官方假模型，等到启动 URL 出现、插件写出激活记录为止。 */
 export async function bootHost(): Promise<HostState> {
   if (!existsSync(dshBin)) throw new Error(`找不到 dsh 命令行：${dshBin}`);
   const externalModel = REAL_LLM_MODE && (process.env.IUI_E2E_LLM_BASE_URL ?? '') !== '';
   if (!externalModel && !existsSync(mockPackageEntry)) throw new Error(`找不到官方假模型包：${mockPackageEntry}`);
-  run('pnpm', ['--filter', '@iui/dsh-plugin', 'build']);
+  // 依赖包的 dist 缺失时先按拓扑构建整个工作区（已包含本插件）；依赖齐全时只构建本插件
+  if (missingDependencyDist().length > 0) run('pnpm', ['-r', 'build']);
+  else run('pnpm', ['--filter', '@iui/dsh-plugin', 'build']);
   run('pnpm', ['--filter', '@iui/dsh-plugin', 'pack:plugin']);
   const pkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8')) as { name: string; version: string };
   const tarball = join(pluginRoot, 'dist', `${pkg.name.replace('@', '').replace('/', '-')}-${pkg.version}.tgz`);
