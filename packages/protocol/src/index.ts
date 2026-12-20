@@ -15,6 +15,7 @@ export type {
   ActionId,
   ActionKind,
   ActionRequest,
+  ActionSource,
   Capabilities,
   Change,
   Component,

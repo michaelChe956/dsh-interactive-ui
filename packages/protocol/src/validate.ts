@@ -133,6 +133,9 @@ export interface Component {
 /** 动作类别。 */
 export type ActionKind = 'local' | 'agent' | 'tool';
 
+/** 快照里动作清单的来源：模型内联描述，或获准模板经宿主展开。声明了 tool 动作的快照必须标明 template。 */
+export type ActionSource = 'model' | 'template';
+
 /** 模型可申请的最小动作。 */
 export interface ActionRequest {
   id: ActionId;
@@ -273,7 +276,7 @@ export interface SurfaceSnapshot {
   validation?: ValidationState;
   receipts?: Receipt[];
   protected?: string[];
-  origin?: { templateFingerprint?: string; sourceVersion?: string };
+  origin?: { templateFingerprint?: string; sourceVersion?: string; actionSource?: ActionSource };
   dropped?: string[];
 }
 
@@ -2005,7 +2008,10 @@ export function validateComponentRules(component: Component, path: string): IUIE
   return null;
 }
 
-/** 动作清单由谁给出：模型内联只能申请 local、agent；业务动作 tool 只来自获准模板展开后的宿主视图。 */
+/**
+ * 动作清单按谁的申请校验：模型内联只能申请 local、agent；业务动作 tool 只来自获准模板展开的宿主视图。
+ * 快照没有标明 template 来源时同样按 model 校验，旧的带 tool 快照没有豁免。
+ */
 type ActionOrigin = 'model' | 'host';
 
 interface ViewValidation {
@@ -2686,7 +2692,24 @@ export function validateSnapshot(
       error: fail('INVALID_FIELD', '快照必须使用展开后的内联视图', { path: '/view/template' }),
     };
   }
-  const viewResult = validateInlineView(view, data, caps, effective, '/view', precheck.formRecords, 'host');
+  // 业务动作只能来自获准模板：快照声明了 tool 动作时，必须以 origin.actionSource = template 标明来源。
+  // 标记缺失或为 model 都按模型内联校验，由动作清单校验拒绝；取值非法是指向标记本身的字段错误。
+  const actionSource = isPlainObject(raw.origin) ? raw.origin.actionSource : undefined;
+  if (actionSource !== undefined && actionSource !== 'model' && actionSource !== 'template') {
+    return {
+      ok: false,
+      error: fail('INVALID_FIELD', 'actionSource 必须是 model 或 template', { path: '/origin/actionSource' }),
+    };
+  }
+  const viewResult = validateInlineView(
+    view,
+    data,
+    caps,
+    effective,
+    '/view',
+    precheck.formRecords,
+    actionSource === 'template' ? 'host' : 'model',
+  );
   if (!viewResult.ok) {
     return { ok: false, error: viewResult.error };
   }
@@ -2917,7 +2940,10 @@ export function validateSnapshot(
     if (!isPlainObject(raw.origin)) {
       return { ok: false, error: fail('INVALID_FIELD', '来源信息必须是普通对象', { path: '/origin' }) };
     }
-    const origin: { templateFingerprint?: string; sourceVersion?: string } = {};
+    const origin: NonNullable<SurfaceSnapshot['origin']> = {};
+    if (actionSource !== undefined) {
+      origin.actionSource = actionSource;
+    }
     for (const key of ['templateFingerprint', 'sourceVersion'] as const) {
       const value = raw.origin[key];
       if (value === undefined) {

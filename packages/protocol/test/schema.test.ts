@@ -473,7 +473,9 @@ describe('内联卡与组件树', () => {
         actions: [{ id: 'export', kind: 'tool' }],
       },
       actions: [{ id: 'export', kind: 'tool', prepare: 'required', executable: true, terminal: true }],
+      origin: { actionSource: 'template' },
     });
+    // 标明模板来源后仍被拒：拒绝来自宿主没有声明这项能力。
     expectCode(validateSnapshot(raw, CAPS), 'ACTION_UNAVAILABLE');
   });
 });
@@ -1215,6 +1217,7 @@ describe('展开结果可组装成合法快照', () => {
           view,
           data: expanded.data,
           actions: expanded.actions,
+          origin: { actionSource: 'template' },
         },
         CAPS,
       ),
@@ -2667,6 +2670,7 @@ describe('来源动作一致性与数组行权限', () => {
           view,
           data: expanded.data,
           actions: expanded.actions,
+          origin: { actionSource: 'template' },
         },
         CAPS,
       ),
@@ -2871,6 +2875,7 @@ describe('来源动作一致性与数组行权限', () => {
           view,
           data: expanded.data,
           actions: expanded.actions,
+          origin: { actionSource: 'template' },
         },
         CAPS,
       ),
@@ -3252,6 +3257,7 @@ describe('同路径写权限、只读投影与数组行保留', () => {
           view,
           data: expanded.data,
           actions: expanded.actions,
+          origin: { actionSource: 'template' },
         },
         CAPS,
       ),
@@ -3320,6 +3326,7 @@ describe('同路径写权限、只读投影与数组行保留', () => {
           view,
           data: expanded.data,
           actions: expanded.actions,
+          origin: { actionSource: 'template' },
         },
         CAPS,
       ),
@@ -3656,9 +3663,13 @@ describe('声明索引回归', () => {
     return snapshotWith({ view, data, actions: [], ...extra });
   }
 
-  /** 展开结果直接组装成快照原文，动作取展开后的有效描述符。 */
+  /** 展开结果直接组装成快照原文，动作取展开后的有效描述符；来源是获准模板，业务动作据此标明。 */
   function expandedRaw(expanded: ExpandedSource, extra: Record<string, unknown> = {}): Record<string, unknown> {
-    return snapshotRaw(inlineView(expanded.view), expanded.data, { actions: expanded.actions, ...extra });
+    return snapshotRaw(inlineView(expanded.view), expanded.data, {
+      origin: { actionSource: 'template' },
+      actions: expanded.actions,
+      ...extra,
+    });
   }
 
   /** 展开结果组装成快照原文后再经 JSON 往返：宿主与 Go 实际收到的就是序列化后的内容。 */
@@ -4373,7 +4384,9 @@ describe('声明索引回归', () => {
     const revalidate = (previous: SurfaceSnapshot, items: unknown): SurfaceSnapshot =>
       expectOk(
         validateSnapshot(
-          JSON.parse(JSON.stringify(snapshotRaw(previous.view, { items }, { actions: previous.actions }))),
+          JSON.parse(
+            JSON.stringify(snapshotRaw(previous.view, { items }, { actions: previous.actions, origin: previous.origin })),
+          ),
           CAPS,
         ),
       );
@@ -5138,7 +5151,9 @@ describe('声明索引回归', () => {
     const revalidate = (previous: SurfaceSnapshot, items: unknown[]): SurfaceSnapshot =>
       expectOk(
         validateSnapshot(
-          JSON.parse(JSON.stringify(snapshotRaw(previous.view, { items }, { actions: previous.actions }))),
+          JSON.parse(
+            JSON.stringify(snapshotRaw(previous.view, { items }, { actions: previous.actions, origin: previous.origin })),
+          ),
           CAPS,
         ),
       );
@@ -6250,6 +6265,7 @@ describe('三种格式的值校验', () => {
           view: expanded.view,
           data: expanded.data,
           actions: expanded.actions,
+          origin: { actionSource: 'template' },
         },
         CAPS,
       ).ok,
@@ -6445,6 +6461,7 @@ describe('三种格式的值校验', () => {
             view: expanded.view,
             data: expanded.data,
             actions: expanded.actions,
+            origin: { actionSource: 'template' },
           },
           CAPS,
         ).ok,
