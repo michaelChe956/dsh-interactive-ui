@@ -13,6 +13,8 @@
     },
     "./client": "./dist/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./studio-entry": "./dist/studio-entry.mjs",
+    "./studio-entry.manifest": "./dist/studio-entry.manifest.json",
     "./package.json": "./package.json"
   },
   "files": [
@@ -34,7 +36,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-client.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/build-client.mjs && node scripts/build-studio.mjs",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.client.json"
   },
