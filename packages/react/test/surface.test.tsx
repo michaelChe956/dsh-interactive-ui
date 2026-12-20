@@ -2,21 +2,24 @@
 /**
  * 渲染器登记与外壳 SurfaceView 的行为用例。
  *
- * 控制器是内存假控制器（fake-controller.ts）；对 @iui/core 只做类型引用。
+ * 控制器是内存假控制器（fake-controller.ts）；对 @iui/core 只做类型引用，只有「组字状态」那组用例
+ * 用真实控制器核对组字状态的清除。
  * 渲染器在 beforeAll 里各登记一次：同一 type 重复登记会抛错，用例之间共享同一份定义。
  */
 import { readFileSync } from 'node:fs';
 import { useLayoutEffect, useState } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, describe, expect, it, vi, type Mock } from 'vitest';
-import type { ConflictState } from '@iui/core';
+import { SurfaceController, type ConflictState } from '@iui/core';
 import type {
   ActionDescriptor,
   ActionRequest,
   Component,
   ComponentType,
+  HostPort,
   SurfaceSnapshot,
   SurfaceStatus,
+  ValidationState,
   Writable,
 } from '@iui/protocol';
 import {
@@ -26,6 +29,7 @@ import {
   registerRenderer,
   type RendererContext,
   type RendererDefinition,
+  type SurfaceIntent,
   type SurfaceViewProps,
   type Theme,
 } from '../src/index.js';
@@ -1440,5 +1444,94 @@ describe('订阅', () => {
     expect(other.listenerCount).toBe(1);
     expect(container.querySelector('input')).toBeNull();
     expect(container.querySelector('.iui-surface__status')?.textContent).toBe('已提交');
+  });
+});
+
+describe('组字状态', () => {
+  it('组字中进入冲突：composition-end 仍到达控制器并清除组字状态，冲突解决后同一字段可正常编辑、canSubmit 恢复', async () => {
+    // 带来源与预检的内联卡：排空保存后预检仍然新鲜，canSubmit 才可能为真。
+    const origin = { templateFingerprint: 'tf-1', sourceVersion: 'sv-1' };
+    const validation = (dataRevision: number): ValidationState => ({
+      dataRevision,
+      templateFingerprint: 'tf-1',
+      sourceVersion: 'sv-1',
+      ruleVersion: 'r-1',
+      issues: [],
+    });
+    let current: SurfaceSnapshot = {
+      ...snapshot([input('name', '姓名'), input('age', '年龄')], { data: { name: '张三', age: '30' } }),
+      origin,
+      validation: validation(1),
+    };
+    const port: HostPort = {
+      load: async () => current,
+      save: async (_id, mutation) => {
+        const data = { ...current.data };
+        for (const change of mutation.changes) {
+          if (change.op === 'set') {
+            data[change.path.slice(1)] = change.value;
+          }
+        }
+        current = { ...current, revision: current.revision + 1, data, validation: validation(current.revision + 1) };
+        return current;
+      },
+      dispatch: async () => {
+        throw new Error('用例不派发动作');
+      },
+      getOperation: async () => {
+        throw new Error('用例不查询操作');
+      },
+      subscribe: () => () => {},
+      pickFile: async () => [],
+      openFile: async () => {},
+    };
+    // 不自动保存：由用例显式排空。
+    const controller = new SurfaceController(port, current, { initialData: current.data, schedule: () => () => {} });
+    render(<SurfaceView controller={controller} mode="inline" />);
+    /** 每次都取姓名输入当前这一轮渲染交出的回调：状态往返之后旧回调已作废。 */
+    const emitName = (intent: SurfaceIntent): unknown => {
+      const emit = emitters.get('/name') as RendererContext['emit'];
+      let result: unknown;
+      act(() => {
+        result = emit(intent);
+      });
+      return result;
+    };
+
+    // 年龄上有一处未保存的修改；姓名正在组字。
+    act(() => {
+      expect(controller.edit('/age', '31')).toEqual({ ok: true, changed: true });
+    });
+    expect(emitName({ type: 'composition-start', path: '/name' })).toBeUndefined();
+    expect(emitName({ type: 'composition-update', path: '/name', text: 'zhang' })).toBeUndefined();
+    expect(controller.composing).toBe('/name');
+
+    // 组字进行中宿主推来更新的版本：本地有未保存修改，卡片进入冲突。
+    const remote: SurfaceSnapshot = { ...current, revision: 2, data: { name: '张三', age: '30', city: '北京' }, validation: validation(2) };
+    act(() => {
+      controller.applyRemote(remote);
+    });
+    current = remote;
+    expect(controller.conflict).not.toBeNull();
+    const endComposition = vi.spyOn(controller, 'endComposition');
+    expect(emitName({ type: 'composition-end', path: '/name', text: '张四' })).toMatchObject({ ok: false, changed: false, reason: 'conflict' });
+    // composition-end 不被外壳拦下：到达控制器，由控制器按自己的门禁拒绝这次写入并清除组字状态。
+    expect(endComposition).toHaveBeenCalledWith('/name', '张四');
+    expect(controller.composing).toBeNull();
+    expect(controller.edit('/name', '李四')).toMatchObject({ ok: false, reason: 'conflict' });
+    expect(controller.data['name']).toBe('张三');
+
+    // 冲突解决：同一字段恢复正常编辑，排空保存后可以提交。
+    await act(async () => {
+      expect(await controller.resolveConflict('discard')).toEqual({ ok: true });
+    });
+    expect(controller.conflict).toBeNull();
+    expect(emitName({ type: 'edit', path: '/name', value: '李四' })).toEqual({ ok: true, changed: true });
+    expect(controller.data['name']).toBe('李四');
+    expect(controller.canSubmit).toBe(false);
+    await act(async () => {
+      expect(await controller.flush()).toEqual({ ok: true });
+    });
+    expect(controller.canSubmit).toBe(true);
   });
 });

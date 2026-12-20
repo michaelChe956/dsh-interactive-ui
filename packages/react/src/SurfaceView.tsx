@@ -313,8 +313,11 @@ function createSenders(controller: SurfaceController, epochs: EpochLedger): Send
       if (node === undefined || declarationOf(node) !== epoch.print) {
         return refusedIntent(intent);
       }
-      // 当前状态：与控制器的编辑门禁同向。
-      if (controller.revoked || snapshot.status !== 'open' || controller.conflict !== null) {
+      // 当前状态：与控制器的编辑门禁同向。组字类意图不在这里拦：控制器靠它们维护组字状态，
+      // 外壳拦下 composition-end 会让字段在冲突消失之后仍被当作组字中，之后的编辑全被吞掉；
+      // 是否接受这次写入由控制器自己的门禁决定。
+      const composing = intent.type === 'composition-start' || intent.type === 'composition-update' || intent.type === 'composition-end';
+      if (!composing && (controller.revoked || snapshot.status !== 'open' || controller.conflict !== null)) {
         return refusedIntent(intent);
       }
       if (intent.type === 'local-action') {
