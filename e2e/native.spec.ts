@@ -23,14 +23,15 @@ async function openWorkspace(page: Page, url: string): Promise<void> {
   await page.goto(url);
   const notice = page.getByRole('button', { name: 'Continue' });
   if (await notice.count()) await notice.click();
-  const composer = page.locator('[data-composer-input]');
-  await expect(composer).toBeVisible();
-  if (await composer.getAttribute('data-phase') === 'inert') {
+  // 等会话列表出来再判断，避免读到加载中的瞬态：还没有工作区时输入框是 inert 的「选择工作区」占位
+  await expect(page.getByRole('tree', { name: 'Sessions' })).toBeVisible();
+  if ((await page.locator('[data-composer-input]').getAttribute('data-placeholder')) === 'Choose a workspace to start') {
     await page.getByRole('button', { name: /Choose workspace/ }).click();
     const picker = page.getByRole('dialog');
     await picker.getByRole('button', { name: 'workspace', exact: true }).click();
     await picker.getByRole('button', { name: 'Open', exact: true }).click();
   }
+  // 每个场景都在一个全新的会话里发消息，互不影响
   const newSession = page.getByRole('button', { name: 'New Session', exact: true });
   if (await newSession.count()) await newSession.click();
   await expect(page.getByRole('textbox', { name: /Describe what you want/ })).toBeVisible();
@@ -181,5 +182,20 @@ test.describe('原生 DSH Web', () => {
     await expect(restored).toHaveCount(1, { timeout: 30_000 });
     await expect(restored.getByRole('radio', { name: '近三十天' })).toBeChecked();
     await expect(restored.getByRole('radio', { name: '近七天' })).not.toBeChecked();
+  });
+
+  test('工具调用被宿主拒绝时不产生成功卡', async ({ page }) => {
+    let state = host();
+    // 根组件不存在：真实的 ui_present 会按协议拒绝这次创建
+    const rejected = { title: '无效卡片', summary: '根组件不存在，应被拒绝', view: { modes: ['inline'], root: 'missing', components: [], actions: [] } };
+    state = await restartMockServer(state, { sequence: ['tool_call_success', 'success'], toolArguments: JSON.stringify(rejected) });
+    await openWorkspace(page, state.url);
+    await sendPrompt(page, '请创建一张根组件不存在的卡片。');
+    const failedRow = page.locator('[data-iui-toolview="ui_present"][data-iui-result="failed"]');
+    await expect(failedRow).toHaveCount(1, { timeout: 45_000 });
+    await expect(failedRow).toContainText('未成功');
+    await expect(page.getByText('Completed', { exact: true })).toBeVisible({ timeout: 45_000 });
+    await expect(page.locator('[data-iui-anchor]')).toHaveCount(0);
+    await expect(page.locator('[data-iui-toolview="ui_present"][data-iui-result="ok"]')).toHaveCount(0);
   });
 });
