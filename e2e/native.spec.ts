@@ -23,9 +23,12 @@ async function openWorkspace(page: Page, url: string): Promise<void> {
   await page.goto(url);
   const notice = page.getByRole('button', { name: 'Continue' });
   if (await notice.count()) await notice.click();
-  // 等会话列表出来再判断，避免读到加载中的瞬态：还没有工作区时输入框是 inert 的「选择工作区」占位
-  await expect(page.getByRole('tree', { name: 'Sessions' })).toBeVisible();
-  if ((await page.locator('[data-composer-input]').getAttribute('data-placeholder')) === 'Choose a workspace to start') {
+  // 工作区是浏览器端的选择：profile 里已有工作区时页面会自行恢复。先等输入框离开「选择工作区」占位再判断，
+  // 读到加载中的瞬态会误开切换菜单；只有确实没有工作区时才走目录选择器
+  const composer = page.locator('[data-composer-input]');
+  await expect(composer).toBeVisible();
+  await expect(composer).not.toHaveAttribute('data-placeholder', 'Choose a workspace to start', { timeout: 8_000 }).catch(() => undefined);
+  if ((await composer.getAttribute('data-placeholder')) === 'Choose a workspace to start') {
     await page.getByRole('button', { name: /Choose workspace/ }).click();
     const picker = page.getByRole('dialog');
     await picker.getByRole('button', { name: 'workspace', exact: true }).click();
