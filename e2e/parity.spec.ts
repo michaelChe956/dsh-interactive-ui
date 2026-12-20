@@ -641,10 +641,15 @@ for (const viewport of VIEWPORTS) {
     await advance(pair, PROTOTYPE_TIMING.toast);
     await check(pair, slug, await compareFullscreen(pair, 'S8@fullscreen', `${STATES[7]!.name}·全屏`, slug));
     // S9 全部还原：直接发生（E6）；含提示条的瞬时画面也一致
+    // 还原前先在全屏里滚动：生产侧要求还原后不重建视图，示例的滚动位置与焦点都应保留（原型会重建全屏，不作此要求）。
+    await pair.example.setFullscreenScroll(300, 120);
     await both(pair, (driver) => driver.clickResetAll());
     await advance(pair, 120);
     await expectBoth(pair, async (driver) => { await expect(driver.editedCount('inline')).toHaveText('已人工修改 0 项'); }, 'S9 内嵌计数归零');
     await expectBoth(pair, async (driver) => { await expect(driver.toast()).toHaveText('已还原全部 AI 原始值'); }, 'S9 提示条');
+    // 宿主在字段元数据里声明了 edited：标记要等保存返回重建的视图才清，上面的计数断言已经等到那一步。
+    expect(await pair.example.fullscreenScroll()).toEqual({ fields: 300, side: 120 });
+    expect(await pair.example.activeElement()).toContain('还原全部');
     await check(pair, slug, await compareFullscreen(pair, 'S9@fullscreen+toast', `${STATES[8]!.name}·全屏·含提示条`, slug));
     // E2：全屏胶囊按原件保留旧计数
     expect((await pair.example.editedCount('fullscreen').innerText()).trim()).toBe((await pair.reference.editedCount('fullscreen').innerText()).trim());

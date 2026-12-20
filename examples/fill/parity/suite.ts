@@ -9,7 +9,7 @@ import type { BrowserContext, Page } from '@playwright/test';
 import { openExample, type ExampleHandle } from './example.js';
 import { exampleDriver, referenceDriver, type Driver } from './drivers.js';
 import { openReference, type ReferenceHandle } from './reference.js';
-import { BOX_PAIRS, type CardKey } from './selectors.js';
+import { BOX_PAIRS, receiptScope, type CardKey } from './selectors.js';
 import {
   boxReadings, comparePixels, diffBoxReadings, diffTextRuns, openBlankPage, settleRendering, textRuns,
   type PixelComparison, type TextRoot,
@@ -84,8 +84,9 @@ export async function openPair(context: BrowserContext, viewport: MatrixViewport
 /** 只读地取一条消息内容盒的可见部分：不滚动、不改内部滚动位置。 */
 async function visibleClip(driver: Driver, key: CardKey, nth?: number): Promise<{ clip: Clip; width: number; height: number }> {
   const anchor = driver.anchor[key as 'R-A' | 'R-B' | 'R-C' | 'R-D'];
-  const all = driver.page.locator(anchor);
-  return (nth === undefined ? all.last() : all.nth(nth)).evaluate((element) => {
+  // 回执按序号取：宿主的流转卡与回执卡同一套类名，不能靠文档顺序区分。
+  const target = key === 'R-D' ? driver.receiptCard(nth ?? -1) : driver.page.locator(anchor).last();
+  return target.evaluate((element) => {
     const host = element.closest('.msg');
     if (!host) throw new Error('区域不在消息里');
     const rect = host.getBoundingClientRect();
@@ -163,12 +164,13 @@ async function collectTexts(pair: Pair, label: string, fullscreen: boolean): Pro
   return problems;
 }
 
-async function collectStyles(pair: Pair, label: string, cards: readonly CardKey[]): Promise<string[]> {
-  const list = cards.flatMap((card) => BOX_PAIRS[card]);
+async function collectStyles(pair: Pair, label: string, cards: readonly CardKey[], receipt?: number): Promise<string[]> {
+  // 回执的盒子只在目标回执消息里找；其余区域不限定范围。
+  const list = cards.flatMap((card) => BOX_PAIRS[card].map((box) => ({ box, scope: card === 'R-D' ? receiptScope(receipt) : undefined })));
   if (list.length === 0) return [];
   const [reference, actual] = await Promise.all([
-    boxReadings(pair.reference.page, list.map((box) => ({ name: box.name, selector: box.reference, nth: box.nth }))),
-    boxReadings(pair.example.page, list.map((box) => ({ name: box.name, selector: box.actual, nth: box.nth }))),
+    boxReadings(pair.reference.page, list.map(({ box, scope }) => ({ name: box.name, selector: box.reference, nth: box.nth, ...(scope === undefined ? {} : { scope: scope.reference }) }))),
+    boxReadings(pair.example.page, list.map(({ box, scope }) => ({ name: box.name, selector: box.actual, nth: box.nth, ...(scope === undefined ? {} : { scope: scope.actual }) }))),
   ]);
   return diffBoxReadings(reference, actual).map((problem) => `${label}：${problem}`);
 }
@@ -179,6 +181,9 @@ async function collectStyles(pair: Pair, label: string, cards: readonly CardKey[
 const evidenceDirectory = new URL('../../../e2e/artifacts/parity/', import.meta.url);
 
 async function compareShot(pair: Pair, slug: string, label: string, position: string, referenceClip?: Clip, actualClip?: Clip): Promise<PixelEntry | string> {
+  // 上一步的点击会让指针停在某个控件上：滚动或新消息出现后，两侧指针下方未必是同一个控件。先把鼠标停到两侧同一处空白，
+  // 悬停态不取决于上一次点击落在哪里。
+  await Promise.all([pair.reference.page.mouse.move(700, 2), pair.example.page.mouse.move(700, 2)]);
   // 每次截图前两侧都整体重画，见 settleRendering。
   await Promise.all([settleRendering(pair.example.page), settleRendering(pair.reference.page)]);
   const [actual, reference] = await Promise.all([
@@ -259,21 +264,44 @@ export async function compareFullscreen(pair: Pair, state: string, label: string
   };
 }
 
-/** 把第 nth 张回执滚到对话区顶部或底部。 */
+/**
+ * 把第 nth 张回执滚到对话区顶部或底部。
+ * 滚动位置只能取整，而回执上方宿主消息的小数高度两侧未必相同：先把回执消息的上边距补到整数内容坐标
+ * （只动消息自己的外边距，不改消息内容盒），两侧回执才落在同一亚像素位置。
+ */
 async function alignReceipt(driver: Driver, nth: number, align: 'top' | 'bottom'): Promise<void> {
   await driver.receiptMessage(nth).evaluate((element, mode) => {
     const body = document.querySelector('#chatBody');
-    if (body === null) return;
-    const top = element.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
-    const height = element instanceof HTMLElement ? element.offsetHeight : element.getBoundingClientRect().height;
+    if (body === null || !(element instanceof HTMLElement)) return;
+    element.dataset.parityReceipt = '1';
+    const contentTop = (): number => element.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+    // 每条消息只补一次：第二次对齐时它已经在整数坐标上，不能再按新的小数部分重算。
+    if (element.dataset.parityMarginTop === undefined) {
+      element.dataset.parityMarginTop = getComputedStyle(element).marginTop;
+      const current = contentTop();
+      const shift = (1 - (current - Math.floor(current))) % 1;
+      element.style.marginTop = `${parseFloat(element.dataset.parityMarginTop ?? '0') + shift}px`;
+    }
+    const top = contentTop();
+    const height = element.offsetHeight;
     body.scrollTop = mode === 'top' ? top - 12 : top + height - body.clientHeight + 12;
   }, align);
 }
+
+/**
+ * 回执对齐用的样式，两侧同样施加，只在比较回执期间存在。
+ * - 垫高：回执是最后一条消息时滚动会被钳在对话区底部，两侧只要下方内容高度略有不同，回执就落不到同一位置。
+ * - 合成层：回执上方宿主消息的小数高度两侧不同，回执消息的祖先因此停在不同的小数偏移上，几何完全一致时
+ *   渐变与圆角仍会相差 ±1 级；把目标回执消息各自提升为合成层后，它的栅格化不再取决于祖先的偏移。
+ */
+const RECEIPT_ALIGN_CSS = '#chatBody::after{content:"";display:block;height:100vh}#chatBody .msg[data-parity-receipt]{will-change:transform}';
 
 /** 回执状态：目标回执分别对齐对话区顶部与底部，比较它的消息内容盒裁片、文字与计算样式。 */
 export async function compareReceipt(pair: Pair, nth: number, state: string, label: string, slug: string): Promise<StateReport> {
   const pixels: PixelEntry[] = [];
   const sizeMismatches: string[] = [];
+  const spacers = await Promise.all([pair.reference.page.addStyleTag({ content: RECEIPT_ALIGN_CSS }), pair.example.page.addStyleTag({ content: RECEIPT_ALIGN_CSS })]);
+  try {
   for (const align of ['top', 'bottom'] as const) {
     await alignReceipt(pair.reference, nth, align);
     await alignReceipt(pair.example, nth, align);
@@ -287,13 +315,12 @@ export async function compareReceipt(pair: Pair, nth: number, state: string, lab
     else pixels.push(result);
   }
   // 回执文字只在目标消息内比较：其后的审批问答等宿主消息不属于区域。
-  const roots: [TextRoot, TextRoot] = [
-    { selector: pair.reference.receiptMessageSelector, nth },
-    { selector: pair.example.receiptMessageSelector, nth },
-  ];
-  const texts = diffTextRuns(await textRuns(pair.reference.page, roots[0]), await textRuns(pair.example.page, roots[1]), `${label} 回执`);
-  const styles = await collectStyles(pair, label, ['R-D']);
+  const texts = diffTextRuns(await textRuns(pair.reference.page, pair.reference.receiptRoot(nth)), await textRuns(pair.example.page, pair.example.receiptRoot(nth)), `${label} 回执`);
+  const styles = await collectStyles(pair, label, ['R-D'], nth);
   return { state, label, pixels, sizeMismatches, texts, styles, regions: [] };
+  } finally {
+    for (const spacer of spacers) await spacer.evaluate((node) => node.remove());
+  }
 }
 
 /** 一份报告的像素差异数之和。 */

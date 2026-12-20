@@ -52,11 +52,22 @@ export interface BoxReading {
   readonly style: Readonly<Record<string, string>>;
 }
 
+/**
+ * 范围限定：先按选择器（可再按包含的文字）找出若干祖先，取第 nth 个（缺省最后一个），
+ * 之后的选择器只在它里面查。同结构的卡片靠文字区分，例如原型里的回执卡与流转卡。
+ */
+export interface ScopeSelector {
+  readonly selector: string;
+  readonly text?: string | undefined;
+  readonly nth?: number | undefined;
+}
+
 /** 一个待读盒子的定位：名称、选择器与可选下标（缺省取最后一个匹配）。 */
 export interface BoxTarget {
   readonly name: string;
   readonly selector: string;
   readonly nth?: number | undefined;
+  readonly scope?: ScopeSelector | undefined;
 }
 
 /** 一对对应的盒子：原型选择器与示例选择器指向同一块内容。 */
@@ -68,9 +79,10 @@ export interface BoxPair {
   readonly nth?: number;
 }
 
-/** 文字根的定位：选择器加可选下标；缺省取最后一个匹配。 */
+/** 文字根的定位：选择器、可选的文字片段与下标；缺省取最后一个匹配。 */
 export interface TextRoot {
   readonly selector: string;
+  readonly text?: string | undefined;
   readonly nth?: number | undefined;
 }
 
@@ -189,8 +201,8 @@ export async function comparePixels(page: Page, reference: Buffer, actual: Buffe
  * 两端的可折叠空白被裁掉，内部的空白串折叠成一个空格；没有行盒的节点（不可见）跳过。
  */
 export async function textRuns(page: Page, target: TextRoot): Promise<TextRun[]> {
-  return page.evaluate(({ selector, nth, props }) => {
-    const all = Array.from(document.querySelectorAll(selector));
+  return page.evaluate(({ selector, nth, text, props }) => {
+    const all = Array.from(document.querySelectorAll(selector)).filter((element) => text === undefined || (element.textContent ?? '').includes(text));
     const root = nth === undefined ? all.at(-1) : all[nth];
     if (!root) throw new Error(`找不到文本根节点：${selector}`);
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -314,16 +326,27 @@ export async function textRuns(page: Page, target: TextRoot): Promise<TextRun[]>
         return firstA[1] - firstB[1] || firstA[0] - firstB[0] || a.order - b.order;
       })
       .map(({ order: _order, ...run }) => run);
-  }, { selector: target.selector, nth: target.nth, props: [...TEXT_STYLE_PROPS] });
+  }, { selector: target.selector, nth: target.nth, text: target.text, props: [...TEXT_STYLE_PROPS] });
 }
 
 /** 读取一组盒子的几何与计算样式。 */
 export async function boxReadings(page: Page, targets: readonly BoxTarget[], props: readonly string[] = BOX_STYLE_PROPS): Promise<Record<string, BoxReading | null>> {
   return page.evaluate(({ targets, props }) => {
     const out: Record<string, { rect: [number, number, number, number]; style: Record<string, string> } | null> = {};
+    const pick = (all: Element[], nth: number | undefined): Element | undefined => (nth === undefined ? all.at(-1) : all[nth]);
     for (const target of targets) {
-      const all = Array.from(document.querySelectorAll(target.selector));
-      const element = target.nth === undefined ? all.at(-1) : all[target.nth];
+      const scope = target.scope;
+      const root = scope === undefined ? document : pick(
+        Array.from(document.querySelectorAll(scope.selector)).filter((element) => scope.text === undefined || (element.textContent ?? '').includes(scope.text)),
+        scope.nth,
+      );
+      if (root === undefined) {
+        out[target.name] = null;
+        continue;
+      }
+      // 范围自身也可能就是目标盒子。
+      const all = root === document ? Array.from(document.querySelectorAll(target.selector)) : [root.matches(target.selector) ? root : null, ...Array.from(root.querySelectorAll(target.selector))].filter((element): element is Element => element !== null);
+      const element = pick(all, target.nth);
       if (!element) {
         out[target.name] = null;
         continue;

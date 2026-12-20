@@ -2,15 +2,26 @@
  * 两侧对应的盒子：原型选择器 ⇄ 示例选择器，用来逐项核对分册 §7 的计算样式与几何。
  * 只读查询，不参与任何驱动。
  */
-import type { BoxPair } from './compare.js';
+import type { BoxPair, ScopeSelector } from './compare.js';
 
 export type CardKey = 'R-A' | 'R-B' | 'R-C' | 'R-D' | 'R-C@fullscreen';
+
+/** 回执卡的标题：原型里流转卡与回执卡同一套类名，只有回执卡的标题是这一句。 */
+export const RECEIPT_TITLE = '审批单提交成功';
 
 const CHAT = '#chatBody';
 const FS = '.iui-surface--fullscreen';
 /** 内嵌与全屏各有一份表单（另一份隐藏）：表单内部的盒子只在当前模式的那一份里取。 */
 const INLINE_FORM = `${CHAT} [data-iui-id="rc-form"]`;
 const SCREEN_FORM = `${FS} [data-iui-id="fs-form"]`;
+
+/** 回执卡的范围：第 nth 张回执所在的消息，缺省取最后一张。R-D 的原型选择器都在这个范围里查。 */
+export function receiptScope(nth?: number): { readonly reference: ScopeSelector; readonly actual: ScopeSelector } {
+  return {
+    reference: { selector: `${CHAT} .msg:has(.qf-card)`, text: RECEIPT_TITLE, nth },
+    actual: { selector: `${CHAT} .msg:has([data-iui-id="rd"])`, nth },
+  };
+}
 
 /** 各区域的盒子对照；nth 缺省取最后一个匹配。 */
 export const BOX_PAIRS: Readonly<Record<CardKey, readonly BoxPair[]>> = {
@@ -120,7 +131,7 @@ export const BOX_PAIRS: Readonly<Record<CardKey, readonly BoxPair[]>> = {
     { name: 'rd.approve', reference: '.qf-approve', actual: '[data-iui-id="rd-approve"]' },
     { name: 'rd.apt', reference: '.qf-approve .apt', actual: '[data-iui-id="rd-apt"] .iui-text' },
     { name: 'rd.approve-ops', reference: '.qf-approve .qf-ops', actual: '[data-iui-id="rd-approve-ops"]' },
-    { name: 'rd.approve-btn', reference: '.qf-approve .qf-btn', actual: '[data-iui-id="rd-approve-btn-0"] button' },
+    { name: 'rd.approve-btn', reference: '.qf-approve .qf-btn', actual: '[data-iui-id="rd-approve-btn-0"] button', nth: 0 },
     { name: 'rd.ops', reference: '.qf-body > .qf-ops', actual: '[data-iui-id="rd-ops"]' },
     { name: 'rd.ops .pri', reference: '.qf-body > .qf-ops .qf-btn.pri', actual: '[data-iui-id="rd-query"] button' },
     { name: 'rd.ops button', reference: '.qf-body > .qf-ops .qf-btn:not(.pri)', actual: '[data-iui-id="rd-open-flow"] button' },

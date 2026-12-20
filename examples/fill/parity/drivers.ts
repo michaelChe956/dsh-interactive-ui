@@ -6,6 +6,8 @@
 import type { Locator, Page } from '@playwright/test';
 import type { ExampleHandle } from './example.js';
 import { fieldKey } from '../views.js';
+import { RECEIPT_TITLE } from './selectors.js';
+import type { TextRoot } from './compare.js';
 import type { EnvironmentSnapshot, ReferenceHandle } from './reference.js';
 
 export type Scope = 'inline' | 'fullscreen';
@@ -56,8 +58,10 @@ export interface Driver {
   receiptButton(nth: number, text: string): Locator;
   /** 第 nth 张回执所在的消息内容盒。 */
   receiptMessage(nth: number): Locator;
-  /** 回执消息的选择器：文字比较按它取第 nth 条。 */
-  readonly receiptMessageSelector: string;
+  /** 第 nth 张回执卡本身；nth 为 -1 取最后一张。 */
+  receiptCard(nth: number): Locator;
+  /** 第 nth 张回执消息的文字根：回执文字只在它里面比较。 */
+  receiptRoot(nth: number): TextRoot;
   fullscreenRoot(): Locator;
   toast(): Locator;
   /** 对话滚动条读数与设定。 */
@@ -99,11 +103,12 @@ const activeElementOf = (page: Page): Promise<string> => page.evaluate(() => {
 export function referenceDriver(handle: ReferenceHandle): Driver {
   const { page } = handle;
   const draft = () => page.locator(`${CHAT} .msg`, { has: page.locator('.fill-card') }).last();
+  // 回执消息与流转卡同一套类名：按回执卡的标题文字区分。
+  const receiptMessage = (nth: number) => page.locator(`${CHAT} .msg`, { has: page.locator('.qf-card') }).filter({ hasText: RECEIPT_TITLE }).nth(nth);
   return {
     side: 'reference',
     page,
     editedClass: /(^|\s)edited(\s|$)/,
-    receiptMessageSelector: `${CHAT} .msg:has(.qf-card)`,
     anchor: { 'R-A': `${CHAT} .type-pick`, 'R-B': `${CHAT} .case-hint`, 'R-C': `${CHAT} .fill-card`, 'R-D': `${CHAT} .qf-card` },
     ask: (question) => handle.ask(question),
     async pick(key) {
@@ -159,11 +164,11 @@ export function referenceDriver(handle: ReferenceHandle): Driver {
     firstScreenCheck: () => page.locator('#fillViewer #fvCheck > div').first(),
     environment: () => handle.environment(),
     receiptButton(nth, text) {
-      return page.locator(`${CHAT} .qf-card`).nth(nth).locator('.qf-btn', { hasText: text });
+      return receiptMessage(nth).locator('.qf-btn', { hasText: text });
     },
-    receiptMessage(nth) {
-      return page.locator(`${CHAT} .msg`, { has: page.locator('.qf-card') }).nth(nth);
-    },
+    receiptMessage,
+    receiptCard: (nth) => page.locator(`${CHAT} .qf-card`).filter({ hasText: RECEIPT_TITLE }).nth(nth),
+    receiptRoot: (nth) => ({ selector: `${CHAT} .msg:has(.qf-card)`, text: RECEIPT_TITLE, nth }),
     fullscreenRoot: () => page.locator('#fillViewer.on'),
     toast: () => page.locator('#toast.on'),
     chatScroll: () => scrollState(page, CHAT),
@@ -189,7 +194,6 @@ export function exampleDriver(handle: ExampleHandle): Driver {
     side: 'example',
     page,
     editedClass: /(^|\s)is-edited(\s|$)/,
-    receiptMessageSelector: `${CHAT} .msg:has([data-iui-id="rd"])`,
     anchor: {
       'R-A': `${CHAT} [data-iui-id="ra-options"]`,
       'R-B': `${CHAT} [data-iui-id="rb-case"]`,
@@ -269,6 +273,8 @@ export function exampleDriver(handle: ExampleHandle): Driver {
     receiptMessage(nth) {
       return page.locator(`${CHAT} .msg`, { has: page.locator('[data-iui-id="rd"]') }).nth(nth);
     },
+    receiptCard: (nth) => page.locator(`${CHAT} [data-iui-id="rd"]`).nth(nth),
+    receiptRoot: (nth) => ({ selector: `${CHAT} .msg:has([data-iui-id="rd"])`, nth }),
     fullscreenRoot: () => page.locator('.iui-surface--fullscreen'),
     toast: () => page.locator('#toast.on'),
     chatScroll: () => scrollState(page, CHAT),

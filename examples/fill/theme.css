@@ -699,7 +699,8 @@
   background: #fff9f0;
 }
 
-.fill-theme [data-fill-receipt="reject"] [data-iui-id="rd-approve"] {
+/* 回执状态标在气泡上（卡片根的祖先），所以驳回态的规则从气泡往下找。 */
+[data-fill-receipt="reject"] [data-iui-id="rd-approve"] {
   border-color: #f0c9c9;
   background: #fff1f1;
 }
@@ -713,7 +714,7 @@
   margin-bottom: 7px;
 }
 
-.fill-theme [data-fill-receipt="reject"] [data-iui-id="rd-apt"] > .iui-text {
+[data-fill-receipt="reject"] [data-iui-id="rd-apt"] > .iui-text {
   color: #a12b2b;
 }
 
@@ -752,7 +753,7 @@
 }
 
 /* 驳回态的「重新提交审批」：原型用的是绿色主按钮样式。 */
-.fill-theme [data-fill-receipt="reject"] [data-iui-id="rd-approve-btn-0"] > .iui-button--primary {
+[data-fill-receipt="reject"] [data-iui-id="rd-approve-btn-0"] > .iui-button--primary {
   border-color: var(--green);
   background: var(--green);
   color: #fff;
