@@ -243,6 +243,21 @@ describe('P08-A4 Studio 宿主端口装配', () => {
     expect(seen).toHaveLength(1);
   });
 
+  it('replayHistory 重建可见卡片锚点并提示回源', async () => {
+    const { transport } = recordingTransport(() => ({ body: okEnvelope(snapshotBody(1)) }));
+    const port = createStudioHostPort({ ...BASE, transport });
+    const seen: HostEvent[] = [];
+    port.subscribe((event) => seen.push(event));
+
+    port.replayHistory([
+      { kind: 'ui_surface', body: { surface_id: 'sf_1', revision: 2, status: 'open' } },
+    ]);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.type).toBe('ui_updated');
+    expect(seen[0]?.surfaceId).toBe('sf_1');
+  });
+
   it('prepare 阶段返回确认凭据，execute 阶段返回操作回执', async () => {
     const { transport } = recordingTransport((request) => {
       if (request.url.endsWith('/prepare')) {

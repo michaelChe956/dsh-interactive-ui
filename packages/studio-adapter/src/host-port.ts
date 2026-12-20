@@ -24,7 +24,11 @@ import {
   type StudioSurfaceClient,
   type StudioTransport,
 } from './client.js';
-import { createStudioEventAdapter, type StudioEventAdapter } from './events.js';
+import {
+  createStudioEventAdapter,
+  type StudioEventAdapter,
+  type StudioHistoryEvent,
+} from './events.js';
 
 /** 实时帧来源：宿主把自己的 SSE 客户端接进来。 */
 export type StudioFrameSubscriber = (
@@ -59,6 +63,8 @@ export interface StudioHostPortOptions {
 export interface StudioHostPort extends HostPort {
   /** 释放实时帧订阅。 */
   dispose(): void;
+  /** 游标失效、重连或页面聚焦后重建可见卡片锚点，并对每张可见卡片提示一次回源。 */
+  replayHistory(events: readonly StudioHistoryEvent[]): void;
 }
 
 /**
@@ -188,6 +194,9 @@ export function createStudioHostPort(options: StudioHostPortOptions): StudioHost
     openFile: (ref: FileRef) => materials.open(ref),
     dispose: () => {
       unsubscribeFrames?.();
+    },
+    replayHistory: (events: readonly StudioHistoryEvent[]) => {
+      adapter.replayHistory(events);
     },
   };
 }

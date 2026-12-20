@@ -223,7 +223,7 @@ export function createStudioEventAdapter(
         if (status === 'closed' || status === 'expired') {
           state.closed = true;
         }
-        if (state.listeners.size === 0 || state.resynced) {
+        if (state.resynced || (state.listeners.size === 0 && globalListeners.size === 0)) {
           continue;
         }
         state.resynced = true;

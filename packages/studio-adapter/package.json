@@ -3,6 +3,18 @@
   "version": "0.1.0",
   "description": "Harness Studio 宿主端口适配：错误映射、REST 客户端、事件适配与 HostPort 装配",
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",

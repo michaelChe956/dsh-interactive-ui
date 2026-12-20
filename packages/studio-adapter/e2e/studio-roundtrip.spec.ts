@@ -105,9 +105,8 @@ async function readFakeState(page: Page): Promise<FakeState> {
   });
 }
 
-test('卡片经事件流创建、保存、预检、提交回执后刷新仍恢复最新版本且业务调用仅一次', async ({
-  page,
-}) => {
+/** 主路径：创建、保存、预检、提交、刷新恢复。 */
+async function roundtripCase({ page }: { page: Page }): Promise<void> {
   test.setTimeout(60_000);
   const events: HostEvent[] = [];
   let deliver: ((event: string, data: unknown) => void) | undefined;
@@ -203,9 +202,10 @@ test('卡片经事件流创建、保存、预检、提交回执后刷新仍恢�
   const operation = await reloadedPort.getOperation(SURFACE_ID, 'op_e2e_1');
   expect(operation.status).toBe('succeeded');
   expect((await readFakeState(page)).businessCalls).toBe(callsBefore + 1);
-});
+}
 
-test('断开事件流后重连按游标续订且不重复回执', async ({ page }) => {
+/** 断流续订：重连按游标续订，回执不重复投递。 */
+async function reconnectCase({ page }: { page: Page }): Promise<void> {
   test.setTimeout(60_000);
   const events: HostEvent[] = [];
   let deliver: ((event: string, data: unknown) => void) | undefined;
@@ -267,4 +267,17 @@ test('断开事件流后重连按游标续订且不重复回执', async ({ page 
   // 重连后服务端重放了最后一帧，回执不得重复投递。
   await page.waitForTimeout(1_000);
   expect(countReceipts('op_e2e_reconnect')).toBe(1);
-});
+}
+
+// 该文件由 Playwright 执行。仓库根的 Vitest 会按路径过滤收集到 e2e 目录，
+// 此时不注册 Playwright 用例，只留一条收集检查，避免两个运行器互相报错。
+if (process.env['VITEST'] !== undefined) {
+  // 动态导入：静态引入 vitest 会在 Playwright 运行器里加载另一个运行器的 API。
+  const { it, expect: expectVitest } = await import('vitest');
+  it('浏览器往返用例由 Playwright 执行；Vitest 只做收集检查', () => {
+    expectVitest(true).toBe(true);
+  });
+} else {
+  test('卡片经事件流创建、保存、预检、提交回执后刷新仍恢复最新版本且业务调用仅一次', roundtripCase);
+  test('断开事件流后重连按游标续订且不重复回执', reconnectCase);
+}
