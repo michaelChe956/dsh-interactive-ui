@@ -6,7 +6,7 @@
  */
 import { useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { COMPONENT_TYPES, type ActionDescriptor, type Component, type ComponentType, type FieldMeta, type SurfaceSnapshot, type ValidationState } from '@iui/protocol';
+import { COMPONENT_TYPES, type ActionDescriptor, type ActionSource, type Component, type ComponentType, type FieldMeta, type SurfaceSnapshot, type ValidationState } from '@iui/protocol';
 import { ActionClient, type SurfaceController } from '@iui/core';
 import { defaultTheme, SurfaceView, type Theme } from '@iui/react';
 import { GALLERY_RULE, MemoryPort } from './memory-port.js';
@@ -50,6 +50,8 @@ interface CardExtra {
   readonly actionDescriptors?: readonly ActionDescriptor[];
   /** 带来源与预检：排空保存后仍然可提交。 */
   readonly checked?: boolean;
+  /** 动作来源：声明了 tool 动作的卡片必须标 template，协议才会按宿主视图校验。 */
+  readonly actionSource?: ActionSource;
 }
 
 let serial = 0;
@@ -76,6 +78,7 @@ function card(components: Component[], data: Record<string, unknown> = {}, extra
     data,
     actions: descriptors,
     ...(extra.checked ? { origin: ORIGIN, validation: validationFor(1) } : {}),
+    ...(extra.actionSource === undefined ? {} : { origin: { ...ORIGIN, actionSource: extra.actionSource } }),
   };
 }
 
@@ -819,6 +822,7 @@ const SECTIONS: readonly Section[] = [
               { id: 'gallery-agent', kind: 'agent', read: ['/name'], prepare: 'required', executable: true, terminal: false, label: '发送摘要' },
               { id: 'gallery-tool', kind: 'tool', prepare: 'required', executable: true, terminal: false, label: '执行工具' },
             ],
+            actionSource: 'template',
           },
         ),
       ),
