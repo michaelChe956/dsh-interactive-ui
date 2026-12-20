@@ -4,21 +4,47 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import {
   NATIVE_HOST_STATE_FILE,
   NATIVE_PORT,
   REAL_LLM_MODE,
   restartMockServer,
   restartWebHost,
+  stopWebHostProcess,
   type HostState,
 } from '../packages/dsh-plugin/e2e/native-host.ts';
 
 test.use({ baseURL: `http://127.0.0.1:${NATIVE_PORT}` });
 
+/** 真实模型冒烟里一个回合的时间上限（毫秒）。 */
+const SMOKE_TURN_LIMIT_MS = 60_000;
+
+/** 真实模型冒烟允许模型看到的工具：只有卡片工具与短问答。 */
+const ALLOWED_SMOKE_TOOLS: readonly string[] = ['ask_user_question', 'ui_present', 'ui_update', 'ui_close'];
+
+/**
+ * 核对收紧工具的运行时效果。模型端点是假模型时，它的日志里有每次请求发给模型的工具名，逐条比对；
+ * 是真实模型时看不到请求内容，记为未验证，不默认通过。
+ */
+function verifyOfferedTools(state: HostState, testInfo: TestInfo, unverified: (reason: string) => never): void {
+  const log = existsSync(state.mockLog) ? readFileSync(state.mockLog, 'utf8') : '';
+  const offered = [...log.matchAll(/^MOCK_TOOLS (\[.*\])$/gm)].map((match) => JSON.parse(match[1] ?? '[]') as string[]);
+  if (offered.length === 0) {
+    testInfo.annotations.push({
+      type: 'unverified',
+      description: '模型端点不是假模型，看不到发给模型的工具清单；工具收紧未在运行时验证',
+    });
+    return;
+  }
+  const leaked = [...new Set(offered.flat().filter((name) => !ALLOWED_SMOKE_TOOLS.includes(name)))];
+  expect(leaked, '发给模型的工具超出卡片工具与短问答').toEqual([]);
+  for (const name of ALLOWED_SMOKE_TOOLS) expect(offered.at(-1), `${name} 应仍可用`).toContain(name);
+}
+
 /** 依赖假模型的场景只在默认模式下运行；真实模型模式只有一个可选的冒烟用例。 */
 function mockOnly(): void {
-  test.skip(REAL_LLM_MODE, '真实模型模式不启动假模型，只运行可选冒烟用例');
+  test.skip(REAL_LLM_MODE, '真实模型模式只运行可选冒烟用例');
 }
 
 function host(): HostState {
@@ -163,18 +189,11 @@ test.describe('原生 DSH Web', () => {
     const confirmation = card.getByRole('region', { name: 'analyze确认' });
     await expect(confirmation).toContainText('继续对话并发送：period = "30d"');
     await confirmation.getByRole('button', { name: '确认并执行', exact: true }).click();
-    // 卡片没有声明 Receipt 组件：受理回执由外壳的固定出口显示
-    const receipt = card.locator('.iui-action-outlet__receipt');
-    await expect(receipt).toContainText('analyze：处理中');
-    await expect(receipt).toContainText('操作号：op_');
     // 这条消息由真实 Host 投递给活跃 Agent，在正文里是一条普通的用户消息
     const followUp = page.getByText(/来自卡片「原生验收卡片」的继续请求/);
     await expect(followUp).toBeVisible({ timeout: 20_000 });
     // 后续轮次完成：正文里有两轮各自的助手回复（会话标题等其他位置不计）
     await expect(page.locator('p', { hasText: /^模型已完成这次处理$/ })).toHaveCount(2, { timeout: 45_000 });
-    // 查询同一操作号：真实 Host 已把这次投递办结
-    await receipt.getByRole('button', { name: '查询状态', exact: true }).click();
-    await expect(receipt).toContainText('analyze：成功');
     // 模型边界上也能看到：后续请求里带着这条普通用户消息，且只投递了一次
     const delivered = readFileSync(state.mockLog, 'utf8').split('\n').filter((line) => line.startsWith('MOCK_MESSAGES') && line.includes('继续请求'));
     expect(delivered).toHaveLength(1);
@@ -182,9 +201,6 @@ test.describe('原生 DSH Web', () => {
 
   test('确认执行后不点「查询状态」，回执也自动到达终态', async ({ page }) => {
     mockOnly();
-    // 待修（归属 packages/react）：宿主已推送操作失效通知，控制器也自行重查并拿到了终态回执，
-    // 但外壳的动作出口仍显示执行当时记下的「处理中」，只有点「查询状态」才更新。出口改为跟随控制器回执后把这一行去掉。
-    test.fixme(true, '外壳动作出口尚未随控制器的回执更新显示（packages/react）');
     let state = host();
     state = await restartMockServer(state, { sequence: ['tool_call_success', 'success', 'success'] });
     await openWorkspace(page, state.url);
@@ -194,9 +210,10 @@ test.describe('原生 DSH Web', () => {
     await card.getByRole('radio', { name: '近三十天' }).check();
     await card.getByRole('button', { name: '继续分析', exact: true }).click();
     await card.getByRole('region', { name: 'analyze确认' }).getByRole('button', { name: '确认并执行', exact: true }).click();
+    // 卡片没有声明 Receipt 组件：回执由外壳的固定出口显示。全程不点「查询状态」，
+    // 只靠宿主推送的失效通知与控制器的自行重查；投递在受理后很快办结，所以直接断言终态
     const receipt = card.locator('.iui-action-outlet__receipt');
-    await expect(receipt).toContainText('analyze：处理中');
-    // 不点「查询状态」：只靠宿主推送的失效通知与控制器的自行重查
+    await expect(receipt).toContainText('操作号：op_', { timeout: 15_000 });
     await expect(receipt).toContainText('analyze：成功', { timeout: 15_000 });
     await expect(receipt.getByRole('button', { name: '查询状态' })).toHaveCount(0);
   });
@@ -245,18 +262,30 @@ test.describe('原生 DSH Web', () => {
 
   test('真实模型可选冒烟：模型调用 ui_present 则验证卡片与一条普通用户后续消息，否则记为未验证', async ({ page }, testInfo) => {
     test.skip(!REAL_LLM_MODE, '仅 IUI_E2E_REAL_LLM=1 时运行，不计入门槛');
-    // 模型没调工具、或卡片没有可继续的普通对话动作时，按约定记为未验证：不算失败，也不改写状态
+    // 硬上限：锁版 DSH 没有每回合步数或时间的配置项，这里在测试侧设时限；到点还没结束就停掉宿主，防止继续消耗模型。
+    // 测试超时必须长于这个时限，否则模型只回文本时会被判成失败而不是未验证
+    test.setTimeout(SMOKE_TURN_LIMIT_MS + 90_000);
+    // 模型没调工具、回合没在时限内结束、或卡片没有可继续的普通对话动作时，按约定记为未验证：不算失败，也不改写状态
     const unverified = (reason: string): never => {
       testInfo.annotations.push({ type: 'unverified', description: reason });
       return test.skip(true, reason) as never;
     };
-    await openWorkspace(page, host().url);
-    await sendPrompt(page, '请用交互卡片让我选择报销周期：近七天或近三十天；卡片上要有一个继续分析的按钮。');
+    const state = host();
+    await openWorkspace(page, state.url);
+    await sendPrompt(page, '请用交互卡片（ui_present）让我选择报销周期：近七天或近三十天，卡片上要有一个继续分析的按钮。不要用文字列出选项。');
     const card = page.locator('[data-iui-anchor]');
     const completed = page.getByText('Completed', { exact: true });
-    await expect
-      .poll(async () => (await card.count()) > 0 || (await completed.count()) > 0, { timeout: 120_000 })
-      .toBe(true);
+    // 先等回合结束再判断有没有卡片：回合完成会出现「Completed」
+    const ended = await completed.waitFor({ state: 'visible', timeout: SMOKE_TURN_LIMIT_MS }).then(
+      () => true,
+      () => false,
+    );
+    if (!ended) {
+      await stopWebHostProcess(state);
+      unverified(`真实模型在 ${SMOKE_TURN_LIMIT_MS / 1000} 秒内没有结束回合，已停止宿主`);
+    }
+    // 回合已结束：此时发给模型的工具清单已经落在假模型日志里，先核对收紧是否真的生效
+    verifyOfferedTools(state, testInfo, unverified);
     if ((await card.count()) === 0) unverified('真实模型没有调用 ui_present');
 
     await expect(card).toHaveCount(1);

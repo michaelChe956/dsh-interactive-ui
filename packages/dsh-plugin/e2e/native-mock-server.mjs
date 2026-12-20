@@ -32,8 +32,14 @@ const server = await startMockLlmServer({
   // 只记请求序号与脚本结果，不记录请求头、apiKey 或参数内容；需要时可另记消息角色与文本摘要
   onEvent: (event) => {
     console.log(JSON.stringify({ mock: 'llm', ...event }));
-    if (process.env.MOCK_DUMP_MESSAGES !== '1' || event.type !== 'request') return;
-    const body = server.requests.at(-1)?.body;
+    if (event.type !== 'request') return;
+    const last = server.requests.at(-1)?.body;
+    // 记下每次请求发给模型的工具名，用来核对工具开放范围；只有名字，不含请求头、apiKey 或参数内容
+    if (typeof last === 'object' && last !== null && Array.isArray(last.tools)) {
+      console.log(`MOCK_TOOLS ${JSON.stringify(last.tools.map((tool) => tool.name))}`);
+    }
+    if (process.env.MOCK_DUMP_MESSAGES !== '1') return;
+    const body = last;
     const messages = typeof body === 'object' && body !== null && Array.isArray(body.messages) ? body.messages : [];
     const summary = messages.map((message) => ({
       role: message.role,

@@ -18,7 +18,10 @@ const mockPackageEntry = process.env.MOCK_PACKAGE_ENTRY ?? '/tmp/iui-dsh/node_mo
 
 export const NATIVE_HOST_STATE_FILE = join(tmpdir(), 'iui-native-host.json');
 
-/** 可选的真实模型模式（不计入门槛）：不启动假模型，模型路由写进 profile，密钥只从进程环境读取。 */
+/**
+ * 可选的真实模型模式（不计入门槛）：模型路由写进 profile，并收紧内置工具。给了 IUI_E2E_LLM_BASE_URL 时连真实模型，
+ * 密钥只从进程环境读取；没给时连本地假模型，作为这条路径的演练。
+ */
 export const REAL_LLM_MODE = process.env.IUI_E2E_REAL_LLM === '1';
 
 export interface HostState {
@@ -55,7 +58,8 @@ async function stopProcessGroup(pid: number): Promise<void> {
 /** 打包并启动宿主与官方假模型，等到启动 URL 出现、插件写出激活记录为止。 */
 export async function bootHost(): Promise<HostState> {
   if (!existsSync(dshBin)) throw new Error(`找不到 dsh 命令行：${dshBin}`);
-  if (!REAL_LLM_MODE && !existsSync(mockPackageEntry)) throw new Error(`找不到官方假模型包：${mockPackageEntry}`);
+  const externalModel = REAL_LLM_MODE && (process.env.IUI_E2E_LLM_BASE_URL ?? '') !== '';
+  if (!externalModel && !existsSync(mockPackageEntry)) throw new Error(`找不到官方假模型包：${mockPackageEntry}`);
   run('pnpm', ['--filter', '@iui/dsh-plugin', 'build']);
   run('pnpm', ['--filter', '@iui/dsh-plugin', 'pack:plugin']);
   const pkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8')) as { name: string; version: string };
@@ -65,11 +69,11 @@ export async function bootHost(): Promise<HostState> {
   const home = mkdtempSync(join(tmpdir(), 'iui-native-home-'));
   run(dshBin, ['plugin', '--profile', 'web', 'add', tarball], home);
 
-  if (REAL_LLM_MODE) writeRealModelPatch(home);
-
   const log = join(home, 'web.log');
-  // 默认用官方假模型替代外部模型；真实模型模式不启动它，模型路由写在 profile 的用户层 patch 里
-  const mock = REAL_LLM_MODE ? { pid: 0, baseURL: '', log: '' } : await startMock(home);
+  // 连真实模型时不启动假模型，模型路由写在 profile 的用户层 patch 里；其余情况都用官方假模型替代外部模型
+  const mock = externalModel ? { pid: 0, baseURL: '', log: '' } : await startMock(home);
+  // 演练时路由要指向刚启动的假模型，所以补丁在它之后写
+  if (REAL_LLM_MODE) writeRealModelPatch(home, mock.baseURL === '' ? null : mock.baseURL);
   let web: WebProcess;
   try {
     web = await startWeb(home, mock.baseURL === '' ? null : mock.baseURL, log);
@@ -123,16 +127,108 @@ async function startMock(home: string): Promise<MockProcess> {
 }
 
 /**
- * 真实模型模式：在 profile 的用户层 patch 里给 llm-pi-ai 加一条 anthropic-messages 路由，并覆盖默认模型。
- * 密钥只以环境变量名引用，由 DSH 从进程环境解析；这里不读取、不记录密钥的值。
+ * 真实模型冒烟时禁用的内置工具行：会读写本机、执行命令、联网、安装插件或派生子任务的工具一律关掉，
+ * 模型只剩下卡片工具与短问答可用。原生 Web profile 默认开放全部内置工具，编码代理会先“研究”再动手。
+ * 行 ID 取自锁版 web profile 的 `dsh --profile web --dump-config`。
  */
-function writeRealModelPatch(home: string): void {
-  const baseURL = process.env.IUI_E2E_LLM_BASE_URL;
-  const model = process.env.IUI_E2E_LLM_MODEL;
+const RESTRICTED_TOP_LEVEL_ROWS: readonly string[] = [
+  'tool-plugin-manager',
+  'tool-working-directory',
+  'tool-bash',
+  'tool-pwsh',
+  'tool-jobs',
+  'tool-fs',
+  'tool-fs-search',
+  'tool-skill',
+  'tool-agent-team',
+  'tool-subagent-control',
+  'tool-subagent',
+  'tool-subagent-fork',
+  'tool-workflow',
+  'tool-web',
+  'tool-todo',
+  'tool-goal',
+  'tool-executor-ptc',
+];
+
+/**
+ * `preset-standard`（界面上的 Standard mode）在自己的 plugins 列表里另有一套工具行，这才是会话实际拿到的工具；
+ * 只禁顶层行不起作用。补丁对已有行只能整块替换 config，所以这里从组合后的配置里取出该预设的原文，
+ * 去掉这些插件块后再写回去。
+ */
+const RESTRICTED_PRESET_ROWS: readonly string[] = [
+  'tool-bash',
+  'tool-pwsh',
+  'tool-fs',
+  'tool-fs-search',
+  'tool-jobs',
+  'tool-schedule',
+  'skill-filesystem',
+  'tool-skill',
+  'command-goal',
+  'tool-goal',
+  'delegation',
+  'tool-todo',
+  'tool-web',
+  'present',
+  'tool-office',
+  'tool-plugin-manager',
+  'tool-plugin-market',
+];
+
+/** 导出组合后的 profile 配置原文（锁版 dsh 的 `--dump-config`）；要在写补丁之前调用，导出的才是未改动的组合。 */
+function dumpProfileConfig(home: string): string {
+  return execFileSync(dshBin, ['--profile', 'web', '--dump-config'], {
+    cwd: repo,
+    env: { ...process.env, DSH_HOME: home },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 120_000,
+  });
+}
+
+/**
+ * 从组合后的配置原文里取出 `preset-standard` 这一条，去掉受限插件块，返回可直接写进补丁的整条原文。
+ * 顶层条目从行首的 `- id:` 开始；预设里的插件块从 6 个空格缩进的 `- id:` 开始，到下一个同缩进块或列表结束为止。
+ */
+function restrictedPresetEntry(dump: string): string {
+  const lines = dump.split('\n');
+  const start = lines.findIndex((line) => line === '- id: preset-standard');
+  if (start === -1) throw new Error('组合后的配置里找不到 preset-standard');
+  let end = start + 1;
+  while (end < lines.length && !/^(- id: |# )/.test(lines[end] ?? '')) end += 1;
+  const entry = lines.slice(start, end);
+  const kept: string[] = [];
+  for (let index = 0; index < entry.length; ) {
+    const line = entry[index] ?? '';
+    const head = /^ {6}- id: (\S+)\s*$/.exec(line);
+    if (head !== null && RESTRICTED_PRESET_ROWS.includes(head[1] ?? '')) {
+      index += 1;
+      while (index < entry.length) {
+        const next = entry[index] ?? '';
+        if (/^ {6}- id: /.test(next) || /^ {0,4}\S/.test(next)) break;
+        index += 1;
+      }
+      continue;
+    }
+    kept.push(line);
+    index += 1;
+  }
+  return kept.join('\n');
+}
+
+/**
+ * 真实模型模式：在 profile 的用户层 patch 里给 llm-pi-ai 加一条 anthropic-messages 路由，覆盖默认模型，
+ * 并收紧内置工具。密钥只以环境变量名引用，由 DSH 从进程环境解析；这里不读取、不记录密钥的值。
+ */
+function writeRealModelPatch(home: string, mockBaseURL: string | null): void {
+  const baseURL = mockBaseURL ?? process.env.IUI_E2E_LLM_BASE_URL;
+  const model = mockBaseURL === null ? process.env.IUI_E2E_LLM_MODEL : 'iui-mock';
   if (baseURL === undefined || baseURL === '' || model === undefined || model === '') {
-    throw new Error('真实模型模式需要 IUI_E2E_LLM_BASE_URL 与 IUI_E2E_LLM_MODEL');
+    throw new Error('连真实模型需要 IUI_E2E_LLM_BASE_URL 与 IUI_E2E_LLM_MODEL');
   }
   const patchPath = join(home, 'profiles', 'web', 'cordis.patch.yml');
+  const preset = restrictedPresetEntry(dumpProfileConfig(home));
   const existing = existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '';
   const route = 'iui-e2e-real';
   const entries = [
@@ -150,6 +246,8 @@ function writeRealModelPatch(home: string): void {
     '  config:',
     `    provider: ${route}`,
     `    model: ${JSON.stringify(model)}`,
+    ...RESTRICTED_TOP_LEVEL_ROWS.flatMap((id) => [`- id: ${id}`, '  disabled: true']),
+    preset,
     '',
   ];
   // 装插件后这个文件是一个空的 YAML 序列 `[]` 加几行注释：直接在后面追加会是非法 YAML，替换掉那一行；
@@ -182,8 +280,14 @@ async function startWeb(home: string, mockBaseURL: string | null, log: string, l
       env: {
         ...process.env,
         DSH_HOME: home,
-        // 只有假模型模式才把官方 DeepSeek 路由指到本地假模型；真实模型模式不设置这两个变量
-        ...(mockBaseURL === null ? {} : { DEEPSEEK_BASE_URL: `${mockBaseURL}/v1`, DEEPSEEK_API_KEY: 'mock-key' }),
+        // 端点是本地假模型时才把官方 DeepSeek 路由指过去，并给真实模式补丁引用的密钥环境变量一个固定占位值；连真实模型时不设置
+        ...(mockBaseURL === null
+          ? {}
+          : {
+              DEEPSEEK_BASE_URL: `${mockBaseURL}/v1`,
+              DEEPSEEK_API_KEY: 'mock-key',
+              ...(process.env.IUI_E2E_LLM_API_KEY === undefined ? { IUI_E2E_LLM_API_KEY: 'mock-key' } : {}),
+            }),
       },
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -212,6 +316,11 @@ async function startWeb(home: string, mockBaseURL: string | null, log: string, l
   const ready = Date.now() + 15_000;
   while (Date.now() < ready && !output.includes('"event":"native_started"')) await delay(200);
   return { pid, url, output };
+}
+
+/** 只停掉真实 DSH Web 进程，保留 DSH_HOME 与假模型：测试侧的硬上限到点后用它主动停止，防止继续消耗模型。 */
+export async function stopWebHostProcess(state: HostState): Promise<void> {
+  await stopProcessGroup(state.pid);
 }
 
 /** 只重启真实 DSH Web 进程：保留同一个 DSH_HOME、SQLite 库与假模型进程，用于验证重启后恢复。 */
