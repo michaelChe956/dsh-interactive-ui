@@ -154,6 +154,16 @@ test('输入组件经真实控制器写回：修改后保存并抬高版本，�
   await expect(status(page, 'NumberInput-range')).toHaveAttribute('data-revision', '2');
   await demo(page, 'DateInput-default').getByLabel('出发日期', { exact: true }).fill('2026-12-20');
   await saved('DateInput-default', '2');
+  // date-time 是可编辑完整偏移的文本：原样写回带秒与偏移的合规值。
+  const moment = demo(page, 'DateInput-datetime').getByRole('textbox', { name: /^出发时间/ });
+  await expect(moment).toHaveAttribute('contenteditable', 'true');
+  await expect(moment).toHaveText('2026-12-08T09:30:00+08:00');
+  await moment.click();
+  await page.keyboard.press('Control+A');
+  await page.keyboard.type('2026-12-20T18:00:00.5+08:00');
+  await page.keyboard.press('Tab');
+  await saved('DateInput-datetime', '2');
+  await expect(moment).toHaveText('2026-12-20T18:00:00.5+08:00');
   await demo(page, 'Choice-default').getByRole('radio', { name: '近三十天' }).check();
   await saved('Choice-default', '2');
   await demo(page, 'Choice-multi').getByRole('checkbox', { name: '餐饮' }).check();

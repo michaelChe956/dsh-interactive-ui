@@ -5,8 +5,8 @@
  * 再把新的文件引用经数据或视图送回来。动作类组件每个只能发出自己声明的那个 actionId；整卡提交、
  * 全量还原与重新校验由外壳独占，不是组件意图。
  */
-import { useId, type ReactElement } from 'react';
-import { Unknown, isPlainObject, type RendererContext, type RendererDefinition } from '../catalog.js';
+import { useId, useSyncExternalStore, type ReactElement } from 'react';
+import { Unknown, isPlainObject, refusedCount, subscribeRefusedInputs, type RendererContext, type RendererDefinition } from '../catalog.js';
 import {
   EMPTY,
   PushButton,
@@ -261,23 +261,28 @@ export const ACTION_BAR: RendererDefinition = {
   render: (props, ctx) => {
     const card = ctx.state.card;
     const note = isText(props.label) && props.label !== '' ? props.label : undefined;
-    const submittable = props.requireSubmittable === false || card.canSubmit;
+    // 有被控制器拒收、仍留在控件里的输入时，不能拿已保存的旧值去预检或提交。
+    const refused = Number(
+      useSyncExternalStore(subscribeRefusedInputs, () => String(refusedCount(ctx.surfaceId)), () => '0'),
+    );
+    const submittable = (props.requireSubmittable === false || card.canSubmit) && refused === 0;
     const statusId = `${ctx.idPrefix}-status`;
+    const notes = [card.unsaved ? '有未保存的修改' : '', refused > 0 ? '有未保存的输入' : ''].filter(Boolean);
     return (
       <div className="iui-action-bar">
         {note === undefined ? null : <span className="iui-action-bar__note">{note}</span>}
-        {card.unsaved ? (
+        {notes.length === 0 ? null : (
           <span className="iui-action-bar__status" role="status" id={statusId}>
-            有未保存的修改
+            {notes.join('，')}
           </span>
-        ) : null}
+        )}
         {props.actionId === undefined ? null : (
           <PushButton
             className="iui-action-bar__primary"
             variant="primary"
             label={isText(props.actionLabel) && props.actionLabel !== '' ? props.actionLabel : '继续'}
             disabled={!submittable}
-            describedBy={card.unsaved ? statusId : undefined}
+            describedBy={notes.length === 0 ? undefined : statusId}
             onClick={() => emitAction(props, ctx, undefined)}
           />
         )}

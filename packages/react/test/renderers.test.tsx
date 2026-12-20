@@ -11,6 +11,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { COMPONENT_TYPES, type Component, type FieldMeta, type SurfaceSnapshot } from '@iui/protocol';
 import { SurfaceView, hasRenderer } from '../src/index.js';
+import { forgetRefusedInputs, refusedCount } from '../src/catalog.js';
 import { FakeSurfaceController, asController, type FakeFlags } from './fake-controller.js';
 import { SRC, colorLiterals } from './sources.js';
 
@@ -115,6 +116,8 @@ const nodeOf = (container: HTMLElement, id: string): HTMLElement => container.qu
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  // 被拒的输入按卡暂存在模块里：用例共用同一个卡片标识，逐个用例清空，互不串扰。
+  forgetRefusedInputs('surface-1');
 });
 
 // ---------- 登记 ----------
@@ -726,13 +729,13 @@ describe('NumberInput', () => {
 });
 
 describe('DateInput', () => {
-  it('日期与日期时间两种格式；只读时显示原值', () => {
+  it('date 用原生日期控件：改值写回日期文字，清空写回 null；只读时显示原值', () => {
     const { fake, container } = mount(
       [
         { id: 'day', type: 'DateInput', label: '开始日期', bind: '/day' },
-        { id: 'at', type: 'DateInput', label: '发生时间', bind: '/at', format: 'date-time', writable: 'none' },
+        { id: 'end', type: 'DateInput', label: '结束日期', bind: '/end', writable: 'none' },
       ],
-      { day: '2026-12-01', at: '2026-12-01T09:30' },
+      { day: '2026-12-01', end: '2026-12-05' },
     );
     editable(fake);
     const day = screen.getByLabelText('开始日期') as HTMLInputElement;
@@ -742,7 +745,24 @@ describe('DateInput', () => {
     fireEvent.input(day, { target: { value: '' } });
     expect(fake.edit).toHaveBeenLastCalledWith('/day', null);
     expect(container.querySelector('.iui-date-input:not(.iui-field--readonly) .iui-input')?.getAttribute('type')).toBe('date');
-    expect(container.querySelector('.iui-field--readonly .iui-field__value')?.textContent).toBe('2026-12-01T09:30');
+    expect(container.querySelector('.iui-field--readonly .iui-field__value')?.textContent).toBe('2026-12-05');
+  });
+
+  it('date-time 用可编辑完整偏移的文本，原样写回带秒与偏移的值，不再用无时区的日期时间控件', () => {
+    const { fake, container } = mount(
+      [{ id: 'at', type: 'DateInput', label: '发生时间', bind: '/at', format: 'date-time' }],
+      { at: '2026-12-08T09:30:00+08:00' },
+    );
+    editable(fake);
+    expect(container.querySelector('input[type="datetime-local"]')).toBeNull();
+    const at = screen.getByRole('textbox', { name: '发生时间' }) as HTMLElement;
+    expect(at.getAttribute('contenteditable')).toBe('true');
+    expect(at.textContent).toBe('2026-12-08T09:30:00+08:00');
+    fireEvent.focus(at);
+    at.textContent = '2026-12-20T10:00:00.5+08:00';
+    fireEvent.blur(at);
+    expect(fake.edit).toHaveBeenLastCalledWith('/at', '2026-12-20T10:00:00.5+08:00');
+    expect(fake.data['at']).toBe('2026-12-20T10:00:00.5+08:00');
   });
 });
 
@@ -815,8 +835,10 @@ describe('Form', () => {
     name.textContent = '  李四  ';
     expect(fake.edit).not.toHaveBeenCalled();
     fireEvent.blur(name);
-    expect(fake.edit).toHaveBeenCalledWith('/name', '李四');
-    expect(fake.data['name']).toBe('李四');
+    // 原样交给控制器，不替用户裁剪首尾空白。
+    expect(fake.edit).toHaveBeenCalledWith('/name', '  李四  ');
+    expect(fake.data['name']).toBe('  李四  ');
+    expect(name.textContent).toBe('  李四  ');
     expect(name.closest('.iui-field')?.className).toContain('is-edited');
     // Enter 触发失焦并提交。
     const item = container.querySelector('[data-iui-path="/lines/0/item"] [role="textbox"]') as HTMLElement;
@@ -971,6 +993,138 @@ describe('Form', () => {
       '行数量',
     ]);
     expect(unknownText(mount([form({ schema: { type: 'object', properties: [] } })]).container)).toBe('无法显示的内容');
+  });
+});
+
+// ---------- 格式拒写 ----------
+
+describe('格式拒写', () => {
+  /** 只认协议十进制规则的假控制器：其余值按协议错误拒收，渲染器不另判格式。 */
+  const DECIMAL = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?$/;
+  const formCard = (): Component[] => [
+    {
+      id: 'f',
+      type: 'Form',
+      label: '金额信息',
+      schema: { type: 'object', properties: { amount: { type: 'string', format: 'decimal', title: '金额' } } },
+    },
+    { id: 'bar', type: 'ActionBar', actionId: 'go', actionLabel: '提交', requireSubmittable: false },
+  ];
+  function strictMount(amount: string, mode: 'inline' | 'fullscreen' = 'inline') {
+    const fake = new FakeSurfaceController(snapshot(formCard()), {});
+    const initial = { ...fake.snapshot.data, amount };
+    fake.update({ snapshot: { ...fake.snapshot, data: initial } });
+    vi.spyOn(fake, 'edit').mockImplementation((path, value) => {
+      if (value === null || (typeof value === 'string' && DECIMAL.test(value))) {
+        fake.update({ snapshot: { ...fake.snapshot, data: setPointer(fake.data, path, value) }, unsaved: true });
+        return { ok: true, changed: true };
+      }
+      return { ok: false, changed: false, reason: 'invalid', error: { code: 'INVALID_FIELD', message: '请输入十进制数，例如 -12.30', path } };
+    });
+    vi.spyOn(fake, 'reset').mockImplementation((path) => {
+      fake.update({ snapshot: { ...fake.snapshot, data: setPointer(fake.data, path, readPointer(initial, path)) }, unsaved: true });
+      return { ok: true, changed: true };
+    });
+    vi.spyOn(fake, 'blur').mockImplementation(() => undefined);
+    const view = render(<SurfaceView controller={asController(fake)} mode={mode} />);
+    return { fake, ...view };
+  }
+  const liveText = (): string => document.querySelector('.iui-surface__live')?.textContent ?? '';
+
+  it('控制器按格式拒写时保留原文（不裁剪、不回滚），展示并播报协议错误文案，标未保存，操作栏主按钮禁用', () => {
+    const { fake, container } = strictMount('12.30');
+    const amount = screen.getByRole('textbox', { name: /^金额/ }) as HTMLElement;
+    const field = amount.closest('.iui-field') as HTMLElement;
+    fireEvent.focus(amount);
+    amount.textContent = ' 12.30 ';
+    fireEvent.blur(amount);
+    // 原样交给控制器，不替用户裁剪。
+    expect(fake.edit).toHaveBeenLastCalledWith('/amount', ' 12.30 ');
+    // 被拒后原文留在控件里。
+    expect(amount.textContent).toBe(' 12.30 ');
+    expect(field.className).toContain('is-unsaved');
+    expect(field.querySelector('.iui-field__unsaved')?.textContent).toBe('未保存');
+    expect(field.querySelector('.iui-field__issue')?.textContent).toContain('请输入十进制数，例如 -12.30');
+    expect(liveText()).toContain('请输入十进制数，例如 -12.30');
+    // 旧值不能被拿去提交：主按钮禁用并说明。
+    const submit = screen.getByRole('button', { name: '提交' }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    expect(container.querySelector('.iui-action-bar__status')?.textContent).toBe('有未保存的输入');
+  });
+
+  it('改对或还原后清除未保存标记与错误文案', () => {
+    const { fake } = strictMount('12.30');
+    const amount = screen.getByRole('textbox', { name: /^金额/ }) as HTMLElement;
+    const field = amount.closest('.iui-field') as HTMLElement;
+    fireEvent.focus(amount);
+    amount.textContent = '01';
+    fireEvent.blur(amount);
+    expect(field.className).toContain('is-unsaved');
+    fireEvent.focus(amount);
+    amount.textContent = '15.50';
+    fireEvent.blur(amount);
+    expect(fake.edit).toHaveBeenLastCalledWith('/amount', '15.50');
+    expect(amount.textContent).toBe('15.50');
+    expect(field.className).not.toContain('is-unsaved');
+    expect(field.querySelector('.iui-field__issue')).toBeNull();
+    expect((screen.getByRole('button', { name: '提交' }) as HTMLButtonElement).disabled).toBe(false);
+    // 再次写错后用还原回到初值：标记与文案一并清除。
+    fireEvent.focus(amount);
+    amount.textContent = 'abc';
+    fireEvent.blur(amount);
+    expect(field.className).toContain('is-unsaved');
+    fireEvent.click(screen.getByRole('button', { name: '还原金额' }));
+    expect(fake.reset).toHaveBeenCalledWith('/amount');
+    expect(amount.textContent).toBe('12.30');
+    expect(field.className).not.toContain('is-unsaved');
+    expect(field.querySelector('.iui-field__issue')).toBeNull();
+    expect(refusedCount('surface-1')).toBe(0);
+  });
+
+  it('切换内嵌与全屏（重新挂载）后仍保留被拒的原文与错误；撤权时清空', () => {
+    const first = strictMount('1');
+    const amount = screen.getByRole('textbox', { name: /^金额/ }) as HTMLElement;
+    fireEvent.focus(amount);
+    amount.textContent = '01';
+    fireEvent.blur(amount);
+    expect(refusedCount('surface-1')).toBe(1);
+    first.unmount();
+    const second = strictMount('1', 'fullscreen');
+    const dialog = screen.getByRole('dialog');
+    const again = within(dialog).getByRole('textbox', { name: /^金额/ }) as HTMLElement;
+    expect(again.textContent).toBe('01');
+    expect(again.closest('.iui-field')?.className).toContain('is-unsaved');
+    expect(within(dialog).getByText(/请输入十进制数/)).not.toBeNull();
+    // 撤权：卡片只剩安全摘要，按卡暂存的原文一并清空。
+    act(() => second.fake.update({ revoked: true }));
+    expect(within(dialog).queryByRole('textbox')).toBeNull();
+    expect(refusedCount('surface-1')).toBe(0);
+  });
+
+  it('date-time 字段是可编辑完整偏移的文本，写回带秒与偏移的合规值；date 仍是原生日期控件', () => {
+    const { fake, container } = mount(
+      [
+        {
+          id: 'f',
+          type: 'Form',
+          schema: {
+            type: 'object',
+            properties: { at: { type: 'string', format: 'date-time', title: '发生时间' }, day: { type: 'string', format: 'date', title: '日期' } },
+          },
+        },
+      ],
+      { at: '2026-12-08T09:30:00+08:00', day: '2026-12-08' },
+    );
+    editable(fake);
+    expect(container.querySelector('input[type="datetime-local"]')).toBeNull();
+    const at = screen.getByRole('textbox', { name: '发生时间' }) as HTMLElement;
+    expect(at.getAttribute('contenteditable')).toBe('true');
+    expect(at.textContent).toBe('2026-12-08T09:30:00+08:00');
+    fireEvent.focus(at);
+    at.textContent = '2026-12-20T10:00:00Z';
+    fireEvent.blur(at);
+    expect(fake.edit).toHaveBeenLastCalledWith('/at', '2026-12-20T10:00:00Z');
+    expect(screen.getByLabelText('日期').getAttribute('type')).toBe('date');
   });
 });
 

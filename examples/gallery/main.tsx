@@ -279,7 +279,7 @@ const SECTIONS: readonly Section[] = [
             [
               text('a', '左'),
               { id: 'b', type: 'Badge', label: '中', tone: 'info' } as Component,
-              text('c', LONG_EN),
+              text('c', '说明文字自动折行'),
               { id: 'd', type: 'Alert', label: '提醒', text: '网格项各自收缩。', tone: 'info' } as Component,
               text('e', '右'),
               { id: 'f', type: 'Badge', label: '尾', tone: 'accent' } as Component,
@@ -629,7 +629,11 @@ const SECTIONS: readonly Section[] = [
     summary: '日期与日期时间输入。',
     demos: [
       demo('default', '日期', card([{ id: 'd', type: 'DateInput', label: '出发日期', bind: '/day', min: '2026-01-01', max: '2026-12-31' }], { day: '2026-12-08' })),
-      demo('datetime', '日期时间', card([{ id: 'd', type: 'DateInput', label: '出发时间', bind: '/at', format: 'date-time' }], { at: '2026-12-08T09:30' })),
+      demo(
+        'datetime',
+        '日期时间：可编辑完整偏移的文本（带秒与 Z 或 ±HH:mm）',
+        card([{ id: 'd', type: 'DateInput', label: '出发时间', bind: '/at', format: 'date-time' }], { at: '2026-12-08T09:30:00+08:00' }),
+      ),
       demo('readonly', '只读（writable: none）', card([{ id: 'd', type: 'DateInput', label: '出发日期', bind: '/day', writable: 'none' }], { day: '2026-12-08' })),
       demo(
         'blocked',
@@ -845,6 +849,7 @@ const SECTIONS: readonly Section[] = [
       demo('failed', '失败', card([{ id: 'r', type: 'Receipt', label: '导入发票', status: 'failed', summary: '发票识别失败，请重新上传。' }])),
       demo('partial', '部分生效', card([{ id: 'r', type: 'Receipt', label: '批量审批', status: 'partial', summary: '12 单通过，3 单待补充材料。' }])),
       demo('pending', '处理中', card([{ id: 'r', type: 'Receipt', label: '提交报销', status: 'pending', summary: '正在等待审批系统响应。' }])),
+      demo('unknown', '结果待核对', card([{ id: 'r', type: 'Receipt', label: '渠道对账', status: 'unknown', summary: '宿主响应超时，结果待核对；稍后自动重试。' }])),
     ],
   },
 ];

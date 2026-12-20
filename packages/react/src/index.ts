@@ -7,13 +7,19 @@
 import './renderers.js';
 export { defaultTheme, type Theme } from './theme.js';
 export {
+  forgetRefusedInputs,
   hasRenderer,
+  isPlainObject,
+  refusedCount,
+  refusedInput,
   registerRenderer,
+  setRefusedInput,
+  subscribeRefusedInputs,
   type AddressSlice,
   type CardScalars,
-  isPlainObject,
   type DeepReadonly,
   type NodeData,
+  type RefusedInput,
   type RendererContext,
   type RendererDefinition,
   type RendererState,

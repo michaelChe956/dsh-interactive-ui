@@ -111,6 +111,8 @@ export interface RendererContext {
   readonly theme: Theme;
   /** 稳定的 ID 前缀，同一卡片内每个组件唯一；用来拼 input 的 id 与 aria 引用。 */
   readonly idPrefix: string;
+  /** 所属卡片的标识：渲染器按卡暂存自己的临时状态，例如被控制器拒收、仍留在控件里的输入。 */
+  readonly surfaceId: string;
   /** 写入 aria-live 区域，供读屏器播报。 */
   announce(message: string): void;
 }
@@ -159,6 +161,71 @@ export function hasRenderer(type: ComponentType): boolean {
 export function refusedIntent(intent: SurfaceIntent): unknown {
   const refused: EditResult = { ok: false, changed: false, reason: 'read-only' };
   return intent.type === 'edit' || intent.type === 'reset' || intent.type === 'composition-end' ? refused : undefined;
+}
+
+// ---------- 被拒收的输入 ----------
+
+/** 控制器拒收、仍留在控件里的输入：原文与拒收说明。 */
+export interface RefusedInput {
+  readonly text: string;
+  readonly message: string;
+}
+
+/** 按卡、按地址暂存的被拒输入；只留在内存里，不进控制器，也不随视图切换丢失。 */
+const refusedInputs = new Map<string, Map<string, RefusedInput>>();
+const refusedListeners = new Set<() => void>();
+
+const notifyRefused = (): void => {
+  for (const listener of refusedListeners) {
+    listener();
+  }
+};
+
+/** 一张卡某个地址上被拒收的输入；没有时为 undefined。 */
+export function refusedInput(surfaceId: string, path: string): RefusedInput | undefined {
+  return refusedInputs.get(surfaceId)?.get(path);
+}
+
+/** 记下或清除一张卡一个地址上的被拒输入。 */
+export function setRefusedInput(surfaceId: string, path: string, input: RefusedInput | undefined): void {
+  if (input === undefined) {
+    const card = refusedInputs.get(surfaceId);
+    if (card === undefined) {
+      return;
+    }
+    card.delete(path);
+    if (card.size === 0) {
+      refusedInputs.delete(surfaceId);
+    }
+  } else {
+    const card = refusedInputs.get(surfaceId);
+    if (card === undefined) {
+      refusedInputs.set(surfaceId, new Map([[path, input]]));
+    } else {
+      card.set(path, input);
+    }
+  }
+  notifyRefused();
+}
+
+/** 一张卡上被拒输入的个数：大于零时不能拿已保存的旧值去预检或提交。 */
+export function refusedCount(surfaceId: string): number {
+  return refusedInputs.get(surfaceId)?.size ?? 0;
+}
+
+/** 清空一张卡的全部被拒输入：撤权时由外壳调用，卡片不留任何私有内容。 */
+export function forgetRefusedInputs(surfaceId: string): void {
+  if (refusedInputs.delete(surfaceId)) {
+    notifyRefused();
+  }
+}
+
+/** 订阅被拒输入的变化；返回退订函数。 */
+export function subscribeRefusedInputs(listener: () => void): () => void {
+  refusedListeners.add(listener);
+  return () => {
+    refusedListeners.delete(listener);
+  };
 }
 
 const WRITABLE_SCOPES: readonly Writable[] = ['none', 'user', 'ai', 'both'];

@@ -9,6 +9,7 @@ import { isPlainObject, type AddressSlice, type DeepReadonly, type RendererConte
 import {
   ChoiceControl,
   DateControl,
+  EditSpan,
   FieldFrame,
   NumberControl,
   ReadonlyField,
@@ -97,7 +98,7 @@ interface SimpleFieldProps {
 
 /** 简单输入的外框：本人可写时给出控件，否则按只读展示。 */
 function SimpleField({ props, ctx, className, address, grouped, readonlyText, control }: SimpleFieldProps): ReactElement {
-  const field = useFieldBridge(address.path, ctx.emit, ctx.announce);
+  const field = useFieldBridge(ctx.surfaceId, address.path, ctx.emit, ctx.announce);
   const id = `${ctx.idPrefix}-input`;
   const label = labelOf(props);
   const status = readStatus(props.status);
@@ -114,8 +115,9 @@ function SimpleField({ props, ctx, className, address, grouped, readonlyText, co
       path={address.path}
       required={props.required === true}
       hint={hint}
-      issues={issuesOf(readIssues(props.issues) ?? [], field.transient)}
+      issues={issuesOf(readIssues(props.issues) ?? [], field)}
       edited={field.edited}
+      unsaved={field.refused !== undefined}
       onReset={() => resetField(field)}
       status={status}
       grouped={grouped}
@@ -129,8 +131,8 @@ interface InputSpec {
   readonly type: 'Choice' | 'TextInput' | 'NumberInput' | 'DateInput';
   readonly className: string;
   readonly validate: (props: Props) => boolean;
-  /** 控件自带文字标签（单选）。 */
-  readonly grouped: boolean;
+  /** 控件自带文字标签（单选、可编辑文本）；可以随声明属性变化。 */
+  readonly grouped: boolean | ((props: Props) => boolean);
   readonly readonlyText: (props: Props, value: DeepReadonly) => string;
   readonly control: (parts: SimpleControl, props: Props, address: AddressSlice) => ReactNode;
 }
@@ -164,7 +166,7 @@ function simpleInput(spec: InputSpec): RendererDefinition {
           ctx={ctx}
           className={spec.className}
           address={address}
-          grouped={spec.grouped}
+          grouped={typeof spec.grouped === 'function' ? spec.grouped(props) : spec.grouped}
           readonlyText={(value) => spec.readonlyText(props, value)}
           control={(parts) => spec.control(parts, props, address)}
         />
@@ -272,23 +274,36 @@ export const NUMBER_INPUT: RendererDefinition = simpleInput({
 export const DATE_INPUT: RendererDefinition = simpleInput({
   type: 'DateInput',
   className: 'iui-date-input',
-  grouped: false,
+  grouped: (props) => props.format === 'date-time',
   validate: (props) => acceptCommon(props) && optionalPick(props.format, ['date', 'date-time']) && optionalText(props.min) && optionalText(props.max),
   readonlyText: textOfValue,
-  control: ({ field, id, slot }, props, address) => (
-    <div className="iui-field__value">
-      <DateControl
+  control: ({ field, id, labelId, slot }, props, address) =>
+    // 日期时间用可编辑文本：原生控件给不出秒与时区，原样写回完整偏移，由协议判定格式。
+    props.format === 'date-time' ? (
+      <EditSpan
         field={field}
         id={id}
+        labelId={labelId}
         slot={slot}
         value={fieldValue(address)}
         required={props.required === true}
-        format={props.format === 'date-time' ? ('date-time' as const) : ('date' as const)}
-        min={isText(props.min) ? props.min : undefined}
-        max={isText(props.max) ? props.max : undefined}
+        placeholder="YYYY-MM-DDTHH:mm:ss±HH:mm"
+        multiline={false}
+        list={false}
       />
-    </div>
-  ),
+    ) : (
+      <div className="iui-field__value">
+        <DateControl
+          field={field}
+          id={id}
+          slot={slot}
+          value={fieldValue(address)}
+          required={props.required === true}
+          min={isText(props.min) ? props.min : undefined}
+          max={isText(props.max) ? props.max : undefined}
+        />
+      </div>
+    ),
 });
 
 export const INPUTS: readonly RendererDefinition[] = [CHOICE, TEXT_INPUT, NUMBER_INPUT, DATE_INPUT];

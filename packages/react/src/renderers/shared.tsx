@@ -2,12 +2,21 @@
  * 内置渲染器共用的工具与字段控件。
  *
  * 控件只认两样东西：获准切片里的当前值，和交到控件手上的 emit。改动一律发编辑或还原意图，由外壳复核后
- * 交给控制器；被拒绝时在字段下方说明原因并撤回输入。本人修改标记只记录本控件自己发出的改动，
- * 直到本人还原：控件读不到控制器的初值与人工保护清单。
+ * 交给控制器；渲染器不另判格式，值合不合法由协议决定。被拒时播报控制器透传的说明：文字控件把原文留在
+ * 控件里并按卡暂存（不裁剪、不回滚，标未保存，用户改对或还原后清除），其余控件撤回输入。
+ * 本人修改标记只记录本控件自己发出的改动，直到本人还原：控件读不到控制器的初值与人工保护清单。
  */
 import { useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
 import type { Component, FieldMeta } from '@iui/protocol';
-import { isPlainObject, type AddressSlice, type DeepReadonly, type RendererContext } from '../catalog.js';
+import {
+  isPlainObject,
+  refusedInput,
+  setRefusedInput,
+  type AddressSlice,
+  type DeepReadonly,
+  type RefusedInput,
+  type RendererContext,
+} from '../catalog.js';
 
 /** 组件声明：协议固定属性加渲染器自有属性。 */
 export type Props = Readonly<Component>;
@@ -194,23 +203,33 @@ export function choiceText(options: readonly Option[], multi: boolean, value: De
 
 // ---------- 字段意图 ----------
 
-/** 一个字段控件的共同输入：地址、意图出口与本人修改状态。 */
+/** 一个字段控件的共同输入：地址、意图出口、本人修改状态与被拒收的输入。 */
 export interface FieldBridge {
+  readonly surfaceId: string;
   readonly path: string;
   readonly emit: Emit;
   announce(message: string): void;
   /** 本控件自己改过这个地址：显示已修改标记与还原入口，直到本人还原。 */
   readonly edited: boolean;
   setEdited(edited: boolean): void;
-  /** 最近一次被拒绝的意图说明；没有时为 null。 */
+  /** 最近一次被拒绝、但文字没有留在控件里的意图说明；没有时为 null。 */
   readonly transient: string | null;
   setTransient(message: string | null): void;
+  /** 被控制器拒收、仍留在控件里的原文与说明；没有时为 undefined。 */
+  readonly refused: RefusedInput | undefined;
+  setRefused(input: RefusedInput | undefined): void;
 }
 
-export function useFieldBridge(path: string, emit: Emit, announce: (message: string) => void): FieldBridge {
+export function useFieldBridge(surfaceId: string, path: string, emit: Emit, announce: (message: string) => void): FieldBridge {
   const [edited, setEdited] = useState(false);
   const [transient, setTransient] = useState<string | null>(null);
-  return { path, emit, announce, edited, setEdited, transient, setTransient };
+  // 重新挂载（例如内嵌切到全屏）时接上这张卡这个地址上被拒的原文。
+  const [refused, setRefusedState] = useState<RefusedInput | undefined>(() => refusedInput(surfaceId, path));
+  const setRefused = (input: RefusedInput | undefined): void => {
+    setRefusedInput(surfaceId, path, input);
+    setRefusedState(input);
+  };
+  return { surfaceId, path, emit, announce, edited, setEdited, transient, setTransient, refused, setRefused };
 }
 
 /** 被拒绝的写意图的说明文字；通过时为 null。 */
@@ -225,22 +244,31 @@ export function refusal(result: unknown): string | null {
   return result['reason'] === 'read-only' ? '当前内容只读' : '修改未通过校验';
 }
 
-/** 处理一次写意图的结果：有改动则记为本人修改；被拒则说明原因、播报，并调用 revert 撤回输入。 */
-export function settle(field: FieldBridge, result: unknown, revert: () => void): void {
+/**
+ * 处理一次写意图的结果。通过：记为本人修改并清掉被拒记录。
+ * 被拒：播报控制器透传的说明。text 是文字控件交出去的原文——给了就把它留在控件里并按卡暂存
+ * （标未保存，不裁剪、不回滚），由用户改对或还原后清除；只读拒绝或没有原文可留时调用 revert 撤回。
+ */
+export function settle(field: FieldBridge, result: unknown, text: string | null, revert: () => void): void {
   const refused = refusal(result);
-  if (refused !== null) {
-    field.setTransient(refused);
-    field.announce(`修改被拒绝：${refused}`);
-    revert();
+  if (refused === null) {
+    field.setTransient(null);
+    field.setRefused(undefined);
+    if (isPlainObject(result) && result['changed'] === true) {
+      field.setEdited(true);
+    }
     return;
   }
-  field.setTransient(null);
-  if (isPlainObject(result) && result['changed'] === true) {
-    field.setEdited(true);
+  field.announce(`修改被拒绝：${refused}`);
+  if (text !== null && !(isPlainObject(result) && result['reason'] === 'read-only')) {
+    field.setRefused({ text, message: refused });
+    return;
   }
+  field.setTransient(refused);
+  revert();
 }
 
-/** 把字段还原到初值：只对本人的地址发还原意图，通过后清掉本人修改标记。 */
+/** 把字段还原到初值：只对本人的地址发还原意图，通过后清掉本人修改标记与被拒记录。 */
 export function resetField(field: FieldBridge): void {
   const result = field.emit({ type: 'reset', path: field.path });
   const refused = refusal(result);
@@ -250,12 +278,20 @@ export function resetField(field: FieldBridge): void {
     return;
   }
   field.setTransient(null);
+  field.setRefused(undefined);
   field.setEdited(false);
 }
 
-/** 字段下显示的问题：宿主声明的问题加上最近一次被拒绝的意图说明。 */
-export function issuesOf(declared: readonly DeclaredIssue[], transient: string | null): readonly DeclaredIssue[] {
-  return transient === null ? declared : [...declared, { severity: 'error', message: transient, path: undefined }];
+/** 字段下显示的问题：宿主声明的问题、留在控件里的被拒输入的说明，以及最近一次被拒的意图说明。 */
+export function issuesOf(declared: readonly DeclaredIssue[], field: Pick<FieldBridge, 'refused' | 'transient'>): readonly DeclaredIssue[] {
+  const own: DeclaredIssue[] = [];
+  if (field.refused !== undefined) {
+    own.push({ severity: 'error', message: field.refused.message, path: undefined });
+  }
+  if (field.transient !== null) {
+    own.push({ severity: 'error', message: field.transient, path: undefined });
+  }
+  return own.length === 0 ? declared : [...declared, ...own];
 }
 
 // ---------- 字段框架 ----------
@@ -271,6 +307,8 @@ interface FrameProps {
   readonly hint: string | undefined;
   readonly issues: readonly DeclaredIssue[];
   readonly edited: boolean;
+  /** 有被控制器拒收、仍留在控件里的输入。 */
+  readonly unsaved: boolean;
   readonly onReset: (() => void) | undefined;
   readonly status: Status | undefined;
   /** 控件自带文字标签（单选、复选、可编辑文本）：标题只作读屏引用。 */
@@ -284,8 +322,8 @@ export interface ControlSlot {
   readonly invalid: boolean;
 }
 
-/** 字段外框里共用的标题与必填标记。 */
-function title(label: string, required: boolean): ReactNode {
+/** 字段外框里共用的标题、必填标记与未保存标记。 */
+function title(label: string, required: boolean, unsaved: boolean): ReactNode {
   return (
     <>
       {label}
@@ -297,15 +335,17 @@ function title(label: string, required: boolean): ReactNode {
           <span className="iui-visually-hidden">（必填）</span>
         </>
       ) : null}
+      {unsaved ? <span className="iui-field__unsaved">未保存</span> : null}
     </>
   );
 }
 
 /**
  * 字段的外框：还原入口、标题、控件、说明与问题；说明与问题经 aria-describedby 关联到控件。
- * 状态类来自宿主声明（ok / warn / err），is-edited 表示本人改过。
+ * 状态类来自宿主声明（ok / warn / err），is-edited 表示本人改过，is-unsaved 表示有被拒收、尚未保存的输入。
+ * 本人改过或有被拒输入时都给还原入口。
  */
-export function FieldFrame({ className, id, labelId, label, path, required, hint, issues, edited, onReset, status, grouped, children }: FrameProps): ReactElement {
+export function FieldFrame({ className, id, labelId, label, path, required, hint, issues, edited, unsaved, onReset, status, grouped, children }: FrameProps): ReactElement {
   const hintId = hint === undefined ? '' : `${id}-hint`;
   const issueIds = issues.map((_, index) => `${id}-issue-${index}`);
   const slot: ControlSlot = {
@@ -313,19 +353,23 @@ export function FieldFrame({ className, id, labelId, label, path, required, hint
     invalid: issues.some((issue) => issue.severity === 'error'),
   };
   return (
-    <div className={cx('iui-field', className, statusClass(status), edited && 'is-edited')} data-iui-path={path}>
-      {edited && onReset !== undefined ? (
+    <div
+      className={cx('iui-field', className, statusClass(status), edited && 'is-edited', unsaved && 'is-unsaved')}
+      data-iui-path={path}
+      data-iui-unsaved={unsaved ? 'true' : undefined}
+    >
+      {(edited || unsaved) && onReset !== undefined ? (
         <button type="button" className="iui-field__reset" title="还原为原值" aria-label={`还原${label}`} onClick={onReset}>
           ↺
         </button>
       ) : null}
       {grouped ? (
         <span className="iui-field__label" id={labelId}>
-          {title(label, required)}
+          {title(label, required, unsaved)}
         </span>
       ) : (
         <label className="iui-field__label" htmlFor={id}>
-          {title(label, required)}
+          {title(label, required, unsaved)}
         </label>
       )}
       {children(slot)}
@@ -481,6 +525,7 @@ function useTextInput(field: FieldBridge, source: string, commit: (text: string)
         settle(
           field,
           field.emit({ type: 'composition-end', path: field.path, text }),
+          null,
           () => setDraft(source),
         );
       },
@@ -500,7 +545,7 @@ function useTextInput(field: FieldBridge, source: string, commit: (text: string)
 export function TextControl({ field, id, slot, value, required, placeholder, maxLength, minLength, inputMode, multiline, rows }: TextProps): ReactElement {
   const source = textOf(value);
   const { draft, revert, handlers } = useTextInput(field, source, (text) => {
-    settle(field, field.emit({ type: 'edit', path: field.path, value: text === '' ? null : text }), revert);
+    settle(field, field.emit({ type: 'edit', path: field.path, value: text === '' ? null : text }), null, revert);
   });
   const shared = {
     id,
@@ -552,7 +597,7 @@ export function NumberControl({ field, id, slot, value, required, min, max, step
       field.announce(result.problem);
       return;
     }
-    settle(field, field.emit({ type: 'edit', path: field.path, value: result.value }), revert);
+    settle(field, field.emit({ type: 'edit', path: field.path, value: result.value }), null, revert);
   });
   return (
     <>
@@ -582,22 +627,24 @@ export function NumberControl({ field, id, slot, value, required, min, max, step
 }
 
 interface DateProps extends ControlProps {
-  readonly format: 'date' | 'date-time';
   readonly min: string | undefined;
   readonly max: string | undefined;
 }
 
-/** 日期输入：值是 ISO 日期文字，清空时写回 null。 */
-export function DateControl({ field, id, slot, value, required, format, min, max }: DateProps): ReactElement {
+/**
+ * 日期输入：原生日期控件，值是 YYYY-MM-DD，清空时写回 null。
+ * 日期时间不走这里：原生控件给不出秒与时区，改用可编辑文本（EditSpan）原样写回完整偏移。
+ */
+export function DateControl({ field, id, slot, value, required, min, max }: DateProps): ReactElement {
   const source = isText(value) ? value : '';
   const { draft, revert, handlers } = useTextInput(field, source, (text) => {
-    settle(field, field.emit({ type: 'edit', path: field.path, value: text === '' ? null : text }), revert);
+    settle(field, field.emit({ type: 'edit', path: field.path, value: text === '' ? null : text }), null, revert);
   });
   return (
     <input
       id={id}
       className="iui-input"
-      type={format === 'date-time' ? 'datetime-local' : 'date'}
+      type="date"
       value={draft}
       required={required}
       min={min}
@@ -622,8 +669,10 @@ interface EditProps extends ControlProps {
 const LIST_SEPARATOR = '，';
 
 /**
- * 可编辑文本：值直接写在 contenteditable 元素里，失焦才提交。编辑期间不动 DOM，光标与输入法组合
- * 由浏览器保管；失焦后或外部换值时再按切片同步。空值留空，占位文字由 data-placeholder 经样式显示。
+ * 可编辑文本：值直接写在 contenteditable 元素里，失焦才提交，交出去的是不裁剪、不改写的原文
+ * （清空写回 null）。编辑期间不动 DOM，光标与输入法组合由浏览器保管；失焦后或外部换值时再按切片同步。
+ * 控制器按格式拒写时原文留在控件里并按卡暂存（见 settle），重新挂载也接得上。
+ * 空值留空，占位文字由 data-placeholder 经样式显示。
  */
 export function EditSpan({ field, id, labelId, slot, value, required, placeholder, multiline, list }: EditProps): ReactElement {
   const source = list
@@ -631,32 +680,35 @@ export function EditSpan({ field, id, labelId, slot, value, required, placeholde
       ? value.filter(isText).join(LIST_SEPARATOR)
       : ''
     : textOf(value);
+  // 被拒的原文优先于切片里的旧值。
+  const shown = field.refused === undefined ? source : field.refused.text;
   const ref = useRef<HTMLSpanElement>(null);
   const focused = useRef(false);
   useLayoutEffect(() => {
     const node = ref.current;
-    if (node === null || focused.current || node.textContent === source) {
+    if (node === null || focused.current || node.textContent === shown) {
       return;
     }
-    node.textContent = source;
+    node.textContent = shown;
   });
+  const revert = (): void => {
+    const node = ref.current;
+    if (node !== null) {
+      node.textContent = shown;
+    }
+  };
   const commit = (): void => {
     const node = ref.current;
     if (node === null) {
       return;
     }
+    // 粘贴进来的富文本只取文字：把 DOM 收回到纯文字，文字本身不动。
     const raw = node.textContent ?? '';
-    const text = multiline ? raw.trim() : raw.replace(/\s*\n\s*/g, ' ').trim();
-    const next = list ? (text === '' ? [] : text.split(/[,，、]/).map((item) => item.trim()).filter(Boolean)) : text === '' ? null : text;
-    const result = field.emit({ type: 'edit', path: field.path, value: next });
-    const refused = refusal(result);
-    // 粘贴进来的富文本只提交文字；提交后把 DOM 收回到纯文字。
-    if (refused === null && node.childElementCount > 0) {
-      node.textContent = text;
+    if (node.childElementCount > 0) {
+      node.textContent = raw;
     }
-    settle(field, result, () => {
-      node.textContent = source;
-    });
+    const next = list ? (raw.trim() === '' ? [] : raw.split(/[,，、]/).map((item) => item.trim()).filter(Boolean)) : raw === '' ? null : raw;
+    settle(field, field.emit({ type: 'edit', path: field.path, value: next }), list ? null : raw, revert);
   };
   return (
     <span
@@ -668,7 +720,7 @@ export function EditSpan({ field, id, labelId, slot, value, required, placeholde
       aria-labelledby={labelId}
       aria-describedby={slot.describedBy}
       aria-required={required || undefined}
-      aria-invalid={slot.invalid || field.transient !== null ? true : undefined}
+      aria-invalid={slot.invalid || field.transient !== null || field.refused !== undefined ? true : undefined}
       contentEditable
       suppressContentEditableWarning
       spellCheck={false}
@@ -689,18 +741,10 @@ export function EditSpan({ field, id, labelId, slot, value, required, placeholde
       }}
       onCompositionStart={() => field.emit({ type: 'composition-start', path: field.path })}
       onCompositionUpdate={(event) => field.emit({ type: 'composition-update', path: field.path, text: event.currentTarget.textContent ?? '' })}
-      onCompositionEnd={(event) =>
-        settle(
-          field,
-          field.emit({ type: 'composition-end', path: field.path, text: event.currentTarget.textContent ?? '' }),
-          () => {
-            const node = ref.current;
-            if (node !== null) {
-              node.textContent = source;
-            }
-          },
-        )
-      }
+      onCompositionEnd={(event) => {
+        const raw = event.currentTarget.textContent ?? '';
+        settle(field, field.emit({ type: 'composition-end', path: field.path, text: raw }), list ? null : raw, revert);
+      }}
     />
   );
 }
@@ -729,10 +773,10 @@ export function ChoiceControl({ field, labelId, slot, value, options, multi, inl
   const choose = (option: Option): void => {
     if (multi) {
       const next = values.includes(option.value) ? values.filter((item) => item !== option.value) : [...values, option.value];
-      settle(field, field.emit({ type: 'edit', path: field.path, value: next }), () => undefined);
+      settle(field, field.emit({ type: 'edit', path: field.path, value: next }), null, () => undefined);
       return;
     }
-    settle(field, field.emit({ type: 'edit', path: field.path, value: option.value }), () => undefined);
+    settle(field, field.emit({ type: 'edit', path: field.path, value: option.value }), null, () => undefined);
   };
   return (
     <div className="iui-field__value">
@@ -779,7 +823,7 @@ export function CheckControl({ field, id, labelId, slot, value }: CheckProps): R
         aria-labelledby={labelId}
         aria-describedby={slot.describedBy}
         onChange={(event) =>
-          settle(field, field.emit({ type: 'edit', path: field.path, value: event.currentTarget.checked }), () => undefined)
+          settle(field, field.emit({ type: 'edit', path: field.path, value: event.currentTarget.checked }), null, () => undefined)
         }
       />
     </div>

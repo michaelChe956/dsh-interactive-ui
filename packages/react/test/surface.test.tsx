@@ -137,9 +137,9 @@ const CHART: RendererDefinition = {
 };
 
 /** 记录渲染与只读回退各自拿到的上下文：键名与整份状态，用来核对可读范围。 */
-const probes: Array<{ path: 'render' | 'readonlyFallback'; keys: string[]; state: RendererContext['state'] }> = [];
+const probes: Array<{ path: 'render' | 'readonlyFallback'; keys: string[]; surfaceId: string; state: RendererContext['state'] }> = [];
 const describeContext = (path: 'render' | 'readonlyFallback', ctx: RendererContext): void => {
-  probes.push({ path, keys: Object.keys(ctx).sort(), state: ctx.state });
+  probes.push({ path, keys: Object.keys(ctx).sort(), surfaceId: ctx.surfaceId, state: ctx.state });
 };
 
 const PROBE: RendererDefinition = {
@@ -616,8 +616,10 @@ describe('获准数据切片', () => {
     const writable = probes.find((probe) => probe.path === 'render');
     const readonly = probes.find((probe) => probe.path === 'readonlyFallback');
     for (const probe of probes) {
-      // 上下文只有这六项；状态只有卡片标量、自己的切片与本地址的输入法文字。
-      expect(probe.keys).toEqual(['announce', 'emit', 'idPrefix', 'mode', 'state', 'theme']);
+      // 上下文只有这七项；状态只有卡片标量、自己的切片与本地址的输入法文字。
+      expect(probe.keys).toEqual(['announce', 'emit', 'idPrefix', 'mode', 'state', 'surfaceId', 'theme']);
+      // 卡片标识只是不透明标识：渲染器拿它按卡暂存自己的临时状态。
+      expect(probe.surfaceId).toBe('surface-1');
       expect(Object.keys(probe.state).sort()).toEqual(['card', 'composing', 'data']);
       expect(COMMANDS.filter((name) => name in probe.state)).toEqual([]);
       expect(probe.state.card).toEqual({ status: 'open', revoked: false, unsaved: true, canSubmit: false, validationFresh: true });

@@ -21,7 +21,6 @@ import {
   isBooleanControl,
   isControl,
   isDateControl,
-  isDateTimeControl,
   isEnumControl,
   isIntegerControl,
   isNumberControl,
@@ -400,6 +399,8 @@ function resolveUiSchema(props: Props, schema: unknown, bind: Bind, metas: Reado
 // ---------- 表单上下文 ----------
 
 interface FormBridge {
+  /** 所属卡片的标识：被拒的输入按卡暂存。 */
+  readonly surfaceId: string;
   readonly bind: Bind;
   readonly idPrefix: string;
   /** 叶地址 → 获准切片。 */
@@ -513,7 +514,7 @@ function fieldHint(description: string | undefined, meta: FieldMeta | undefined)
 function FieldShell({ control: field, grouped, readonlyText, children }: FieldShellProps): ReactElement | null {
   const form = useForm();
   const abs = toAbsolute(form.bind, field.path);
-  const state = useFieldBridge(abs, (intent) => form.emit(intent, field.handleChange), form.announce);
+  const state = useFieldBridge(form.surfaceId, abs, (intent) => form.emit(intent, field.handleChange), form.announce);
   const address = form.addresses.get(abs);
   const options = optionsOf(field.uischema);
   if (field.visible === false || options['hidden'] === true || address === undefined) {
@@ -525,14 +526,15 @@ function FieldShell({ control: field, grouped, readonlyText, children }: FieldSh
   // 空值按约定表示未填写：非必填字段不显示 Schema 校验错误，必填字段只提示必填。
   const empty = isEmpty(field.data);
   const touched = edited || !empty;
-  const schemaIssues: DeclaredIssue[] = !touched
+  // 控制器已按协议拒写时只显示它透传的说明，不再叠加 JSON Forms 自己的格式校验。
+  const schemaIssues: DeclaredIssue[] = !touched || state.refused !== undefined
     ? []
     : empty
       ? field.required === true
         ? [{ severity: 'error', message: '必填', path: undefined }]
         : []
       : schemaErrors(field.errors).map((message) => ({ severity: 'error' as const, message, path: undefined }));
-  const issues = issuesOf(form.issues.get(abs) ?? [], state.transient).concat(schemaIssues);
+  const issues = issuesOf(form.issues.get(abs) ?? [], state).concat(schemaIssues);
   const hint = fieldHint(field.description, meta);
   const label = fieldLabel(field.label, abs);
   const id = `${form.idPrefix}-f-${idToken(field.path)}`;
@@ -550,6 +552,7 @@ function FieldShell({ control: field, grouped, readonlyText, children }: FieldSh
       hint={hint}
       issues={issues}
       edited={edited}
+      unsaved={state.refused !== undefined}
       onReset={() => resetField(state)}
       status={declared.status}
       grouped={grouped}
@@ -619,12 +622,15 @@ const BooleanRenderer = withJsonFormsControlProps(function BooleanRenderer(field
   );
 });
 
+/** date 字段用原生日期控件；date-time 不在这里，落到文本渲染器（可编辑完整偏移的文本）。 */
 const DateRenderer = withJsonFormsControlProps(function DateRenderer(field: ControlProps): ReactElement | null {
-  const schema = isPlainObject(field.schema) ? field.schema : {};
-  const format = field.uischema !== undefined && optionsOf(field.uischema)['format'] === 'date-time' ? 'date-time' : schema['format'] === 'date-time' ? 'date-time' : 'date';
   return (
     <FieldShell control={field} grouped={false} readonlyText={textOf}>
-      {(parts, slot) => <DateControl field={parts.field} id={parts.id} slot={slot} value={parts.value} required={field.required === true} format={format} min={undefined} max={undefined} />}
+      {(parts, slot) => (
+        <div className="iui-field__value">
+          <DateControl field={parts.field} id={parts.id} slot={slot} value={parts.value} required={field.required === true} min={undefined} max={undefined} />
+        </div>
+      )}
     </FieldShell>
   );
 });
@@ -818,7 +824,7 @@ const RENDERERS: JsonFormsRendererRegistryEntry[] = [
   { tester: rankWith(8, isPrimitiveArrayControl), renderer: PrimitiveArrayRenderer },
   { tester: rankWith(6, isEnumControl), renderer: EnumRenderer },
   { tester: rankWith(5, isBooleanControl), renderer: BooleanRenderer },
-  { tester: rankWith(5, or(isDateControl, isDateTimeControl)), renderer: DateRenderer },
+  { tester: rankWith(5, isDateControl), renderer: DateRenderer },
   { tester: rankWith(5, or(isNumberControl, isIntegerControl)), renderer: NumberRenderer },
   { tester: rankWith(1, isControl), renderer: TextRenderer },
 ];
@@ -888,6 +894,7 @@ function FormView({ props, ctx, addresses }: FormViewArgs): ReactElement {
   );
   const bridge = useMemo<FormBridge>(
     () => ({
+      surfaceId: ctx.surfaceId,
       bind,
       idPrefix: ctx.idPrefix,
       addresses: index,
@@ -898,7 +905,7 @@ function FormView({ props, ctx, addresses }: FormViewArgs): ReactElement {
       emit,
       announce: ctx.announce,
     }),
-    [bind, ctx.idPrefix, ctx.announce, index, metas, issues, props.emptyText, props.resetTitle, emit],
+    [bind, ctx.surfaceId, ctx.idPrefix, ctx.announce, index, metas, issues, props.emptyText, props.resetTitle, emit],
   );
   // 根布局只含布局块（缺省布局：未分组字段 + 各分组）时直接把这些块放进正文，
   // 正文里就是「字段网格 | 分组」并排，不再多包一层。

@@ -1518,3 +1518,14 @@
   padding-top: 8px;
   border-top: 1px dashed var(--line);
 }
+
+/* 被控制器拒收、仍留在控件里的输入：未保存。 */
+.iui-field.is-unsaved {
+  border-color: var(--red);
+}
+
+.iui-field__unsaved {
+  margin-left: 6px;
+  color: var(--red);
+  font-weight: 600;
+}

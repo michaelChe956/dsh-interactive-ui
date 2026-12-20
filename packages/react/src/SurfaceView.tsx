@@ -22,6 +22,7 @@ import {
   Unknown,
   createSlicer,
   declarationOf,
+  forgetRefusedInputs,
   isComponent,
   isUserWritable,
   refusedIntent,
@@ -368,6 +369,8 @@ interface Frame {
   card: CardScalars;
   /** 卡片上正在输入法组合的地址与文字；只有地址落在自己切片里的节点才拿得到。 */
   composition: Composition;
+  /** 卡片标识：渲染器按卡暂存自己的临时状态。 */
+  surfaceId: string;
   slicer: Slicer;
   senders: Senders;
   epochs: EpochLedger;
@@ -412,6 +415,7 @@ function ComponentNode({ component, index, ancestors, position, frame }: NodePro
     mode: frame.mode,
     theme: frame.theme,
     idPrefix: `${frame.idPrefix}-${idToken(component.id)}`,
+    surfaceId: frame.surfaceId,
     announce: frame.announce,
   };
   return (
@@ -494,6 +498,12 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
   const title = textOf(snapshot.title);
   const surfaceId = textOf(snapshot.surfaceId);
   const instanceId = useId();
+  // 撤权：渲染器按卡暂存的被拒输入一并清空，卡片不留任何私有内容。
+  useEffect(() => {
+    if (flags.revoked) {
+      forgetRefusedInputs(surfaceId);
+    }
+  }, [flags.revoked, surfaceId]);
   const [announcement, announce] = useLiveRegion(flags);
   const requestClose = useCallback(() => {
     // 全屏关闭：在全屏里交出的回调随之作废。
@@ -527,7 +537,7 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
 
   // 已撤权或状态非 open：只留安全摘要，不渲染组件树，也就没有任何可编辑控件。
   const readonly = flags.revoked || flags.status !== 'open';
-  const frame: Frame = { mode, theme: resolved, idPrefix: `iui-${idToken(instanceId)}`, announce, card, composition, slicer, senders, epochs };
+  const frame: Frame = { mode, theme: resolved, idPrefix: `iui-${idToken(instanceId)}`, surfaceId, announce, card, composition, slicer, senders, epochs };
   const body = (
     <>
       <div className="iui-surface__body">
