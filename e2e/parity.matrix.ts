@@ -63,6 +63,23 @@ export const REGION_SPANS: Readonly<Record<RegionKey, string>> = {
 export const FIRST_QUESTION = '帮我填一张审批单';
 /** 基座走通手选路径所点的单据类型（DOC_TPL 键）。 */
 export const PICKED_TYPE = 'basic';
+/** 自动识别路径的触发问句：含「叠加包」，按 DOC_TPL 键序识别为 addon（分册 §4 实测）。 */
+export const AUTO_QUESTION = '新增叠加包';
+
+/** 分册 §2 的状态矩阵；每格都是与实时 HTML 对照的必测用例。 */
+export const STATES: readonly { readonly id: string; readonly name: string }[] = [
+  { id: 'S1', name: '待选类型' },
+  { id: 'S2', name: '已选类型（手选）' },
+  { id: 'S3', name: '解析中' },
+  { id: 'S4', name: '草稿就绪' },
+  { id: 'S5', name: '编辑中' },
+  { id: 'S6', name: '已改' },
+  { id: 'S7', name: '单项还原' },
+  { id: 'S8', name: '重新预检' },
+  { id: 'S9', name: '全部还原' },
+  { id: 'S10', name: '已提交' },
+  { id: 'S11', name: '回执已通过 / 已驳回' },
+];
 
 const observations = new URL('./artifacts/parity/', import.meta.url);
 

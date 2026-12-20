@@ -67,6 +67,11 @@ export interface ReferenceHandle {
   closeFullscreen(): Promise<void>;
   /** 点击确认提交，等 R-D 出现（S10）。 */
   submit(): Promise<void>;
+  /**
+   * 原型里的模板、案例包与案例数据的 JSON：只供像素对照入口在内存里转交给实现页，不落盘、不进日志。
+   * 三个常量是原型脚本的顶层声明，按原名读取；不执行任何原型函数。
+   */
+  readData(): Promise<string>;
   /** 取区域最近一次出现的实时元素盒；区域不存在、不可见或被遮挡时抛错。 */
   region(key: RegionKey): Promise<RegionBox>;
   /** 截取区域当前可见部分。 */
@@ -94,7 +99,7 @@ const REFERENCE_FONTS: FontSources = { sans: 'body', mono: '.code' };
 const STACK_LABEL: Readonly<Record<FontProbe['stack'], string>> = { sans: '正文', mono: '等宽' };
 
 /** 禁用过渡与动画；两侧必须同样施加，样式断言才取到过渡结束值。 */
-const FREEZE_MOTION_CSS = '*,*::before,*::after{transition:none!important;animation:none!important}';
+export const FREEZE_MOTION_CSS = '*,*::before,*::after{transition:none!important;animation:none!important}';
 
 export async function measureEnvironment(page: Page, fonts: FontSources): Promise<EnvironmentSnapshot> {
   const measured = await page.evaluate(async ({ fonts, probes, receiptFormat }) => {
@@ -206,11 +211,22 @@ interface LiveRegion {
   readonly visible: Rect;
 }
 
+/**
+ * 只读测量一条消息的区域：anchor 是区域内一定存在的节点，host 是承载它的消息气泡。
+ * 滚动到可见、内部滚动归零后，取宿主的实时元素盒与它在各层滚动视口内的可见部分。
+ * 原型页与示例页共用：两侧的气泡都是 .msg，只是区域内的锚点不同。
+ */
+export async function measureMessage(page: Page, anchor: string, options: { readonly host?: string; readonly nth?: number } = {}): Promise<RegionBox> {
+  const { box, visible } = await measureRegion(page, { anchor, host: options.host ?? '.msg', box: 'content' }, options.nth);
+  return { clip: visible, pixelClip: pixelClipOf(visible), width: box.width, height: box.height };
+}
+
 /** 只读测量区域：滚动到可见、内部滚动归零后，取宿主的实时元素盒与它在各层滚动视口内的可见部分。 */
-async function measureRegion(page: Page, key: RegionKey): Promise<LiveRegion> {
-  const { anchor, host, box } = REGIONS[key];
-  const located = page.locator(anchor).last();
-  if (await located.count() === 0) throw new Error(`[parity] 参考区域 ${key} 不存在：状态尚未到达`);
+async function measureRegion(page: Page, key: RegionKey | RegionSpec, nth?: number): Promise<LiveRegion> {
+  const { anchor, host, box } = typeof key === 'string' ? REGIONS[key] : key;
+  const all = page.locator(anchor);
+  if (await all.count() === 0) throw new Error(`[parity] 区域 ${anchor} 不存在：状态尚未到达`);
+  const located = nth === undefined ? all.last() : all.nth(nth);
   // 鼠标归位到没有悬停样式的左上角，两侧在同样的指针状态下取区域。
   await page.mouse.move(0, 0);
   return located.evaluate((element, { host, box }) => {
@@ -282,16 +298,40 @@ function pixelClipOf(visible: Rect): Rect {
 }
 
 /** 只读打开原型对照页：校验基准后钉死视口与 DPR、冻结时钟、禁用过渡；基准缺失时抛错而不是跳过。 */
-export async function openReference(page: Page, env: ReferenceEnvironment): Promise<ReferenceHandle> {
+/** 对照页的时钟方式：fixed 只固定 Date（定时器照常运行）；paused 连定时器一起暂停，由用例显式推进。 */
+export type ClockMode = 'fixed' | 'paused';
+
+/** 暂停时钟的安装时刻：比冻结时刻早一小时，页面加载期间的走时都落在这段时间里。 */
+const CLOCK_INSTALL_TIME = FROZEN_TIME - 60 * 60 * 1000;
+
+/**
+ * 按指定方式把页面时钟钉到冻结时刻；必须在页面加载前调用。
+ * paused 用例随后用 page.clock.runFor 推进原型的 setTimeout，瞬时状态（加载文案）可以稳定截取。
+ */
+export async function freezeClock(page: Page, mode: ClockMode): Promise<void> {
+  if (mode === 'paused') {
+    await page.clock.install({ time: CLOCK_INSTALL_TIME });
+  } else {
+    await page.clock.setFixedTime(FROZEN_TIME);
+  }
+}
+
+/** 页面加载完成后把暂停的时钟对准冻结时刻；fixed 模式下无事可做。 */
+export async function alignClock(page: Page, mode: ClockMode): Promise<void> {
+  if (mode === 'paused') await page.clock.pauseAt(FROZEN_TIME);
+}
+
+export async function openReference(page: Page, env: ReferenceEnvironment, options: { readonly clock?: ClockMode } = {}): Promise<ReferenceHandle> {
   const report = inspectReference(env);
   if (report.missing) throw new Error(`[parity] ${describeMissingReference(report)}`);
   const pageErrors: string[] = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   await page.setViewportSize(env.viewport);
   // 时钟按浏览器上下文生效：同一上下文里的实现页随之冻结到同一时刻。
-  await page.clock.setFixedTime(FROZEN_TIME);
+  await freezeClock(page, options.clock ?? 'fixed');
   await page.goto(pathToFileURL(report.path).href);
   await page.addStyleTag({ content: FREEZE_MOTION_CSS });
+  await alignClock(page, options.clock ?? 'fixed');
   const snapshot = await measureEnvironment(page, REFERENCE_FONTS);
   const problems = environmentProblems(snapshot);
   if (snapshot.viewport.width !== env.viewport.width || snapshot.viewport.height !== env.viewport.height) {
@@ -353,6 +393,11 @@ export async function openReference(page: Page, env: ReferenceEnvironment): Prom
       await page.locator('#toast.on').waitFor({ state: 'detached' });
     },
     region,
+    async readData() {
+      assertHealthy();
+      // 三个常量是原型脚本的顶层 const，只能按名字从页面全局词法环境读取；函数以源码形式传入。
+      return page.evaluate('() => JSON.stringify({ templates: DOC_TPL, bundles: CASE_BUNDLE, cases: CASES })') as Promise<string>;
+    },
     async capture(key) {
       const { pixelClip } = await region(key);
       const png = await page.screenshot({ clip: pixelClip });

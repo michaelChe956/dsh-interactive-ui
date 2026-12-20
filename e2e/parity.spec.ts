@@ -11,8 +11,16 @@ import {
   assertSameEnvironment, measureEnvironment, openReference,
   type Rect, type ReferenceHandle, type RegionKey,
 } from '../examples/fill/parity/reference.js';
+import { openExample } from '../examples/fill/parity/example.js';
+import { comparePixels, openBlankPage } from '../examples/fill/parity/compare.js';
+import type { Driver, Scope } from '../examples/fill/parity/drivers.js';
 import {
-  FIRST_QUESTION, PICKED_TYPE, REGION_SPANS, VIEWPORTS, recordObservation,
+  advance, compareFullscreen, compareInline, compareReceipt, isClean, openPair, PROTOTYPE_TIMING, reportData, summarize,
+  type Pair, type StateReport,
+} from '../examples/fill/parity/suite.js';
+import { TEMPLATE_KEYS, type TemplateKey } from '../examples/fill/data/templates.js';
+import {
+  AUTO_QUESTION, FIRST_QUESTION, PICKED_TYPE, REGION_SPANS, STATES, VIEWPORTS, recordObservation,
 } from './parity.matrix.js';
 
 /** 守卫用例对照用的两个视口：矩阵首个视口与最小视口。 */
@@ -380,4 +388,381 @@ test('内嵌裁片的可见底边或顶边少 1px 时核对失败', async ({ pag
   };
   expect(() => expectInlineCut(frame, topShaved)).toThrow(/裁片上缘/);
   await recordObservation('guard-inline-cut-counterexample', { frame, real, bottomShaved, topShaved });
+});
+
+/* ---------- P05.4–P05.10：实现页对原型页逐状态比较 ---------- */
+
+/** 用例标题转成证据文件名的前缀：只留字母、数字与汉字。 */
+function slugOf(title: string): string {
+  return title.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 48);
+}
+
+/** 逐状态核对：报告写进证据目录；像素、尺寸、文字、计算样式与区域尺寸任一有差异都判失败。 */
+async function check(pair: Pair, slug: string, report: StateReport): Promise<void> {
+  await recordObservation(`${slug}-${report.state}`, { ...reportData(report), pair: { reference: pair.reference.side, example: pair.example.side } });
+  expect(isClean(report), summarize(report)).toBe(true);
+}
+
+/** 两侧做同一个动作。 */
+async function both(pair: Pair, action: (driver: Driver) => Promise<void>): Promise<void> {
+  await action(pair.reference);
+  await action(pair.example);
+}
+
+/** 两侧的等待型断言：动作只做定位与断言。 */
+async function expectBoth(pair: Pair, assertion: (driver: Driver) => Promise<void>, label: string): Promise<void> {
+  const failures: string[] = [];
+  for (const driver of [pair.reference, pair.example]) {
+    try {
+      await assertion(driver);
+    } catch (error) {
+      failures.push(`${driver.side}：${(error as Error).message.split('\n').slice(0, 6).join('\n')}`);
+    }
+  }
+  expect(failures, `${label} 两侧应同时成立`).toEqual([]);
+}
+
+const EDITED_VALUE = '王*二';
+/** 矩阵里编辑的字段：每类模板的第一行「申请人」。 */
+const EDITED_FIELD = 'basic.01.01';
+
+/** 真实编辑：点进字段值、全选、输入新文字、回车失焦（原型与示例都是回车即失焦提交）。 */
+async function typeIntoField(driver: Driver, scope: Scope, value: string): Promise<void> {
+  await driver.field(scope, EDITED_FIELD).click();
+  await driver.page.keyboard.press('Control+A');
+  await driver.page.keyboard.insertText(value);
+  await driver.page.keyboard.press('Enter');
+}
+
+async function openFullscreen(pair: Pair): Promise<void> {
+  await both(pair, (driver) => driver.openFullscreen());
+}
+
+async function closeFullscreen(pair: Pair, how: 'close' | 'return' = 'return'): Promise<void> {
+  await both(pair, (driver) => (how === 'close' ? driver.closeFullscreen() : driver.clickReturn()));
+}
+
+/** 首问 → 类型卡（S1）。 */
+async function toTypeCard(pair: Pair, question = FIRST_QUESTION): Promise<void> {
+  await pair.reference.ask(question);
+  await pair.example.ask(question);
+}
+
+/** 手选：选类型、模拟上传、等解析完成（到 S4）。 */
+async function toDraft(pair: Pair, key: TemplateKey = PICKED_TYPE): Promise<void> {
+  await both(pair, (driver) => driver.pick(key));
+  await both(pair, (driver) => driver.clickUpload());
+  await advance(pair, PROTOTYPE_TIMING.parse + 50);
+  await both(pair, (driver) => driver.waitDraft());
+}
+
+/** 确认提交并等回执出现、提交提示条退场（到 S10）。 */
+async function toReceipt(pair: Pair): Promise<void> {
+  await both(pair, (driver) => driver.clickSubmit());
+  await advance(pair, PROTOTYPE_TIMING.submit + 50);
+  await both(pair, (driver) => driver.waitReceipt());
+  await advance(pair, PROTOTYPE_TIMING.toast + 50);
+}
+
+/** 审批问答：在最后一张问答卡上选结论、填处理意见、点「确认 →」；两侧的卡片结构一致。 */
+async function approve(pair: Pair, option: string, opinion: string): Promise<void> {
+  await both(pair, async (driver) => {
+    const step = driver.page.locator('#chatBody .qstep').last();
+    await step.locator('.q-opt', { hasText: option }).click();
+    await step.locator('.q-input').fill(opinion);
+    await step.locator('.q-btn.pri').click();
+  });
+}
+
+/** 等两侧的对话里出现某段文字（流程动作卡、问答卡的落点）。 */
+async function waitForChatText(pair: Pair, text: string): Promise<void> {
+  await pair.reference.page.locator('#chatBody').getByText(text, { exact: false }).last().waitFor();
+  await pair.example.page.locator('#chatBody').getByText(text, { exact: false }).last().waitFor();
+}
+
+test('舞台：给定参考宽度时内容盒等宽、背景为白、不引入原型样式表（stage）', async ({ page, context }) => {
+  test.setTimeout(120_000);
+  const reference = await openReference(page, readReferenceEnv(PRIMARY));
+  await reference.ask(FIRST_QUESTION);
+  const box = await reference.region('R-A');
+  const data = await reference.readData();
+  const cut = await reference.capture('R-A');
+
+  const stagePage = await context.newPage();
+  try {
+    const example = await openExample(stagePage, readReferenceEnv(PRIMARY), {
+      clock: 'paused', reference: data,
+      // 舞台安放在原型消息内容盒的实时坐标上：亚像素位置相同，文字点阵才可比。
+      path: `/examples/fill/?stage=ra&width=${box.width}&x=${box.clip.x}&y=${box.clip.y}`,
+    });
+    assertSameEnvironment(await reference.environment(), await example.environment());
+    const stage = await stagePage.evaluate(() => {
+      const element = document.querySelector('.fill-stage');
+      if (element === null) throw new Error('页面上没有舞台');
+      const rect = element.getBoundingClientRect();
+      // 内容盒的位置：扣掉边框与内边距。
+      const style = getComputedStyle(element);
+      const content = {
+        x: rect.x + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft),
+        y: rect.y + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop),
+      };
+      // 壳的样式只能来自示例自己的样式表：不允许外链原型文件，也不允许原型源码被内联进来。
+      const sources = [...document.styleSheets].map((sheet) => sheet.href ?? '(inline)');
+      const inlineHasPrototype = [...document.querySelectorAll('style')].some((style) => style.textContent?.includes('fill-fv') && style.textContent?.includes('#fillViewer'));
+      return {
+        x: content.x, y: content.y, width: rect.width - 30, height: rect.height - 24,
+        background: getComputedStyle(element).backgroundColor, sources, inlineHasPrototype,
+      };
+    });
+    expect(stage.width).toBeCloseTo(box.width, 6);
+    expect(stage.background).toBe('rgb(255, 255, 255)');
+    expect(stage.sources.every((source) => source === '(inline)' || source.startsWith(stagePage.url().replace(/\/examples\/fill\/.*$/, ''))), stage.sources.join('\n')).toBe(true);
+    expect(stage.sources.some((source) => source.includes('modaos') || source.endsWith('.html'))).toBe(false);
+    expect(stage.inlineHasPrototype).toBe(false);
+
+    expect(stage.x).toBeCloseTo(box.clip.x, 6);
+    expect(stage.y).toBeCloseTo(box.clip.y, 6);
+    // 舞台只供诊断：等宽同位时整张类型卡应与原型区域逐像素一致。
+    const stageShot = await stagePage.screenshot({ clip: cut.clip, caret: 'hide' });
+    const blank = await openBlankPage(context);
+    try {
+      const result = await comparePixels(blank, cut.png, stageShot);
+      expect(result.kind).toBe('compared');
+      if (result.kind === 'compared') expect(result.comparison.diffPixels, `差异包围盒 ${JSON.stringify(result.comparison.bounds)}`).toBe(0);
+    } finally {
+      await blank.close();
+    }
+  } finally {
+    await stagePage.close();
+  }
+});
+
+for (const viewport of VIEWPORTS) {
+  test(`状态矩阵 S1–S10 与 S11 通过分支（manual draft fullscreen receipt）· ${viewport.label}`, async ({ context }) => {
+    test.setTimeout(900_000);
+    const slug = `${slugOf(test.info().title)}-${viewport.width}x${viewport.height}`;
+    const pair = await openPair(context, viewport);
+    assertSameEnvironment(await pair.reference.environment(), await pair.example.environment());
+
+    // S1 待选类型
+    await toTypeCard(pair);
+    await check(pair, slug, await compareInline(pair, 'S1', STATES[0]!.name, ['R-A'], slug));
+    // S2 已选类型（手选）：选中高亮按原件不保留（E1）
+    await both(pair, (driver) => driver.pick(PICKED_TYPE));
+    await expectBoth(pair, async (driver) => {
+      await expect(driver.page.locator('#chatBody .type-opt.sel')).toHaveCount(0);
+    }, 'S2 选中后没有持续高亮');
+    await check(pair, slug, await compareInline(pair, 'S2', STATES[1]!.name, ['R-A', 'R-B'], slug));
+    // S3 解析中：时钟暂停，加载文案稳定可见
+    await both(pair, (driver) => driver.clickUpload());
+    await check(pair, slug, await compareInline(pair, 'S3', STATES[2]!.name, ['R-A', 'R-B'], slug));
+    await advance(pair, PROTOTYPE_TIMING.parse + 50);
+    await both(pair, (driver) => driver.waitDraft());
+    // S4 草稿就绪
+    await check(pair, slug, await compareInline(pair, 'S4', STATES[3]!.name, ['R-A', 'R-B', 'R-C'], slug));
+    await openFullscreen(pair);
+    await check(pair, slug, await compareFullscreen(pair, 'S4@fullscreen', `${STATES[3]!.name}·全屏`, slug));
+    // 全屏行为：滚动位置在关闭重开后保留、点遮罩不关闭、Esc 关闭、焦点落点按原件（E9）
+    await both(pair, (driver) => driver.setFullscreenScroll(900, 120));
+    await closeFullscreen(pair, 'close');
+    await openFullscreen(pair);
+    const exampleScroll = await pair.example.fullscreenScroll();
+    expect(exampleScroll).toEqual(await pair.reference.fullscreenScroll());
+    expect(exampleScroll.fields).toBe(900);
+    await both(pair, (driver) => driver.page.mouse.click(6, 6));
+    await both(pair, async (driver) => { await expect(driver.fullscreenRoot()).toHaveCount(1); });
+    await both(pair, (driver) => driver.page.keyboard.press('Escape'));
+    await both(pair, async (driver) => { await expect(driver.fullscreenRoot()).toHaveCount(0); });
+    expect(await pair.example.activeElement()).toBe(await pair.reference.activeElement());
+
+    // S5 编辑中：内嵌与全屏各聚焦一次
+    await both(pair, (driver) => driver.field('inline', EDITED_FIELD).click());
+    await check(pair, slug, await compareInline(pair, 'S5', STATES[4]!.name, ['R-C'], slug));
+    await openFullscreen(pair);
+    await both(pair, (driver) => driver.field('fullscreen', EDITED_FIELD).click());
+    await check(pair, slug, await compareFullscreen(pair, 'S5@fullscreen', `${STATES[4]!.name}·全屏`, slug));
+    // S6 已改：全屏里改值并回车，计数 +1，内嵌同步
+    await both(pair, (driver) => typeIntoField(driver, 'fullscreen', EDITED_VALUE));
+    await advance(pair, 400);
+    await expectBoth(pair, async (driver) => {
+      await expect(driver.field('fullscreen', EDITED_FIELD).locator('..')).toHaveClass(driver.editedClass);
+      await expect(driver.editedCount('fullscreen')).toHaveText('已人工修改 1 项');
+      await expect(driver.editedCount('inline')).toHaveText('已人工修改 1 项');
+    }, 'S6 已改后计数为 1');
+    await check(pair, slug, await compareFullscreen(pair, 'S6@fullscreen', `${STATES[5]!.name}·全屏`, slug));
+    await closeFullscreen(pair);
+    await check(pair, slug, await compareInline(pair, 'S6', STATES[5]!.name, ['R-C'], slug));
+    // S7 单项还原：恢复原值与原状态，计数回到 0
+    await openFullscreen(pair);
+    await both(pair, (driver) => driver.field('fullscreen', EDITED_FIELD, 'reset').click());
+    await advance(pair, 400);
+    await expectBoth(pair, async (driver) => {
+      await expect(driver.field('fullscreen', EDITED_FIELD).locator('..')).not.toHaveClass(driver.editedClass);
+      await expect(driver.editedCount('fullscreen')).toHaveText('已人工修改 0 项');
+    }, 'S7 单项还原后计数归零');
+    const restored = await pair.reference.field('fullscreen', EDITED_FIELD).innerText();
+    await expect(pair.example.field('fullscreen', EDITED_FIELD)).toHaveText(restored);
+    await check(pair, slug, await compareFullscreen(pair, 'S7@fullscreen', `${STATES[6]!.name}·全屏`, slug));
+    await closeFullscreen(pair);
+    await check(pair, slug, await compareInline(pair, 'S7', STATES[6]!.name, ['R-C'], slug));
+
+    // 再改一次，供 S8、S9 使用
+    await both(pair, (driver) => typeIntoField(driver, 'inline', EDITED_VALUE));
+    await advance(pair, 400);
+    await expectBoth(pair, async (driver) => { await expect(driver.editedCount('inline')).toHaveText('已人工修改 1 项'); }, '再次编辑后计数为 1');
+    // S8 重新预检：全屏列表前置一行，分数不变（E4）
+    await openFullscreen(pair);
+    await both(pair, (driver) => driver.clickRecheck());
+    await advance(pair, 400);
+    const recheckLine = await pair.reference.firstScreenCheck().innerText();
+    await expect(pair.example.firstScreenCheck()).toHaveText(recheckLine);
+    expect(recheckLine.trim()).toBe('✓ 已按当前 1 项人工修正字段重新预检（演示）');
+    await advance(pair, PROTOTYPE_TIMING.toast);
+    await check(pair, slug, await compareFullscreen(pair, 'S8@fullscreen', `${STATES[7]!.name}·全屏`, slug));
+    // S9 全部还原：直接发生（E6）；含提示条的瞬时画面也一致
+    await both(pair, (driver) => driver.clickResetAll());
+    await advance(pair, 120);
+    await expectBoth(pair, async (driver) => { await expect(driver.editedCount('inline')).toHaveText('已人工修改 0 项'); }, 'S9 内嵌计数归零');
+    await expectBoth(pair, async (driver) => { await expect(driver.toast()).toHaveText('已还原全部 AI 原始值'); }, 'S9 提示条');
+    await check(pair, slug, await compareFullscreen(pair, 'S9@fullscreen+toast', `${STATES[8]!.name}·全屏·含提示条`, slug));
+    // E2：全屏胶囊按原件保留旧计数
+    expect((await pair.example.editedCount('fullscreen').innerText()).trim()).toBe((await pair.reference.editedCount('fullscreen').innerText()).trim());
+    expect((await pair.reference.editedCount('fullscreen').innerText()).trim()).toBe('已人工修改 1 项');
+    await advance(pair, PROTOTYPE_TIMING.toast);
+    await check(pair, slug, await compareFullscreen(pair, 'S9@fullscreen', `${STATES[8]!.name}·全屏`, slug));
+    await closeFullscreen(pair);
+    await check(pair, slug, await compareInline(pair, 'S9', STATES[8]!.name, ['R-C'], slug));
+
+    // S10 已提交：有阻断项也出回执（E5）
+    await toReceipt(pair);
+    await check(pair, slug, await compareInline(pair, 'S10', STATES[9]!.name, ['R-A', 'R-B', 'R-C', 'R-D'], slug));
+
+    // S11 通过分支：从原回执进入部门领导审批，结论「同意」
+    await both(pair, (driver) => driver.receiptButton(0, '开始处理部门领导审批 →').click());
+    await approve(pair, '同意', '同意申报，按流程推进');
+    await waitForChatText(pair, '部门领导审批已完成并流转');
+    await check(pair, slug, await compareReceipt(pair, 0, 'S11-pass', '回执已通过', slug));
+    await expectBoth(pair, async (driver) => {
+      await expect(driver.receiptMessage(0)).toContainText('审批通过');
+      await expect(driver.receiptMessage(0)).toContainText('部门领导已通过 · 待客服风险审批');
+    }, 'S11 通过分支的徽标与进度');
+    // 关联入口都是只读导航：进入风险处理、进入进度查询、打开全流程弹窗并返回
+    await both(pair, (driver) => driver.receiptButton(0, '开始客服风险审批 →').click());
+    await expectBoth(pair, async (driver) => {
+      await expect(driver.page.locator('#chatBody .qstep').last()).toContainText('风险审批结论与意见');
+    }, '「开始客服风险审批 →」进入风险处理');
+    await both(pair, (driver) => driver.receiptButton(0, '查看进度').click());
+    await advance(pair, PROTOTYPE_TIMING.query + 50);
+    await waitForChatText(pair, '全流程进度');
+    await both(pair, (driver) => driver.receiptButton(0, '查看该单全流程进度 →').click());
+    await advance(pair, PROTOTYPE_TIMING.query + 50);
+    await waitForChatText(pair, '全流程进度');
+    await both(pair, (driver) => driver.receiptButton(0, '打开全流程弹窗').click());
+    await expectBoth(pair, async (driver) => {
+      await expect(driver.page.locator('#fpMask.on')).toBeVisible();
+      await driver.page.locator('#fpMask .fp-hd .x').click();
+      await expect(driver.page.locator('#fpMask.on')).toHaveCount(0);
+    }, '「打开全流程弹窗」的落点与返回');
+    await advance(pair, PROTOTYPE_TIMING.toast * 2);
+    // 滚回原回执再比一次：导航前后回执内容不变
+    await check(pair, slug, await compareReceipt(pair, 0, 'S11-pass-after-navigation', '回执已通过·关联入口返回后', slug));
+    await recordObservation(`${slug}-states`, STATES.map((state) => state.id));
+  });
+
+  test(`自动识别路径（auto）· ${viewport.label}`, async ({ context }) => {
+    test.setTimeout(600_000);
+    const slug = `${slugOf(test.info().title)}-${viewport.width}x${viewport.height}`;
+    const pair = await openPair(context, viewport);
+    assertSameEnvironment(await pair.reference.environment(), await pair.example.environment());
+    await toTypeCard(pair, AUTO_QUESTION);
+    await both(pair, (driver) => driver.clickAutoDetect());
+    await check(pair, slug, await compareInline(pair, 'A1', '自动识别·识别中', ['R-A'], slug));
+    await advance(pair, PROTOTYPE_TIMING.recognize);
+    await check(pair, slug, await compareInline(pair, 'A2', '自动识别·识别结果', ['R-A'], slug));
+    // 自动路径没有 R-B
+    await expectBoth(pair, async (driver) => { await expect(driver.page.locator('#chatBody .case-hint, #chatBody [data-iui-id="rb-upload"]')).toHaveCount(0); }, '自动路径没有案例上传卡');
+    await advance(pair, PROTOTYPE_TIMING.recognizeToParse);
+    await check(pair, slug, await compareInline(pair, 'A3', '自动识别·解析中', ['R-A'], slug));
+    await advance(pair, PROTOTYPE_TIMING.parse + 50);
+    await both(pair, (driver) => driver.waitDraft());
+    await check(pair, slug, await compareInline(pair, 'S4-auto', '自动识别·草稿就绪', ['R-A', 'R-C'], slug));
+    await openFullscreen(pair);
+    await check(pair, slug, await compareFullscreen(pair, 'S4-auto@fullscreen', '自动识别·草稿就绪·全屏', slug));
+    await closeFullscreen(pair, 'close');
+    await toReceipt(pair);
+    await check(pair, slug, await compareInline(pair, 'S10-auto', '自动识别·已提交', ['R-A', 'R-C', 'R-D'], slug));
+  });
+
+  test(`状态矩阵 S11 驳回分支与重新提交（receipt）· ${viewport.label}`, async ({ context }) => {
+    test.setTimeout(900_000);
+    const slug = `${slugOf(test.info().title)}-${viewport.width}x${viewport.height}`;
+    const pair = await openPair(context, viewport);
+    assertSameEnvironment(await pair.reference.environment(), await pair.example.environment());
+    await toTypeCard(pair);
+    await toDraft(pair);
+    await toReceipt(pair);
+    await both(pair, (driver) => driver.receiptButton(0, '开始处理部门领导审批 →').click());
+    await approve(pair, '退回修改', '材料不齐，请补充');
+    await waitForChatText(pair, '部门领导审批已驳回');
+    await check(pair, slug, await compareReceipt(pair, 0, 'S11-reject', '回执已驳回', slug));
+    await expectBoth(pair, async (driver) => {
+      await expect(driver.receiptMessage(0)).toContainText('已驳回');
+      await expect(driver.receiptMessage(0)).toContainText('已驳回 · 待重新提交');
+    }, 'S11 驳回分支的徽标与进度');
+    // 「↺ 重新提交审批」：回到初始待审批，生成一张新的待审批回执
+    await both(pair, (driver) => driver.receiptButton(0, '↺ 重新提交审批').click());
+    await both(pair, async (driver) => { await driver.receiptMessage(1).waitFor(); });
+    await expectBoth(pair, async (driver) => {
+      await expect(driver.receiptMessage(1)).toContainText('已提交');
+      await expect(driver.receiptMessage(1)).toContainText('已提交 · 待部门领导审批');
+    }, '重新提交后回到待部门领导审批');
+    await advance(pair, PROTOTYPE_TIMING.toast + 50);
+    await check(pair, slug, await compareReceipt(pair, 1, 'S11-resubmit', '驳回后重新提交', slug));
+  });
+}
+
+/** 九类各自的触发问句：命中该类首个识别词，且不含键序更靠前的类的识别词。 */
+const AUTO_QUESTIONS: Readonly<Record<TemplateKey, string>> = {
+  basic: '基础套餐怎么填', addon: '叠加包怎么填', rights: '权益及创新产品怎么填', combo: '资费产品组合怎么填',
+  fin: '金融合约怎么填', fee: '资费非金融怎么填', giftbiz: '赠业务怎么填', discount: '折扣怎么填', modify: '变更怎么填',
+};
+
+test('九类模板两条路径逐类对照（manual auto）：手选与自动识别的顺序、落点与文案一致', async ({ context }) => {
+  test.setTimeout(1_500_000);
+  const slug = slugOf(test.info().title);
+  const viewport = VIEWPORTS[0]!;
+  let pair = await openPair(context, viewport);
+  let renderedFields = 0;
+  for (const key of TEMPLATE_KEYS) {
+    // 每类各走两份新会话。
+    for (const path of ['manual', 'auto'] as const) {
+      await toTypeCard(pair, path === 'manual' ? FIRST_QUESTION : AUTO_QUESTIONS[key]);
+      if (path === 'manual') {
+        await both(pair, (driver) => driver.pick(key));
+        await check(pair, slug, await compareInline(pair, `${key}-${path}-S2`, `${key} 手选·已选类型`, ['R-A', 'R-B'], slug, 'ends'));
+        await both(pair, (driver) => driver.clickUpload());
+      } else {
+        await both(pair, (driver) => driver.clickAutoDetect());
+        await advance(pair, PROTOTYPE_TIMING.recognize + PROTOTYPE_TIMING.recognizeToParse);
+      }
+      await advance(pair, PROTOTYPE_TIMING.parse + 50);
+      await both(pair, (driver) => driver.waitDraft());
+      const referenceFields = await pair.reference.page.locator('#chatBody .fv-f').count();
+      const exampleFields = await pair.example.page.locator('#chatBody .iui-field').count();
+      expect(exampleFields, `${key} ${path} 渲染的字段数`).toBe(referenceFields);
+      renderedFields += exampleFields;
+      await check(pair, slug, await compareInline(pair, `${key}-${path}-S4`, `${key} ${path}·草稿就绪`, ['R-A', 'R-C'], slug, 'ends'));
+      await openFullscreen(pair);
+      await check(pair, slug, await compareFullscreen(pair, `${key}-${path}-fullscreen`, `${key} ${path}·全屏`, slug));
+      await closeFullscreen(pair, 'close');
+      await toReceipt(pair);
+      await check(pair, slug, await compareInline(pair, `${key}-${path}-S10`, `${key} ${path}·已提交`, ['R-A', 'R-C', 'R-D'], slug, 'ends'));
+      await pair.blank.close();
+      await pair.example.page.close();
+      await pair.reference.page.close();
+      pair = await openPair(context, viewport);
+    }
+  }
+  // 九类合计 531 项：两条路径各自渲染一遍。
+  expect(renderedFields).toBe(531 * 2);
 });
