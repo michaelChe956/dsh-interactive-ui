@@ -394,13 +394,25 @@ export function readSnapshot(value: unknown): SurfaceSnapshot {
   if (isPlainObject(origin)) {
     const templateFingerprint = readString(origin, 'templateFingerprint');
     const sourceVersion = readString(origin, 'sourceVersion');
-    if (templateFingerprint !== undefined || sourceVersion !== undefined) {
+    // 业务动作只能来自获准模板：actionSource 只接受协议定义的 model 与 template。
+    const actionSource = readString(origin, 'actionSource');
+    if (actionSource !== undefined && actionSource !== 'model' && actionSource !== 'template') {
+      throw invalidSnapshot('宿主返回的 origin.actionSource 不在协议取值内');
+    }
+    if (
+      templateFingerprint !== undefined ||
+      sourceVersion !== undefined ||
+      actionSource !== undefined
+    ) {
       snapshot.origin = {};
       if (templateFingerprint !== undefined) {
         snapshot.origin.templateFingerprint = templateFingerprint;
       }
       if (sourceVersion !== undefined) {
         snapshot.origin.sourceVersion = sourceVersion;
+      }
+      if (actionSource !== undefined) {
+        snapshot.origin.actionSource = actionSource;
       }
     }
   }

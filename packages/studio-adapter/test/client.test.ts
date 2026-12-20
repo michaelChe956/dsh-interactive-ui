@@ -305,6 +305,36 @@ describe('P08-A2 Studio 卡片 REST 客户端', () => {
     expect(snapshot.actions[0]?.executable).toBe(true);
   });
 
+  it('快照透传 origin.actionSource，只接受 model 与 template', async () => {
+    const { transport } = recordingTransport(() => ({
+      body: okEnvelope({
+        ...(snapshotBody(4) as Record<string, unknown>),
+        origin: { templateFingerprint: 'fp_1', sourceVersion: 'v1', actionSource: 'template' },
+      }),
+    }));
+    const client = createStudioSurfaceClient({ ...BASE, transport });
+
+    const snapshot = await client.getSurface('sf_1');
+
+    expect(snapshot.origin?.actionSource).toBe('template');
+    expect(snapshot.origin?.templateFingerprint).toBe('fp_1');
+  });
+
+  it('origin.actionSource 取值非法时按快照不可解析处理', async () => {
+    const { transport } = recordingTransport(() => ({
+      body: okEnvelope({
+        ...(snapshotBody(4) as Record<string, unknown>),
+        origin: { templateFingerprint: 'fp_1', actionSource: 'host' },
+      }),
+    }));
+    const client = createStudioSurfaceClient({ ...BASE, transport });
+
+    const failure = await client.getSurface('sf_1').catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(StudioRequestError);
+    expect((failure as StudioRequestError).code).toBe('HOST_UNAVAILABLE');
+  });
+
   it('快照只认协议快照字段名：snake_case 的 surface_id 不被当作 surfaceId', async () => {
     const body = snapshotBody(1) as Record<string, unknown>;
     delete body['surfaceId'];
