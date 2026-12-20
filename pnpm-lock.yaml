@@ -284,6 +284,25 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@24.19.5)(jsdom@26.1.0)(vite@6.4.6(@types/node@24.19.5)(lightningcss@1.33.0))
 
+  packages/studio-adapter:
+    dependencies:
+      '@iui/core':
+        specifier: workspace:*
+        version: link:../core
+      '@iui/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.5
+        version: 24.19.5
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@24.19.5)(jsdom@26.1.0)(vite@6.4.6(@types/node@24.19.5)(lightningcss@1.33.0))
+
 packages:
 
   '@asamuzakjp/css-color@3.2.0':
