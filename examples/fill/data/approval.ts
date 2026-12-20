@@ -96,8 +96,9 @@ export interface QaScript {
   readonly intro: readonly (string | { readonly strong: string })[];
   readonly question: string;
   readonly options: readonly VerdictOption[];
+  /** 没点过结论时高亮的默认项；不算选过（原型 qaVerdict 只认点过的草稿）。 */
   readonly defaultOption: string;
-  /** 处理意见的默认文字。 */
+  /** 处理意见的默认文字：输入框的初始文字，清空后确认也回落到这里。 */
   readonly defaultOpinion: string;
   /** 选项行下方的提示；没有则省略。 */
   readonly note?: string;
@@ -140,7 +141,6 @@ export const QA_COPY = {
   rejectedToast: (nodeName: string) => `${nodeName} 已驳回`,
   flowedToast: (nextName: string) => `已提交并流转至 ${nextName}`,
   missingVerdict: '请选择处理结论',
-  missingOpinion: '请填写处理意见',
   resubmitBubble: '重新提交审批单',
   resubmitToast: '已重新提交 · 待部门领导审批',
   queryLoadingLead: ' 正在查询工单 ',
@@ -157,6 +157,36 @@ export const QA_COPY = {
   progressCardSource: '📎 数据来源：工单系统 · 全流程引擎｜结论为 AI 建议，需人工确认',
   flowSource: '📎 工单系统 · 全流程引擎｜结论为 AI 建议，需人工确认，操作已留痕',
 } as const;
+
+/** 问答卡的展示状态：与原型 qstepHTML 结论分支同一规则。 */
+export interface VerdictCardState {
+  /** 结论按钮：rejected 对应原型的 rej 类，selected 对应 sel 类。 */
+  readonly options: readonly { readonly label: string; readonly rejected: boolean; readonly selected: boolean }[];
+  /** 处理意见输入框里的文字。 */
+  readonly opinion: string;
+  /** 提交区的提示与按钮文字；确认后照旧留在卡里。 */
+  readonly tip: string;
+  readonly commit: string;
+}
+
+/**
+ * 问答卡的展示状态：进行中的卡片跟随草稿，没点过结论时高亮脚本默认结论；
+ * 没有草稿（已确认）时按原型 resetQA 后的重绘回到脚本默认结论与默认意见，提示与「确认 →」不变。
+ */
+export function verdictCardState(script: QaScript, draft: { readonly option: string; readonly opinion: string } | null): VerdictCardState {
+  const picked = draft === null ? '' : draft.option;
+  const selected = picked === '' ? script.defaultOption : picked;
+  return {
+    options: script.options.map((option) => ({
+      label: option.label,
+      rejected: option.value === 'reject',
+      selected: option.label === selected,
+    })),
+    opinion: draft === null ? script.defaultOpinion : draft.opinion,
+    tip: QA_COPY.commitTip,
+    commit: QA_COPY.commit,
+  };
+}
 
 /** 环节流转卡：与提交回执同一套结构的简化版，文案规则取自原型 flowActionCardHTML。 */
 export function flowActionCopy(state: FlowState, nodeId: string, operation: 'next' | 'reject') {

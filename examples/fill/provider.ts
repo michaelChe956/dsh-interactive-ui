@@ -58,7 +58,8 @@ export type HostSegment = string | { readonly strong: string } | { readonly code
 /** 宿主自己渲染的审批与流程卡片；只用于把回执推进到已通过或已驳回，不参与区域像素对比。 */
 export type Block =
   | { readonly kind: 'intro'; readonly nodeId: string; readonly intro: readonly Segment[] }
-  | { readonly kind: 'qstep'; readonly nodeId: string }
+  /** live：是否还在跟随当前草稿；确认后消息留在对话里，按脚本默认结论与默认意见显示。 */
+  | { readonly kind: 'qstep'; readonly nodeId: string; readonly live: boolean }
   | { readonly kind: 'waiting' }
   | { readonly kind: 'answered'; readonly text: string }
   | { readonly kind: 'flow-action'; readonly nodeId: string; readonly operation: 'next' | 'reject'; readonly surfaceId: string }
@@ -80,6 +81,7 @@ export interface ResetAllConfirmation {
 
 export interface QaState {
   readonly nodeId: string;
+  /** 选中的结论；空串表示还没点过选项，卡片高亮的脚本默认结论不算选过（原型 qaVerdict）。 */
   readonly option: string;
   readonly opinion: string;
 }
@@ -704,8 +706,8 @@ export class FillDemo {
     if (node === undefined || script === undefined) return;
     this.push({ id: this.nextId('m'), role: 'me', kind: 'text', text: QA_COPY.userBubble(node.name) });
     this.push({ id: this.nextId('m'), role: 'ai', kind: 'block', wide: false, block: { kind: 'intro', nodeId, intro: script.intro.map((part): Segment => (typeof part === 'string' ? part : { text: part.strong, strong: true })) } });
-    this.update({ qa: { nodeId, option: script.defaultOption, opinion: script.defaultOpinion } });
-    this.push({ id: this.nextId('m'), role: 'ai', kind: 'block', wide: true, block: { kind: 'qstep', nodeId } });
+    this.update({ qa: { nodeId, option: '', opinion: script.defaultOpinion } });
+    this.push({ id: this.nextId('m'), role: 'ai', kind: 'block', wide: true, block: { kind: 'qstep', nodeId, live: true } });
   }
 
   chooseOption(option: string): void {
@@ -718,7 +720,10 @@ export class FillDemo {
     if (qa !== null) this.update({ qa: { ...qa, opinion } });
   }
 
-  /** 问答卡「确认 →」：结论为驳回走驳回分支，否则完成本环节并流转；随后原回执按新状态重绘。 */
+  /**
+   * 问答卡「确认 →」：没点过结论只提示；意见为空回落脚本默认意见。
+   * 结论为驳回走驳回分支，否则先压用户气泡「所选结论｜意见」再完成本环节并流转；随后原回执按新状态重绘。
+   */
   confirmVerdict(): void {
     const qa = this.stateValue.qa;
     if (qa === null) return;
@@ -726,12 +731,19 @@ export class FillDemo {
     const node = FLOW_NODES.find((item) => item.id === qa.nodeId);
     if (script === undefined || node === undefined) return;
     if (qa.option === '') { this.toast(QA_COPY.missingVerdict); return; }
-    if (qa.opinion.trim() === '') { this.toast(QA_COPY.missingOpinion); return; }
-    this.update({ qa: null });
+    const opinion = qa.opinion.trim() || script.defaultOpinion;
     const rejected = script.options.find((option) => option.label === qa.option)?.value === 'reject';
+    // 问答卡留在对话里，只是不再跟随草稿（原型 resetQA 后按脚本默认结论与默认意见重绘）。
+    this.update({
+      qa: null,
+      messages: this.stateValue.messages.map((message: Message): Message => (
+        message.kind === 'block' && message.block.kind === 'qstep' && message.block.live ? { ...message, block: { ...message.block, live: false } } : message
+      )),
+    });
     this.flow = actOnNode(this.flow, qa.nodeId, rejected ? 'reject' : 'next');
     if (qa.nodeId === 'A1') this.approval = { state: rejected ? 'reject' : 'pass', time: nowReceiptTime() };
     if (!rejected) {
+      this.push({ id: this.nextId('m'), role: 'me', kind: 'text', text: `${qa.option}｜${opinion}` });
       this.push({ id: this.nextId('m'), role: 'ai', kind: 'block', wide: false, block: { kind: 'waiting' } });
       this.push({ id: this.nextId('m'), role: 'ai', kind: 'block', wide: false, block: { kind: 'answered', text: QA_COPY.answered(node.name) } });
     }

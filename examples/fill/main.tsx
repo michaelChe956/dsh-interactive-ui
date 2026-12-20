@@ -13,7 +13,7 @@ import type { SurfaceSnapshot } from '@iui/protocol';
 import '@iui/react/theme.css';
 import './shell.css';
 import './theme.css';
-import { FLOW_NODES, QA_COPY, flowActionCopy, flowPercent, qaScriptOf, type NodeStatus } from './data/approval.js';
+import { FLOW_NODES, QA_COPY, flowActionCopy, flowPercent, qaScriptOf, verdictCardState, type NodeStatus } from './data/approval.js';
 import { CAPABILITY_GROUPS, FILL_SKILL_ID, capabilityName, type Capability } from './data/capabilities.js';
 import type { ReceiptState } from './data/copy.js';
 import { DraftController } from './controller.js';
@@ -141,28 +141,37 @@ function BlockView({ block, demo }: { block: Block; demo: FillDemo }): ReactElem
     }
     case 'qstep': {
       const script = qaScriptOf(block.nodeId);
-      if (script === undefined || qa === null) return null;
+      if (script === undefined) return null;
+      // 进行中的卡片跟随草稿；已确认的卡片按原型留在对话里，照脚本默认值显示，点击不再改动任何状态。
+      const draft = block.live ? qa : null;
+      const card = verdictCardState(script, draft);
       return (
         <div className="qstep">
           <div className="qs-h"><div className="qs-n">2</div><div className="qs-q">{script.question}</div></div>
           <div className="qs-b">
             <div className="q-vd-t">{QA_COPY.verdictTitle}</div>
             <div className="q-opt-row">
-              {script.options.map((option) => (
+              {card.options.map((option) => (
                 <button
                   key={option.label}
                   type="button"
-                  className={`q-opt${option.value === 'reject' ? ' rej' : ''}${qa.option === option.label ? ' sel' : ''}`}
-                  onClick={() => demo.chooseOption(option.label)}
+                  className={`q-opt${option.rejected ? ' rej' : ''}${option.selected ? ' sel' : ''}`}
+                  onClick={draft === null ? undefined : () => demo.chooseOption(option.label)}
                 >
                   {option.label}
                 </button>
               ))}
             </div>
             <div className="q-vd-t" style={{ marginTop: 10 }}>{QA_COPY.opinionTitle} <i style={{ color: 'var(--red)', fontStyle: 'normal' }}>*</i></div>
-            <textarea className="q-input" placeholder={QA_COPY.opinionPlaceholder} value={qa.opinion} onChange={(event) => demo.setOpinion(event.target.value)} />
+            <textarea
+              className="q-input"
+              placeholder={QA_COPY.opinionPlaceholder}
+              value={card.opinion}
+              readOnly={draft === null}
+              onChange={(event) => demo.setOpinion(event.target.value)}
+            />
             {script.note === undefined ? null : <div className="q-person-info">{script.note}</div>}
-            <div className="q-commit"><span className="tip">{QA_COPY.commitTip}</span><button type="button" className="q-btn pri" onClick={() => demo.confirmVerdict()}>{QA_COPY.commit}</button></div>
+            <div className="q-commit"><span className="tip">{card.tip}</span><button type="button" className="q-btn pri" onClick={draft === null ? undefined : () => demo.confirmVerdict()}>{card.commit}</button></div>
           </div>
         </div>
       );
