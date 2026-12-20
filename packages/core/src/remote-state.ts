@@ -50,6 +50,17 @@ export class ReceiptLedger {
     return this.entries.get(operationId)?.statusVersion;
   }
 
+  /** 全部回执里的最高状态版本：卡片状态版本的水位。 */
+  maxStatusVersion(): number {
+    let max = 0;
+    for (const receipt of this.entries.values()) {
+      if (receipt.statusVersion > max) {
+        max = receipt.statusVersion;
+      }
+    }
+    return max;
+  }
+
   /** 公开投影：稳定顺序、无重复。 */
   project(): Receipt[] {
     return [...this.entries.values()].map((receipt) => deepClone(receipt));

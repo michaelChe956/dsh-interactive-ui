@@ -207,6 +207,12 @@ export class SurfaceController {
   private validation: ValidationState | null = null;
   private validationGeneration = 0;
   private knownRevision: number;
+  /**
+   * 卡片状态版本：卡片状态由操作回执推进，版本取该回执的状态版本。
+   *
+   * 与操作回执各自独立：卡片版本不变时，工具动作仍会改变卡片状态（提交中、已提交、部分生效）。
+   */
+  private cardStatusVersion = 0;
   /** 回源流程：同一时刻只有一条，异步期间只抬高目标水位。 */
   private loadFlow: LoadFlow | null = null;
   private loadTarget = 0;
@@ -251,6 +257,7 @@ export class SurfaceController {
     this.validation = snapshot.validation ?? null;
     this.validationGeneration = 0;
     this.receipts.mergeAll(snapshot.receipts);
+    this.cardStatusVersion = this.receipts.maxStatusVersion();
     this.surfaceId = snapshot.surfaceId;
     this.unsubscribe = port.subscribe((event) => {
       this.onHostEvent(event);
@@ -714,6 +721,7 @@ export class SurfaceController {
     if (snapshot.revision === this.savedSnapshot.revision) {
       this.mergeReceipts(snapshot.receipts);
       this.adoptValidation(snapshot, expectedGeneration);
+      this.adoptCardStatus(snapshot);
       this.emit();
       return;
     }
@@ -854,6 +862,7 @@ export class SurfaceController {
     if (!this.receipts.merge(receipt)) {
       return;
     }
+    this.syncCardStatus();
     this.emit();
   }
 
@@ -1395,6 +1404,7 @@ export class SurfaceController {
     this.protectedBase = [...(snapshot.protected ?? [])];
     this.knownRevision = Math.max(this.knownRevision, snapshot.revision);
     this.mergeReceipts(snapshot.receipts);
+    this.cardStatusVersion = Math.max(this.cardStatusVersion, this.receipts.maxStatusVersion());
     this.invalidateCache();
     this.adoptValidation(snapshot);
   }
@@ -1436,6 +1446,36 @@ export class SurfaceController {
   /** 合并回执：同一操作取状态版本较大者。 */
   private mergeReceipts(receipts: readonly Receipt[] | undefined): void {
     this.receipts.mergeAll(receipts);
+  }
+
+  /**
+   * 采纳同版本的卡片状态变化。
+   *
+   * 工具动作会改变卡片状态（提交中、已提交、部分生效）但不推进卡片版本：
+   * 回执的状态版本更大才采纳，迟到的旧状态版本不回退已采纳的状态。
+   */
+  private adoptCardStatus(snapshot: SurfaceSnapshot): void {
+    if (snapshot.status === this.savedSnapshot.status) {
+      return;
+    }
+    const version = this.receipts.maxStatusVersion();
+    if (version <= this.cardStatusVersion) {
+      return;
+    }
+    this.cardStatusVersion = version;
+    this.savedSnapshot = { ...this.savedSnapshot, status: snapshot.status };
+  }
+
+  /**
+   * 回执推进后卡片状态可能已变：回源一次取最新的卡片状态。
+   *
+   * 卡片版本没变时事件不会触发回源，只能靠回执自己带动的这一次读取。
+   */
+  private syncCardStatus(): void {
+    if (this.receipts.maxStatusVersion() <= this.cardStatusVersion) {
+      return;
+    }
+    this.requestReload(this.knownRevision);
   }
 
   /** 宿主事件：只是通知，不改数据。 */
@@ -1555,6 +1595,7 @@ export class SurfaceController {
         return;
       }
       this.receipts.merge(receipt);
+      this.syncCardStatus();
       this.emit();
     } catch (cause) {
       const issue = toIUIError(cause);

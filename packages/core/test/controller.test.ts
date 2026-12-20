@@ -891,6 +891,61 @@ describe('草稿控制器', () => {
     expect(controller.pending.length).toBe(2);
   });
 
+  it('4-远端：同版本、不同状态版本时采纳新的卡片状态', () => {
+    const { controller } = setup();
+
+    controller.applyRemote(snapshotWith({
+      revision: 7,
+      status: 'submitted',
+      receipts: [
+        { operationId: 'op_1', actionId: 'analyze', status: 'succeeded', statusVersion: 2, revision: 7 },
+      ],
+    }));
+
+    // 工具动作改变了卡片状态但没有推进卡片版本：状态版本更大才采纳
+    expect(controller.snapshot.status).toBe('submitted');
+    expect(controller.snapshot.revision).toBe(7);
+  });
+
+  it('4-远端：迟到的旧状态版本不回退已采纳的卡片状态', () => {
+    const { controller } = setup();
+
+    controller.applyRemote(snapshotWith({
+      revision: 7,
+      status: 'submitted',
+      receipts: [
+        { operationId: 'op_1', actionId: 'analyze', status: 'succeeded', statusVersion: 2, revision: 7 },
+      ],
+    }));
+    controller.applyRemote(snapshotWith({
+      revision: 7,
+      status: 'submitting',
+      receipts: [
+        { operationId: 'op_1', actionId: 'analyze', status: 'pending', statusVersion: 1, revision: 7 },
+      ],
+    }));
+
+    expect(controller.snapshot.status).toBe('submitted');
+  });
+
+  it('4-远端：终态回执带动回源，卡片状态跟着工具结果走', async () => {
+    const { controller, host } = setup();
+    host.snapshot = snapshotWith({ revision: 7, status: 'submitted' });
+    host.nextReceipt = () => ({
+      operationId: 'op_1',
+      actionId: 'analyze',
+      status: 'succeeded',
+      statusVersion: 2,
+      revision: 7,
+    });
+
+    host.emit({ type: 'ui_operation', surfaceId: 'sf_1', revision: 7, operationId: 'op_1', statusVersion: 2 });
+    await drain();
+
+    expect(host.loadCalls.length).toBeGreaterThan(0);
+    expect(controller.snapshot.status).toBe('submitted');
+  });
+
   it('4-远端：版本更小的快照丢弃，同版本只合并回执与预检', async () => {
     const { controller, host } = setup();
     controller.applyRemote(snapshotWith({ revision: 6, data: { ...initialData(), note: '旧值' } }));
