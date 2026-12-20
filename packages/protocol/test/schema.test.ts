@@ -1662,6 +1662,18 @@ describe('错误码与 Studio 映射', () => {
       inverse: { status: 500, code: 'surface_expired', failureKind: 'conflict' },
     },
     {
+      studioCode: 'ui_readonly',
+      http: 500,
+      logical: 'SURFACE_READONLY',
+      inverse: { status: 500, code: 'ui_readonly', failureKind: 'conflict' },
+    },
+    {
+      studioCode: 'operation_pending',
+      http: 500,
+      logical: 'OPERATION_PENDING',
+      inverse: { status: 500, code: 'operation_pending', failureKind: 'conflict' },
+    },
+    {
       studioCode: 'revision_conflict',
       http: 500,
       logical: 'REVISION_CONFLICT',
@@ -1738,6 +1750,11 @@ describe('错误码与 Studio 映射', () => {
     expect(fromStudioError(200, 'invalid_field')).toBe('HOST_UNAVAILABLE');
     expect(fromStudioError(500, 'toString')).toBe('HOST_UNAVAILABLE');
     expect(fromStudioError(500, 'constructor')).toBe('HOST_UNAVAILABLE');
+  });
+
+  it('停写与待办是终止类且不可重试', () => {
+    expect(IUI_ERRORS.SURFACE_READONLY).toMatchObject({ retryable: false, terminal: true });
+    expect(IUI_ERRORS.OPERATION_PENDING).toMatchObject({ retryable: false, terminal: true });
   });
 
   it('逻辑码逆向映射回 Studio 错误码', () => {

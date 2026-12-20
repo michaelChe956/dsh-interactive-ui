@@ -35,6 +35,16 @@
       "terminal": true,
       "description": "卡片已关闭或到期"
     },
+    "SURFACE_READONLY": {
+      "retryable": false,
+      "terminal": true,
+      "description": "卡片当前停写，只可查看"
+    },
+    "OPERATION_PENDING": {
+      "retryable": false,
+      "terminal": true,
+      "description": "同一卡片已有待办操作，未收敛前不再受理第二个动作"
+    },
     "REVISION_CONFLICT": {
       "retryable": true,
       "terminal": false,

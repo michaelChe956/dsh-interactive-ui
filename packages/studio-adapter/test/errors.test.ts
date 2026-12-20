@@ -98,6 +98,18 @@ describe('P08-A1 Studio 失败包络到 IUI 逻辑码', () => {
     expect(isTerminalFailure(expired)).toBe(true);
   });
 
+  it('停写与待办映射为终止类逻辑码：不可重试，卡片转只读', () => {
+    const readonly = parseFailure(failureBody('ui_readonly', { failure_kind: 'conflict' }));
+    const pending = parseFailure(failureBody('operation_pending', { failure_kind: 'conflict' }));
+
+    expect(toIUIError(readonly).code).toBe('SURFACE_READONLY');
+    expect(toIUIError(pending).code).toBe('OPERATION_PENDING');
+    expect(isTerminalFailure(readonly)).toBe(true);
+    expect(isTerminalFailure(pending)).toBe(true);
+    // 服务端消息原样透出，显示文案由宿主决定
+    expect(toIUIError(readonly).message).toBe('业务失败');
+  });
+
   it('校验阻断与非法字段保留问题列表与路径', () => {
     const blocked = parseFailure(
       failureBody('validation_blocked', {

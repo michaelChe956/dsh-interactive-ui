@@ -54,6 +54,18 @@ describe('P08-A3 会话 SSE 帧到 HostEvent 的适配', () => {
     expect(operations[1]?.statusVersion).toBe(2);
   });
 
+  it('不同卡片的同一操作编号各自投递：去重键含卡片标识', () => {
+    const adapter = createStudioEventAdapter();
+    const seen: HostEvent[] = [];
+    adapter.subscribeAll((event) => seen.push(event));
+
+    adapter.onFrame('ui_operation', { surface_id: 'sf_1', operation_id: 'op_1', status_version: 1 });
+    adapter.onFrame('ui_operation', { surface_id: 'sf_2', operation_id: 'op_1', status_version: 1 });
+
+    expect(seen).toHaveLength(2);
+    expect(seen.map((event) => event.surfaceId)).toEqual(['sf_1', 'sf_2']);
+  });
+
   it('乱序到达的旧版本事件被忽略', () => {
     const adapter = createStudioEventAdapter();
     const seen: HostEvent[] = [];

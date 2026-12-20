@@ -45,6 +45,8 @@ interface SurfaceState {
   revision: number;
   /** 是否已收到关闭通知。 */
   closed: boolean;
+  /** 是否已终止：卡片转只读后不再接收任何帧。 */
+  terminated: boolean;
   /** 锚点序号。 */
   anchorSeq?: number;
   /** 单卡订阅者。 */
@@ -98,6 +100,7 @@ export function createStudioEventAdapter(
       surfaceId,
       revision: 0,
       closed: false,
+      terminated: false,
       listeners: new Set(),
       resynced: false,
     };
@@ -118,13 +121,19 @@ export function createStudioEventAdapter(
     }
   }
 
-  /** 操作去重：同一操作编号只接受更大的状态版本。 */
-  function acceptOperation(operationId: string, statusVersion: number): boolean {
-    const seen = operations.get(operationId);
+  /**
+   * 操作去重：同一张卡片的同一操作编号只接受更大的状态版本。
+   *
+   * 去重键含卡片标识，与服务端的主键 `(tenant_id, surface_id, operation_id)` 一致：
+   * 不同卡片的同编号操作互不覆盖。
+   */
+  function acceptOperation(surfaceId: string, operationId: string, statusVersion: number): boolean {
+    const key = `${surfaceId}\n${operationId}`;
+    const seen = operations.get(key);
     if (seen !== undefined && statusVersion <= seen) {
       return false;
     }
-    operations.set(operationId, statusVersion);
+    operations.set(key, statusVersion);
     return true;
   }
 
@@ -134,6 +143,11 @@ export function createStudioEventAdapter(
     if (surfaceId === undefined) {
       return;
     }
+    const state = ensure(surfaceId);
+    if (state.terminated) {
+      // 卡片已转只读：后续帧一律不再投递。
+      return;
+    }
 
     if (event === 'ui_operation') {
       const operationId = readString(payload, 'operation_id', 'operationId');
@@ -141,7 +155,7 @@ export function createStudioEventAdapter(
         return;
       }
       const statusVersion = readNumber(payload, 'status_version', 'statusVersion') ?? 0;
-      if (!acceptOperation(operationId, statusVersion)) {
+      if (!acceptOperation(surfaceId, operationId, statusVersion)) {
         return;
       }
       const revision = readNumber(payload, 'revision') ?? 0;
@@ -154,7 +168,6 @@ export function createStudioEventAdapter(
     }
 
     const revision = readNumber(payload, 'revision');
-    const state = ensure(surfaceId);
     const anchorSeq = readNumber(payload, 'anchor_seq', 'anchorSeq');
     if (anchorSeq !== undefined && state.anchorSeq === undefined) {
       state.anchorSeq = anchorSeq;
@@ -238,7 +251,7 @@ export function createStudioEventAdapter(
           continue;
         }
         const statusVersion = readNumber(body, 'status_version', 'statusVersion') ?? 0;
-        if (!acceptOperation(operationId, statusVersion)) {
+        if (!acceptOperation(surfaceId, operationId, statusVersion)) {
           continue;
         }
         dispatch(surfaceId, {
@@ -258,11 +271,9 @@ export function createStudioEventAdapter(
   }
 
   function terminate(surfaceId: string): void {
-    const state = surfaces.get(surfaceId);
-    if (state === undefined) {
-      return;
-    }
+    const state = ensure(surfaceId);
     state.closed = true;
+    state.terminated = true;
     state.listeners.clear();
   }
 

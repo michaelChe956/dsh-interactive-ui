@@ -13,6 +13,8 @@ export type IUIErrorCode =
   | 'VALIDATION_BLOCKED'
   | 'ACCESS_DENIED'
   | 'SURFACE_EXPIRED'
+  | 'SURFACE_READONLY'
+  | 'OPERATION_PENDING'
   | 'REVISION_CONFLICT'
   | 'CONFIRMATION_STALE'
   | 'OUTCOME_UNKNOWN'
@@ -83,6 +85,16 @@ export const IUI_ERRORS: Record<IUIErrorCode, { retryable: boolean; terminal: bo
     retryable: false,
     terminal: true,
     description: '卡片已关闭或到期',
+  },
+  SURFACE_READONLY: {
+    retryable: false,
+    terminal: true,
+    description: '卡片当前停写，只可查看',
+  },
+  OPERATION_PENDING: {
+    retryable: false,
+    terminal: true,
+    description: '同一卡片已有待办操作，未收敛前不再受理第二个动作',
   },
   REVISION_CONFLICT: {
     retryable: true,
@@ -195,6 +207,8 @@ const STUDIO_CODE_MAP: Record<string, IUIErrorCode> = {
   conversation_archived: 'SURFACE_EXPIRED',
   surface_closed: 'SURFACE_EXPIRED',
   surface_expired: 'SURFACE_EXPIRED',
+  ui_readonly: 'SURFACE_READONLY',
+  operation_pending: 'OPERATION_PENDING',
   revision_conflict: 'REVISION_CONFLICT',
   idempotency_conflict: 'DUPLICATE_CONFLICT',
   confirmation_stale: 'CONFIRMATION_STALE',
@@ -216,6 +230,8 @@ const LOGIC_TO_STUDIO: Record<IUIErrorCode, { status: number; code: string; fail
   VALIDATION_BLOCKED: { status: 500, code: 'validation_blocked', failureKind: 'validation' },
   ACCESS_DENIED: { status: 403, code: 'access_denied', failureKind: 'permission' },
   SURFACE_EXPIRED: { status: 500, code: 'surface_expired', failureKind: 'conflict' },
+  SURFACE_READONLY: { status: 500, code: 'ui_readonly', failureKind: 'conflict' },
+  OPERATION_PENDING: { status: 500, code: 'operation_pending', failureKind: 'conflict' },
   REVISION_CONFLICT: { status: 500, code: 'revision_conflict', failureKind: 'conflict' },
   CONFIRMATION_STALE: { status: 500, code: 'confirmation_stale', failureKind: 'conflict' },
   OUTCOME_UNKNOWN: { status: 500, code: 'outcome_unknown', failureKind: 'conflict' },
