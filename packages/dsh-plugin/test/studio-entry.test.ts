@@ -4,7 +4,8 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
@@ -82,6 +83,39 @@ function ackLine(fields: Partial<AckFrame> & { requestId: string }): string {
   return `${JSON.stringify(ack)}\n`;
 }
 
+/**
+ * 受管入口的固定描述符：读端用命名管道（宿主一直开着，读端不会读到结尾），
+ * 写端用临时文件，宿主事后读文件就能看到插件写出的帧。
+ */
+interface ManagedDescriptors {
+  readFd: number;
+  writeFd: number;
+  hostWrite: number;
+  dispose(): void;
+}
+
+function managedDescriptors(): ManagedDescriptors {
+  const dir = mkdtempSync(join(tmpdir(), 'iui-entry-'));
+  const fifo = join(dir, 'channel');
+  const frames = join(dir, 'frames.jsonl');
+  execFileSync('mkfifo', [fifo]);
+  // 命名管道的打开要两两 rendezvous：先开一个非阻塞只读端，另一端才能阻塞打开
+  const spare = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+  const hostWrite = openSync(fifo, constants.O_WRONLY);
+  const readFd = openSync(fifo, constants.O_RDONLY);
+  closeSync(spare);
+  const writeFd = openSync(frames, 'a');
+  return {
+    readFd,
+    writeFd,
+    hostWrite,
+    dispose() {
+      closeSync(hostWrite);
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
 async function caught(action: () => Promise<unknown>): Promise<unknown> {
   try {
     await action();
@@ -122,12 +156,25 @@ describe('bridgeSink', () => {
       ['ui_close', 'close'],
     ] as const) {
       // 请求号在同一通道内只能用一次：每次调用各有自己的调用号
-      const sending = sink.accept({ tool, args: { surfaceId: 'sf_9' } }, { ...CONTEXT, toolName: tool, callId: `call_${command}` });
+      const sending = sink.accept(
+        { tool, args: { surfaceId: 'sf_9' } },
+        { ...CONTEXT, toolName: tool, callId: `call_${command}`, rootCallId: `call_${command}` },
+      );
       const frame = JSON.parse(await p.host.next()) as RequestFrame;
       expect(frame.command).toBe(command);
       p.toPlugin.write(ackLine({ requestId: frame.requestId, surfaceId: 'sf_9', revision: 3 }));
       expect(await sending).toMatchObject({ surfaceId: 'sf_9', revision: 3 });
     }
+    channel.close();
+  });
+
+  it('代理会话的调用被根调用门禁挡住，通道上不会出现帧', async () => {
+    const p = pipes();
+    const channel = new StudioChannel({ read: p.toPlugin, write: p.toHost, generation: GENERATION });
+    const sink = bridgeSink(channel);
+    const rejected = await caught(() => sink.accept({ tool: 'ui_present', args: {} }, { ...CONTEXT, sessionIsSubagent: true }));
+    expect(rejected).toBeInstanceOf(CommandRejectedError);
+    expect(rejected).toMatchObject({ code: 'ROOT_CALL_REQUIRED' });
     channel.close();
   });
 
@@ -182,6 +229,23 @@ describe('Studio 入口', () => {
     };
   }
 
+  it('受管入口从固定描述符握手：读到首帧之后才登记工具', async () => {
+    const fds = managedDescriptors();
+    const h = context();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    try {
+      apply(h.ctx as never, { descriptors: { readFd: fds.readFd, writeFd: fds.writeFd } });
+      setImmediate(resolve);
+      await promise;
+      expect(h.tools).toEqual([]);
+      writeSync(fds.hostWrite, INIT);
+      await vi.waitFor(() => expect(h.tools.map((tool) => tool.name).sort()).toEqual(['ui_close', 'ui_present', 'ui_update']));
+      h.release();
+    } finally {
+      fds.dispose();
+    }
+  });
+
   it('握手绑定代次后才登记三个工具；释放时注销工具并关闭通道', async () => {
     const p = pipes();
     const h = context();
@@ -217,7 +281,13 @@ describe('Studio 入口打包产物', () => {
     const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
     const artifact = join(pkgRoot, 'dist', 'studio-entry.mjs');
     const manifestFile = join(pkgRoot, 'dist', 'studio-entry.manifest.json');
-    if (!existsSync(artifact) || !existsSync(manifestFile)) {
+    // 源码比产物新时重新打包：产物是入参，不能拿旧的当新的
+    const source = join(pkgRoot, 'src', 'studio-entry.ts');
+    const stale =
+      !existsSync(artifact) ||
+      !existsSync(manifestFile) ||
+      statSync(source).mtimeMs > statSync(artifact).mtimeMs;
+    if (stale) {
       execFileSync(process.execPath, [join(pkgRoot, 'scripts', 'build-studio.mjs')], { cwd: pkgRoot, stdio: 'pipe' });
     }
     const bytes = readFileSync(artifact);
@@ -229,7 +299,7 @@ describe('Studio 入口打包产物', () => {
     // 产物在这次测试里才生成，路径运行期才确定，无法静态导入
     const imported = await import(pathToFileURL(artifact).href);
     expect(Object.keys(imported).sort()).toEqual(['apply', 'bridgeSink', 'inject', 'name']);
-    expect(imported.name).toBe('interactive-ui-studio');
+    expect(imported.name).toBe('harness-interactive-ui');
     expect(imported.inject).toEqual(['tools']);
     expect(typeof imported.apply).toBe('function');
     expect(typeof imported.bridgeSink).toBe('function');
