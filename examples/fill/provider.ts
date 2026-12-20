@@ -95,11 +95,6 @@ export interface DemoState {
   readonly title: string;
   /** 每次对话需要滚到底部时加一，宿主据此模仿原型的 renderChatAll。 */
   readonly scrollTick: number;
-  /**
-   * 每张卡发生过还原（单项或全部）的次数。原型在还原后重建卡片 DOM；宿主据此给同一张卡的视图换 key，
-   * 清掉各控件自己记着的「本人改过」标记（@iui/react 把它保存在控件本地，只在本控件发起还原时清除）。
-   */
-  readonly resets: Readonly<Record<string, number>>;
   readonly flowPopup: boolean;
   readonly confirmResetAll: ResetAllConfirmation | null;
   /** 正在进行中的审批问答：选中的结论与处理意见。 */
@@ -296,7 +291,6 @@ export class FillDemo {
       skillMounted: false,
       title: WELCOME_TITLE,
       scrollTick: 0,
-      resets: {},
       flowPopup: false,
       confirmResetAll: null,
       qa: null,
@@ -563,9 +557,6 @@ export class FillDemo {
     }
     record.pill = this.presentation.editPill(record.pill, record.edited.size, cause);
     if (cause === 'reset-all') this.resetAllDone();
-    if (cause === 'reset-field' || cause === 'reset-all') {
-      this.update({ resets: { ...this.stateValue.resets, [surfaceId]: (this.stateValue.resets[surfaceId] ?? 0) + 1 } });
-    }
     return this.draftSnapshot(record, current.revision + 1, { fields }, this.nextValidationRevision(current, current.revision + 1));
   }
 
