@@ -202,16 +202,28 @@ function readAtPath(data: unknown, path: string): { found: boolean; value: unkno
 
 function writeAtPath(data: Record<string, unknown>, path: string, value: unknown): void {
   const segments = path.slice(1).split('/');
-  let current: Record<string, unknown> = data;
+  let current: Record<string, unknown> | unknown[] = data;
   for (let index = 0; index < segments.length - 1; index += 1) {
     const segment = segments[index] as string;
-    const next = current[segment];
-    if (typeof next !== 'object' || next === null || Array.isArray(next)) {
-      current[segment] = {};
+    const next = Array.isArray(current) ? current[Number(segment)] : current[segment];
+    if (typeof next !== 'object' || next === null) {
+      const replacement: Record<string, unknown> = {};
+      if (Array.isArray(current)) {
+        current[Number(segment)] = replacement;
+      } else {
+        current[segment] = replacement;
+      }
+      current = replacement;
+      continue;
     }
-    current = current[segment] as Record<string, unknown>;
+    current = next as Record<string, unknown> | unknown[];
   }
-  current[segments[segments.length - 1] as string] = value;
+  const last = segments[segments.length - 1] as string;
+  if (Array.isArray(current)) {
+    current[Number(last)] = value;
+  } else {
+    current[last] = value;
+  }
 }
 
 /** 视图里已声明的绑定路径；向量中的快照不含表单字段。 */
@@ -1786,6 +1798,8 @@ describe('跨语言一致性向量', () => {
         snapshot: string;
         initial?: string;
         changes: string;
+        /** 发起方：人工或 AI；路径必须在对应一方的可写清单内，被拒的原因只能是取值。 */
+        actor?: 'user' | 'ai';
         expected:
           | { ok: true; next: string; touched: string[] }
           | { ok: false; code: IUIErrorCode; path?: string };
@@ -1796,22 +1810,39 @@ describe('跨语言一致性向量', () => {
       const snapshotRaw = expectOk(parseStrictJSON(testCase.snapshot));
       const snapshot = expectOk(validateSnapshot(snapshotRaw, CAPS));
       const changesRaw = expectOk(parseStrictJSON(testCase.changes));
-      const result = validateChanges(changesRaw, snapshot);
+      const initial =
+        testCase.initial === undefined
+          ? snapshot.data
+          : (expectOk(parseStrictJSON(testCase.initial)) as Record<string, unknown>);
+      // 与控制器的批次准备同序：先按变更顺序整批校验，再复验应用后的候选快照。
+      const outcome = ((): Result<{ next: string; touched: string[] }> => {
+        const result = validateChanges(changesRaw, snapshot);
+        if (!result.ok) {
+          return result;
+        }
+        if (testCase.actor !== undefined) {
+          const writable =
+            testCase.actor === 'ai' ? aiWritablePaths(snapshot.view) : userWritablePaths(snapshot.view);
+          for (const change of result.value) {
+            if (change.op !== 'resetAll') {
+              expect(writable, `${testCase.name}（${testCase.actor} 可写）`).toContain(change.path);
+            }
+          }
+        }
+        const applied = applyChanges(snapshot, initial, result.value);
+        const candidateData = expectOk(parseStrictJSON(applied.next));
+        const checked = validateSnapshot({ ...snapshot, data: candidateData }, CAPS);
+        return checked.ok ? { ok: true, value: applied } : checked;
+      })();
       if (!testCase.expected.ok) {
-        const error = expectErr(result);
+        const error = expectErr(outcome);
         expect(error.code, testCase.name).toBe(testCase.expected.code);
         if (testCase.expected.path !== undefined) {
           expect(error.path, testCase.name).toBe(testCase.expected.path);
         }
         continue;
       }
-      expect(result.ok, testCase.name).toBe(true);
-      if (!result.ok) continue;
-      const initial =
-        testCase.initial === undefined
-          ? snapshot.data
-          : (expectOk(parseStrictJSON(testCase.initial)) as Record<string, unknown>);
-      const applied = applyChanges(snapshot, initial, result.value);
+      const applied = expectOk(outcome);
       expect(applied.next, testCase.name).toBe(testCase.expected.next);
       expect(applied.touched, testCase.name).toEqual(testCase.expected.touched);
     }
@@ -5848,5 +5879,413 @@ describe('A05 归一化后的快照仍满足原预算', () => {
     );
     expect(error.data?.limit).toBe('expandedBytes');
     expect(error.safeSummary).toBeUndefined();
+  });
+});
+
+describe('三种格式的值校验', () => {
+  /** 三种格式加一个普通文本字段；嵌套行用来覆盖整数组替换与行叶子。 */
+  const FORMAT_SCHEMA: Record<string, unknown> = {
+    type: 'object',
+    properties: {
+      amount: { type: 'string', format: 'decimal' },
+      day: { type: 'string', format: 'date' },
+      at: { type: 'string', format: 'date-time' },
+      note: { type: 'string' },
+      rows: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            amount: { type: 'string', format: 'decimal' },
+            items: {
+              type: 'array',
+              items: { type: 'object', properties: { amount: { type: 'string', format: 'decimal' } } },
+            },
+          },
+        },
+      },
+    },
+  };
+  const FORMAT_FORM = {
+    amount: '1.00',
+    day: '2026-12-20',
+    at: '2026-12-20T09:30:00+08:00',
+    note: '备注',
+    rows: [{ amount: '2.00', items: [{ amount: '3.00' }] }, { amount: '4.00', items: [{ amount: '5.00' }] }],
+  };
+
+  function formatView(schema: Record<string, unknown> = FORMAT_SCHEMA): Record<string, unknown> {
+    return {
+      modes: ['inline'],
+      root: 'main',
+      components: [
+        { id: 'main', type: 'Stack', children: ['form'] },
+        { id: 'form', type: 'Form', bind: '/form', writable: 'both', schema },
+      ],
+      actions: [],
+    };
+  }
+
+  function formatSnapshot(form: Record<string, unknown> = FORMAT_FORM): Record<string, unknown> {
+    return snapshotWith({ view: formatView(), data: { form }, actions: [] });
+  }
+
+  function formatIntent(
+    form: Record<string, unknown>,
+    schema: Record<string, unknown> = FORMAT_SCHEMA,
+  ): Record<string, unknown> {
+    return {
+      kind: 'present',
+      title: '格式校验',
+      summary: '校验三种格式的取值。',
+      view: formatView(schema),
+      data: { form },
+    };
+  }
+
+  /** 表单不带自有 Schema：签发时继承来源 Schema，投影后才看得到格式声明。 */
+  function formatsTemplate(): TemplateDefinition {
+    return {
+      id: 'formats',
+      version: 1,
+      components: [
+        { id: 'root', type: 'Stack', children: ['form', 'commit'] },
+        { id: 'form', type: 'Form', bind: '/form' },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+      actions: [{ id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true }],
+      schema: FORMAT_SCHEMA,
+      uiSchema: {},
+    };
+  }
+
+  function issueFormats(
+    registry: SourceRegistry,
+    form: Record<string, unknown>,
+    schema: Record<string, unknown> = FORMAT_SCHEMA,
+  ) {
+    return issueSourceRef(registry, {
+      scope: SCOPE,
+      template: 'formats@1',
+      sourceVersion: 'v1',
+      schema,
+      uiSchema: {},
+      initial: { form },
+      fieldMeta: [],
+      issues: [],
+      actions: [{ id: 'commit', kind: 'tool' }],
+      actionDescriptors: formatsTemplate().actions,
+      now: new Date('2026-12-20T08:00:00.000Z'),
+    });
+  }
+
+  /** 还原后的候选快照：与控制器同序，应用变更后交给快照入口复验。 */
+  function candidateAfter(
+    snapshot: SurfaceSnapshot,
+    changes: Change[],
+    initial: Record<string, unknown>,
+  ): Result<SurfaceSnapshot> {
+    const applied = applyChanges(snapshot, initial, changes);
+    const candidateData = expectOk(parseStrictJSON(applied.next));
+    return validateSnapshot({ ...snapshot, data: candidateData }, CAPS);
+  }
+
+  it('三种格式要求 type 为 string，声明错误指向对应的 format，发布 Schema 同判', () => {
+    const cases: { name: string; node: Record<string, unknown>; accepted: boolean }[] = [
+      { name: 'string 配 decimal', node: { type: 'string', format: 'decimal' }, accepted: true },
+      { name: 'string 配 date', node: { type: 'string', format: 'date' }, accepted: true },
+      { name: 'string 配 date-time', node: { type: 'string', format: 'date-time' }, accepted: true },
+      { name: '缺 type', node: { format: 'decimal' }, accepted: false },
+      { name: 'number 配 decimal', node: { type: 'number', format: 'decimal' }, accepted: false },
+      { name: 'integer 配 decimal', node: { type: 'integer', format: 'decimal' }, accepted: false },
+      { name: '未知格式 email', node: { type: 'string', format: 'email' }, accepted: false },
+      { name: '格式不是字符串', node: { type: 'string', format: 7 }, accepted: false },
+    ];
+    const registry = createSourceRegistry();
+    expect(registry.register(formatsTemplate()).ok).toBe(true);
+    const validate = new Ajv2020({ strict: false, allErrors: true }).compile(readSchema());
+    for (const testCase of cases) {
+      const schema = { type: 'object', properties: { amount: testCase.node } };
+      const raw = snapshotWith({ view: formatView(schema), data: { form: {} }, actions: [] });
+      const intent = formatIntent({}, schema);
+      const results: [string, Result<unknown>][] = [
+        ['宿主快照', validateSnapshot(raw, CAPS)],
+        ['模型内联', validateIntent(intent, CAPS)],
+        ['模板登记', createSourceRegistry().register({ ...formatsTemplate(), schema })],
+        ['来源签发', issueFormats(registry, {}, schema)],
+      ];
+      for (const [entry, result] of results) {
+        expect(result.ok, `${testCase.name}（${entry}）`).toBe(testCase.accepted);
+        if (result.ok || testCase.accepted) continue;
+        expect(result.error.code, `${testCase.name}（${entry}）`).toBe('INVALID_FIELD');
+        expect(result.error.path, `${testCase.name}（${entry}）`).toMatch(/\/properties\/amount\/format$/);
+      }
+      expect(validate(raw), `${testCase.name}（发布 Schema 快照）`).toBe(testCase.accepted);
+      expect(validate(intent), `${testCase.name}（发布 Schema 内联）`).toBe(testCase.accepted);
+    }
+  });
+
+  it('内联创建把非法取值整份拒绝，错误指向数据根下的实际叶子并取首错', () => {
+    expect(
+      validateIntent(
+        formatIntent({
+          amount: '-12.30',
+          day: '2000-02-29',
+          at: '2026-12-20T09:30:00.5+08:00',
+          note: ' 01 abc\n',
+        }),
+        CAPS,
+      ).ok,
+    ).toBe(true);
+    const abc = expectCode(validateIntent(formatIntent({ amount: 'abc' }), CAPS), 'INVALID_FIELD');
+    expect(abc.path).toBe('/form/amount');
+    expect(abc.message).toMatch(/^请输入十进制数/);
+    expect(abc.data?.format).toBe('decimal');
+    const nested = expectCode(
+      validateIntent(formatIntent({ rows: [{ amount: '1.00' }, { amount: 'x' }] }), CAPS),
+      'INVALID_FIELD',
+    );
+    expect(nested.path).toBe('/form/rows/1/amount');
+    // 首错按 Schema 声明顺序取第一处非法，与数据里的键顺序无关。
+    const first = expectCode(validateIntent(formatIntent({ at: 'bad', amount: 'abc' }), CAPS), 'INVALID_FIELD');
+    expect(first.path).toBe('/form/amount');
+  });
+
+  it('宿主快照按同一判定器拒绝非法取值，合法值原样保留', () => {
+    const snapshot = expectOk(validateSnapshot(formatSnapshot(), CAPS));
+    expect(snapshot.data).toEqual({ form: FORMAT_FORM });
+    const error = expectCode(validateSnapshot(formatSnapshot({ day: '1900-02-29' }), CAPS), 'INVALID_FIELD');
+    expect(error.path).toBe('/form/day');
+    expect(error.data?.format).toBe('date');
+    const number = expectCode(validateSnapshot(formatSnapshot({ amount: 12.5 }), CAPS), 'INVALID_FIELD');
+    expect(number.path).toBe('/form/amount');
+  });
+
+  it('来源签发按投影后的声明验初值，展开后的候选快照再复验', () => {
+    const registry = createSourceRegistry();
+    expect(registry.register(formatsTemplate()).ok).toBe(true);
+    const abc = expectCode(issueFormats(registry, { amount: 'abc' }), 'INVALID_FIELD');
+    expect(abc.path).toBe('/form/amount');
+    const nested = expectCode(issueFormats(registry, { rows: [{ amount: '1.' }] }), 'INVALID_FIELD');
+    expect(nested.path).toBe('/form/rows/0/amount');
+    const issued = expectOk(issueFormats(registry, { amount: '0', day: '2026-12-20', at: '2026-12-20T09:30:00Z' }));
+    const source = expectOk(
+      resolveSource(registry, { scope: SCOPE, now: new Date('2026-12-20T08:05:00.000Z') }, issued.ref),
+    );
+    const expanded = expand(source);
+    expect(
+      validateSnapshot(
+        {
+          protocol: 'iui/1.0',
+          catalog: 'base/1',
+          surfaceId: 'sf_7n2',
+          revision: 1,
+          status: 'open',
+          title: '格式校验',
+          summary: '校验三种格式的取值。',
+          view: expanded.view,
+          data: expanded.data,
+          actions: expanded.actions,
+        },
+        CAPS,
+      ).ok,
+    ).toBe(true);
+  });
+
+  it('变更检查人工与 AI 的 set：非法取值整批拒绝并按变更顺序报首错', () => {
+    const snapshot = expectOk(validateSnapshot(formatSnapshot(), CAPS));
+    expect(userWritablePaths(snapshot.view)).toContain('/form/amount');
+    expect(aiWritablePaths(snapshot.view)).toContain('/form/amount');
+    expect(expectOk(validateChanges([{ op: 'set', path: '/form/amount', value: '-12.30' }], snapshot)).length).toBe(1);
+    expect(validateChanges([{ op: 'set', path: '/form/amount', value: null }], snapshot).ok).toBe(true);
+    for (const value of ['abc', '', ' 1', '1\n', 12.5]) {
+      const error = expectCode(
+        validateChanges([{ op: 'set', path: '/form/amount', value }], snapshot),
+        'INVALID_FIELD',
+      );
+      expect(error.path, String(value)).toBe('/form/amount');
+    }
+    // 合法在前、非法在后的混批：整批拒绝，指向变更顺序上的第一处非法。
+    const mixed = expectCode(
+      validateChanges(
+        [
+          { op: 'set', path: '/form/note', value: ' 01 abc\n' },
+          { op: 'set', path: '/form/day', value: '2026-02-30' },
+          { op: 'set', path: '/form/at', value: '2026-12-20T09:30:00' },
+        ],
+        snapshot,
+      ),
+      'INVALID_FIELD',
+    );
+    expect(mixed.path).toBe('/form/day');
+    expect(validateChanges([{ op: 'set', path: '/form/note', value: '01 1,000 1e3' }], snapshot).ok).toBe(true);
+  });
+
+  it('整对象与整数组替换逐叶核对，嵌套行的错误指向实际行下标', () => {
+    const snapshot = expectOk(validateSnapshot(formatSnapshot(), CAPS));
+    const nested = expectCode(
+      validateChanges([{ op: 'set', path: '/form/rows/1/items/0/amount', value: '+1' }], snapshot),
+      'INVALID_FIELD',
+    );
+    expect(nested.path).toBe('/form/rows/1/items/0/amount');
+    expect(
+      validateChanges([{ op: 'set', path: '/form/rows/1/items/0/amount', value: '0.00' }], snapshot).ok,
+    ).toBe(true);
+    const wholeForm = expectCode(
+      validateChanges([{ op: 'set', path: '/form', value: { amount: '1.00', day: '2026-13-01' } }], snapshot),
+      'INVALID_FIELD',
+    );
+    expect(wholeForm.path).toBe('/form/day');
+    expect(
+      validateChanges(
+        [{ op: 'set', path: '/form', value: { amount: '0', at: '2026-12-20T09:30:00Z', day: '2000-02-29', rows: [] } }],
+        snapshot,
+      ).ok,
+    ).toBe(true);
+
+    // 绑定到数组本身的表单：整数组替换逐行核对。
+    const rowsView = {
+      modes: ['inline'],
+      root: 'main',
+      components: [
+        { id: 'main', type: 'Stack', children: ['rows'] },
+        {
+          id: 'rows',
+          type: 'Form',
+          bind: '/rows',
+          writable: 'both',
+          schema: {
+            type: 'array',
+            items: { type: 'object', properties: { amount: { type: 'string', format: 'decimal' } } },
+          },
+        },
+      ],
+      actions: [],
+    };
+    const rowsSnapshot = expectOk(
+      validateSnapshot(
+        snapshotWith({ view: rowsView, data: { rows: [{ amount: '1.00' }, { amount: '2.00' }] }, actions: [] }),
+        CAPS,
+      ),
+    );
+    const replaced = expectCode(
+      validateChanges([{ op: 'set', path: '/rows', value: [{ amount: '1.00' }, { amount: 'x' }] }], rowsSnapshot),
+      'INVALID_FIELD',
+    );
+    expect(replaced.path).toBe('/rows/1/amount');
+    expect(validateChanges([{ op: 'set', path: '/rows', value: [{ amount: '-0.5' }] }], rowsSnapshot).ok).toBe(true);
+    expect(validateChanges([{ op: 'set', path: '/rows', value: [] }], rowsSnapshot).ok).toBe(true);
+
+    // 空集合可以整体填入：填入的行同样逐叶核对。
+    const empty = expectOk(validateSnapshot(formatSnapshot({ rows: [] }), CAPS));
+    const filled = expectCode(
+      validateChanges([{ op: 'set', path: '/form/rows', value: [{ amount: '1.00' }, { amount: 'abc' }] }], empty),
+      'INVALID_FIELD',
+    );
+    expect(filled.path).toBe('/form/rows/1/amount');
+  });
+
+  it('还原后复验候选快照：初值非法时单字段与整卡还原都被拒绝', () => {
+    const snapshot = expectOk(validateSnapshot(formatSnapshot(), CAPS));
+    const reset = expectOk(validateChanges([{ op: 'reset', path: '/form/amount' }], snapshot));
+    const dirty = expectCode(candidateAfter(snapshot, reset, { form: { amount: 'abc' } }), 'INVALID_FIELD');
+    expect(dirty.path).toBe('/form/amount');
+    const resetAll = expectOk(validateChanges([{ op: 'resetAll' }], snapshot));
+    const all = expectCode(
+      candidateAfter(snapshot, resetAll, { form: { ...FORMAT_FORM, amount: 'abc' } }),
+      'INVALID_FIELD',
+    );
+    expect(all.path).toBe('/form/amount');
+    // 合法初值：还原后的候选快照通过，数据回到初值。
+    const clean = expectOk(candidateAfter(snapshot, reset, { form: { ...FORMAT_FORM, amount: '0' } }));
+    expect(canonicalize(clean.data)).toBe(canonicalize({ form: { ...FORMAT_FORM, amount: '0' } }));
+  });
+
+  it('日历与偏移规则：闰年、月天数、时区上下界', () => {
+    const rules = [
+      ['day', '2000-02-29', true],
+      ['day', '2400-02-29', true],
+      ['day', '1900-02-29', false],
+      ['day', '2100-02-29', false],
+      ['day', '2026-04-31', false],
+      ['day', '2026-2-01', false],
+      ['day', '0001-01-01', true],
+      ['day', '0000-01-01', false],
+      ['at', '2026-12-20T09:30:00.5+08:00', true],
+      ['at', '2026-12-20T09:30:00Z', true],
+      ['at', '2026-12-20T09:30:00-14:00', true],
+      ['at', '2026-12-20T09:30:00+14:00', true],
+      ['at', '2026-12-20T09:30:00+14:01', false],
+      ['at', '2026-12-20T09:30:00-00:00', false],
+      ['at', '2026-12-20T09:30:00+08:00\n', false],
+      ['at', '2026-12-20t09:30:00z', false],
+      ['at', '2026-12-20T09:30:60Z', false],
+      ['at', '2026-12-20T24:00:00Z', false],
+    ] as const;
+    for (const [field, value, ok] of rules) {
+      const accepted = validateSnapshot(formatSnapshot({ ...FORMAT_FORM, [field]: value }), CAPS).ok;
+      expect(accepted, `${field} ${JSON.stringify(value)}`).toBe(ok);
+    }
+  });
+
+  it('发布 Schema 的通用 dataValue 不套正则，取值只在运行时按绑定核对', () => {
+    const validate = new Ajv2020({ strict: false, allErrors: true }).compile(readSchema());
+    const raw = formatSnapshot({ amount: 'abc', note: ' 01\n' });
+    expect(validate(raw)).toBe(true);
+    expectCode(validateSnapshot(raw, CAPS), 'INVALID_FIELD');
+    const schema = readSchema() as {
+      $defs: { dataSchema: { properties: { format: { enum: string[]; description: string } } } };
+    };
+    const format = schema.$defs.dataSchema.properties.format;
+    expect(format.enum).toEqual(['date', 'date-time', 'decimal']);
+    expect(format.description).toContain('^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$');
+    expect(format.description).toContain('闰年');
+    expect(format.description).toContain('14:00');
+    expect(format.description).toContain('-00:00');
+  });
+
+  it('格式向量：三种格式的取值在创建、快照与来源三个入口同判', () => {
+    const vector = readVector('formats.json') as {
+      cases: { name: string; format: 'decimal' | 'date' | 'date-time' | null; value: unknown; ok: boolean }[];
+    };
+    // 用例的 format 对应夹具里的字段；null 是不带格式的普通文本。
+    const FIELD_OF = { decimal: 'amount', date: 'day', 'date-time': 'at' } as const;
+    const registry = createSourceRegistry();
+    expect(registry.register(formatsTemplate()).ok).toBe(true);
+    expect(vector.cases.length).toBeGreaterThan(0);
+    for (const testCase of vector.cases) {
+      const field = testCase.format === null ? 'note' : FIELD_OF[testCase.format];
+      const form = { [field]: testCase.value };
+      const issued = issueFormats(registry, form);
+      const results: [string, Result<unknown>][] = [
+        ['模型内联', validateIntent(formatIntent(form), CAPS)],
+        ['宿主快照', validateSnapshot(formatSnapshot(form), CAPS)],
+        ['来源签发', issued],
+      ];
+      for (const [entry, result] of results) {
+        expect(result.ok, `${testCase.name}（${entry}）`).toBe(testCase.ok);
+        if (result.ok || testCase.ok) continue;
+        expect(result.error.code, `${testCase.name}（${entry}）`).toBe('INVALID_FIELD');
+        expect(result.error.path, `${testCase.name}（${entry}）`).toBe(`/form/${field}`);
+      }
+      if (!testCase.ok || !issued.ok) continue;
+      // 合法初值签发后展开，候选快照在快照入口复验通过。
+      const source = expectOk(
+        resolveSource(registry, { scope: SCOPE, now: new Date('2026-12-20T08:05:00.000Z') }, issued.value.ref),
+      );
+      const expanded = expand(source);
+      expect(
+        validateSnapshot(
+          {
+            ...snapshotWith(),
+            view: expanded.view,
+            data: expanded.data,
+            actions: expanded.actions,
+          },
+          CAPS,
+        ).ok,
+        `${testCase.name}（展开后复验）`,
+      ).toBe(true);
+    }
   });
 });

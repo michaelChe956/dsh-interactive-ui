@@ -1,5 +1,5 @@
 {
-  "description": "Form 数据 Schema 子集的一致性向量：描述数据值的节点只要出现 properties 或 items，就必须显式声明 type 为 object 或 array，否则整份输入以 INVALID_FIELD 拒绝并指向该节点；显式类型优先于同时出现的另一组关键字。该规则只作用于 Form 组件的 schema；其余组件的 schema 只要求是对象，内容原样保留、不产生字段声明。向量是完整快照的 JSON 文本，发布 Schema、宿主快照与模型内联意图入口判定一致。",
+  "description": "Form 数据 Schema 子集的一致性向量：描述数据值的节点只要出现 properties 或 items，就必须显式声明 type 为 object 或 array，否则整份输入以 INVALID_FIELD 拒绝并指向该节点；显式类型优先于同时出现的另一组关键字。format 只允许 date、date-time、decimal 三种，且所在节点必须声明 type 为 string，声明错误指向对应的 format 节点；取值规则见 formats.json。该规则只作用于 Form 组件的 schema；其余组件的 schema 只要求是对象，内容原样保留、不产生字段声明。向量是完整快照的 JSON 文本，发布 Schema、宿主快照与模型内联意图入口判定一致。",
   "cases": [
     {
       "name": "显式 object 带 properties 通过",
@@ -129,6 +129,81 @@
         "ok": false,
         "code": "INVALID_FIELD",
         "path": "/view/components/form/schema"
+      }
+    },
+    {
+      "name": "string 节点声明 decimal 通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "string 节点声明 date 通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"date\"}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "string 节点声明 date-time 通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"date-time\"}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "未知格式 email 被拒绝并指向 format",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"email\"}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/view/components/form/schema/properties/amount/format"
+      }
+    },
+    {
+      "name": "格式缺少 type 被拒绝并指向 format",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"format\":\"decimal\"}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/view/components/form/schema/properties/amount/format"
+      }
+    },
+    {
+      "name": "格式配 number 类型被拒绝并指向 format",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"number\",\"format\":\"decimal\"}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/view/components/form/schema/properties/amount/format"
+      }
+    },
+    {
+      "name": "格式配 integer 类型被拒绝并指向 format",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"integer\",\"format\":\"date\"}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/view/components/form/schema/properties/amount/format"
+      }
+    },
+    {
+      "name": "格式不是字符串被拒绝并指向 format",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":7}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/view/components/form/schema/properties/amount/format"
+      }
+    },
+    {
+      "name": "数组行节点的格式配 object 类型被拒绝并指向该节点的 format",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_schema\",\"revision\":1,\"status\":\"open\",\"title\":\"结构校验\",\"summary\":\"校验数据 Schema 子集。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"object\",\"format\":\"date-time\"}}}}}],\"actions\":[]},\"data\":{\"form\":{}},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/view/components/form/schema/items/properties/amount/format"
       }
     }
   ]

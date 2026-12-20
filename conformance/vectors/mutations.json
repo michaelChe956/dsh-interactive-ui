@@ -1,4 +1,5 @@
 {
+  "description": "变更的一致性向量：每条是完整快照、可选的初值与变更数组的 JSON 文本。实现先按变更顺序整批校验（路径已声明、类型相符、三种格式的取值合法），任一失败即整批以 expected 的错误码与路径拒绝，失败前后数据与版本不变；整批通过后应用变更并复验候选快照（还原到非法初值在这一步被拒）。通过时 next 是应用后的规范 JSON，touched 是去重排序后的触及路径；resetAll 的触及路径是视图里声明的绑定路径。可选的 actor 标明发起方是人工（user）还是 AI（ai），这些路径必须在对应一方的可写清单内，被拒的原因只能是取值。",
   "cases": [
     {
       "name": "合法 set",
@@ -165,6 +166,294 @@
         "ok": false,
         "code": "INVALID_FIELD",
         "path": "/changes"
+      }
+    },
+    {
+      "name": "人工写入合法 decimal 通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/amount\",\"value\":\"-12.30\"}]",
+      "actor": "user",
+      "expected": {
+        "ok": true,
+        "next": "{\"form\":{\"amount\":\"-12.30\",\"at\":\"2026-12-20T09:30:00+08:00\",\"day\":\"2026-12-20\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}}",
+        "touched": [
+          "/form/amount"
+        ]
+      }
+    },
+    {
+      "name": "人工写入非法 decimal 被拒绝并指向叶子",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/amount\",\"value\":\"abc\"}]",
+      "actor": "user",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/amount"
+      }
+    },
+    {
+      "name": "AI 写入非法 date 被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/day\",\"value\":\"2026-02-30\"}]",
+      "actor": "ai",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/day"
+      }
+    },
+    {
+      "name": "AI 写入缺时区的 date-time 被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/at\",\"value\":\"2026-12-20T09:30:00\"}]",
+      "actor": "ai",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/at"
+      }
+    },
+    {
+      "name": "AI 写入带小数与偏移的 date-time 通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/at\",\"value\":\"2026-12-20T09:30:00.5+08:00\"}]",
+      "actor": "ai",
+      "expected": {
+        "ok": true,
+        "next": "{\"form\":{\"amount\":\"1.00\",\"at\":\"2026-12-20T09:30:00.5+08:00\",\"day\":\"2026-12-20\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}}",
+        "touched": [
+          "/form/at"
+        ]
+      }
+    },
+    {
+      "name": "格式字段写入 JSON 数字被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/amount\",\"value\":12.5}]",
+      "actor": "ai",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/amount"
+      }
+    },
+    {
+      "name": "格式字段清空为 null 通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/amount\",\"value\":null}]",
+      "actor": "user",
+      "expected": {
+        "ok": true,
+        "next": "{\"form\":{\"amount\":null,\"at\":\"2026-12-20T09:30:00+08:00\",\"day\":\"2026-12-20\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}}",
+        "touched": [
+          "/form/amount"
+        ]
+      }
+    },
+    {
+      "name": "格式字段写入空串被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/amount\",\"value\":\"\"}]",
+      "actor": "user",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/amount"
+      }
+    },
+    {
+      "name": "格式字段写入末尾换行被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/day\",\"value\":\"2026-12-20\\n\"}]",
+      "actor": "ai",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/day"
+      }
+    },
+    {
+      "name": "普通文本字段不受格式影响",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/note\",\"value\":\" 01 abc\\n\"}]",
+      "actor": "user",
+      "expected": {
+        "ok": true,
+        "next": "{\"form\":{\"amount\":\"1.00\",\"at\":\"2026-12-20T09:30:00+08:00\",\"day\":\"2026-12-20\",\"note\":\" 01 abc\\n\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}}",
+        "touched": [
+          "/form/note"
+        ]
+      }
+    },
+    {
+      "name": "嵌套行的叶子写入非法 decimal 被拒绝并指向实际行下标",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/rows/1/items/0/amount\",\"value\":\"1.\"}]",
+      "actor": "ai",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/rows/1/items/0/amount"
+      }
+    },
+    {
+      "name": "嵌套行的叶子写入合法 decimal 通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/rows/1/items/0/amount\",\"value\":\"0.00\"}]",
+      "actor": "user",
+      "expected": {
+        "ok": true,
+        "next": "{\"form\":{\"amount\":\"1.00\",\"at\":\"2026-12-20T09:30:00+08:00\",\"day\":\"2026-12-20\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"0.00\"}]}]}}",
+        "touched": [
+          "/form/rows/1/items/0/amount"
+        ]
+      }
+    },
+    {
+      "name": "整个表单对象替换含非法 date 被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form\",\"value\":{\"amount\":\"1.00\",\"day\":\"2026-13-01\"}}]",
+      "actor": "ai",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/day"
+      }
+    },
+    {
+      "name": "整个表单对象替换全部合法通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form\",\"value\":{\"amount\":\"0\",\"at\":\"2026-12-20T09:30:00Z\",\"day\":\"2000-02-29\",\"note\":\"备注\",\"rows\":[]}}]",
+      "actor": "user",
+      "expected": {
+        "ok": true,
+        "next": "{\"form\":{\"amount\":\"0\",\"at\":\"2026-12-20T09:30:00Z\",\"day\":\"2000-02-29\",\"note\":\"备注\",\"rows\":[]}}",
+        "touched": [
+          "/form"
+        ]
+      }
+    },
+    {
+      "name": "合法与非法混批整批拒绝并指向变更顺序上的首错",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/note\",\"value\":\"文本\"},{\"op\":\"set\",\"path\":\"/form/day\",\"value\":\"2026-02-30\"},{\"op\":\"set\",\"path\":\"/form/at\",\"value\":\"2026-12-20T09:30:00Z\"}]",
+      "actor": "ai",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/day"
+      }
+    },
+    {
+      "name": "混批按变更顺序报首错：先出现的非法 decimal 先于非法 date 报出",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/form/amount\",\"value\":\"abc\"},{\"op\":\"set\",\"path\":\"/form/day\",\"value\":\"2026-02-30\"}]",
+      "actor": "user",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/amount"
+      }
+    },
+    {
+      "name": "整数组替换含非法行被拒绝并指向该行叶子",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"rows\"]},{\"id\":\"rows\",\"type\":\"Form\",\"bind\":\"/rows\",\"writable\":\"both\",\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"note\":{\"type\":\"string\"}}}}}],\"actions\":[]},\"data\":{\"rows\":[{\"amount\":\"1.00\",\"note\":\"甲\"},{\"amount\":\"2.00\",\"note\":\"乙\"}]},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/rows\",\"value\":[{\"amount\":\"1.00\",\"note\":\"甲\"},{\"amount\":\"x\",\"note\":\"乙\"}]}]",
+      "actor": "ai",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/rows/1/amount"
+      }
+    },
+    {
+      "name": "整数组替换全部合法通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"rows\"]},{\"id\":\"rows\",\"type\":\"Form\",\"bind\":\"/rows\",\"writable\":\"both\",\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"note\":{\"type\":\"string\"}}}}}],\"actions\":[]},\"data\":{\"rows\":[{\"amount\":\"1.00\",\"note\":\"甲\"},{\"amount\":\"2.00\",\"note\":\"乙\"}]},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/rows\",\"value\":[{\"amount\":\"-0.5\",\"note\":\"新\"}]}]",
+      "actor": "user",
+      "expected": {
+        "ok": true,
+        "next": "{\"rows\":[{\"amount\":\"-0.5\",\"note\":\"新\"}]}",
+        "touched": [
+          "/rows"
+        ]
+      }
+    },
+    {
+      "name": "整数组清空为空数组通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"rows\"]},{\"id\":\"rows\",\"type\":\"Form\",\"bind\":\"/rows\",\"writable\":\"both\",\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"note\":{\"type\":\"string\"}}}}}],\"actions\":[]},\"data\":{\"rows\":[{\"amount\":\"1.00\",\"note\":\"甲\"},{\"amount\":\"2.00\",\"note\":\"乙\"}]},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/rows\",\"value\":[]}]",
+      "actor": "user",
+      "expected": {
+        "ok": true,
+        "next": "{\"rows\":[]}",
+        "touched": [
+          "/rows"
+        ]
+      }
+    },
+    {
+      "name": "数组行叶子写入指数记法被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"rows\"]},{\"id\":\"rows\",\"type\":\"Form\",\"bind\":\"/rows\",\"writable\":\"both\",\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"note\":{\"type\":\"string\"}}}}}],\"actions\":[]},\"data\":{\"rows\":[{\"amount\":\"1.00\",\"note\":\"甲\"},{\"amount\":\"2.00\",\"note\":\"乙\"}]},\"actions\":[]}",
+      "changes": "[{\"op\":\"set\",\"path\":\"/rows/1/amount\",\"value\":\"1e3\"}]",
+      "actor": "ai",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/rows/1/amount"
+      }
+    },
+    {
+      "name": "还原到合法初值通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"reset\",\"path\":\"/form/amount\"}]",
+      "initial": "{\"form\":{\"amount\":\"9.99\"}}",
+      "actor": "user",
+      "expected": {
+        "ok": true,
+        "next": "{\"form\":{\"amount\":\"9.99\",\"at\":\"2026-12-20T09:30:00+08:00\",\"day\":\"2026-12-20\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}}",
+        "touched": [
+          "/form/amount"
+        ]
+      }
+    },
+    {
+      "name": "还原到非法初值时候选快照被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"reset\",\"path\":\"/form/amount\"}]",
+      "initial": "{\"form\":{\"amount\":\"abc\"}}",
+      "actor": "user",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/amount"
+      }
+    },
+    {
+      "name": "整卡还原到合法初值通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"resetAll\"}]",
+      "initial": "{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"初值\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}}",
+      "actor": "user",
+      "expected": {
+        "ok": true,
+        "next": "{\"form\":{\"amount\":\"1.00\",\"at\":\"2026-12-20T09:30:00+08:00\",\"day\":\"2026-12-20\",\"note\":\"初值\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}}",
+        "touched": [
+          "/form"
+        ]
+      }
+    },
+    {
+      "name": "整卡还原到含非法取值的初值时候选快照被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_fmt\",\"revision\":3,\"status\":\"open\",\"title\":\"格式校验\",\"summary\":\"校验三种格式的取值。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"main\",\"components\":[{\"id\":\"main\",\"type\":\"Stack\",\"children\":[\"form\"]},{\"id\":\"form\",\"type\":\"Form\",\"bind\":\"/form\",\"writable\":\"both\",\"schema\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"day\":{\"type\":\"string\",\"format\":\"date\"},\"at\":{\"type\":\"string\",\"format\":\"date-time\"},\"note\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"string\",\"format\":\"decimal\"}}}}}}}}}}],\"actions\":[]},\"data\":{\"form\":{\"amount\":\"1.00\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}},\"actions\":[]}",
+      "changes": "[{\"op\":\"resetAll\"}]",
+      "initial": "{\"form\":{\"amount\":\"abc\",\"day\":\"2026-12-20\",\"at\":\"2026-12-20T09:30:00+08:00\",\"note\":\"备注\",\"rows\":[{\"amount\":\"2.00\",\"items\":[{\"amount\":\"3.00\"}]},{\"amount\":\"4.00\",\"items\":[{\"amount\":\"5.00\"}]}]}}",
+      "actor": "user",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/form/amount"
       }
     }
   ]
