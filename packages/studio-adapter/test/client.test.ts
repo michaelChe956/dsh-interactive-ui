@@ -55,10 +55,12 @@ function failedEnvelope(code: string, data: Record<string, unknown> = {}): unkno
   };
 }
 
-/** 一张最小可用的公开快照。 */
+/** 一张最小可用的公开快照；字段名与服务端协议快照一致（camelCase）。 */
 function snapshotBody(revision: number): unknown {
   return {
-    surface_id: 'sf_1',
+    protocol: 'iui/1.0',
+    catalog: 'base/1',
+    surfaceId: 'sf_1',
     revision,
     status: 'open',
     title: '选择对比范围',
@@ -80,6 +82,23 @@ function snapshotBody(revision: number): unknown {
         read: ['/period'],
       },
     ],
+    protected: ['/period'],
+  };
+}
+
+/** 操作记录；字段名与服务端操作记录一致（snake_case）。 */
+function operationBody(overrides: Record<string, unknown> = {}): unknown {
+  return {
+    operation_id: 'op_2r9',
+    surface_id: 'sf_1',
+    action_id: 'analyze',
+    kind: 'agent',
+    status: 'succeeded',
+    status_version: 1,
+    revision: 1,
+    input: {},
+    receipt: { summary: '已完成' },
+    ...overrides,
   };
 }
 
@@ -90,25 +109,39 @@ const BASE = {
 
 describe('P08-A2 Studio 卡片 REST 客户端', () => {
   it('patchSurface 把 mutationId 同时写入 Idempotency-Key 与请求体', async () => {
-    const { transport, requests } = recordingTransport(() => ({
-      body: okEnvelope(snapshotBody(2)),
-    }));
+    const { transport, requests } = recordingTransport((request) =>
+      request.method === 'PATCH'
+        ? {
+            // 宿主按契约只返回获准字段与新版本。
+            body: okEnvelope({
+              surface_id: 'sf_1',
+              revision: 2,
+              changed: ['/period'],
+              data: { period: '30d' },
+            }),
+          }
+        : { body: okEnvelope(snapshotBody(2)) },
+    );
     const client = createStudioSurfaceClient({ ...BASE, transport });
 
-    await client.patchSurface('sf_1', {
+    const snapshot = await client.patchSurface('sf_1', {
       baseRevision: 1,
       mutationId: 'mut_a84',
       changes: [{ op: 'set', path: '/period', value: '30d' }],
     });
 
-    expect(requests).toHaveLength(1);
+    expect(requests[0]!.method).toBe('PATCH');
     const request = requests[0]!;
-    expect(request.method).toBe('PATCH');
     expect(request.headers['Idempotency-Key']).toBe('mut_a84');
     const body = JSON.parse(request.body ?? '{}') as Record<string, unknown>;
     expect(body['mutationId']).toBe('mut_a84');
     expect(body['baseRevision']).toBe(1);
     expect(body['changes']).toEqual([{ op: 'set', path: '/period', value: '30d' }]);
+    // 宿主只给获准字段时按契约取完整快照再返回
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.method).toBe('GET');
+    expect(snapshot.revision).toBe(2);
+    expect(snapshot.view.modes).toEqual(['inline']);
   });
 
   it('submitAction 把 operationId 同时写入 Idempotency-Key 与请求体', async () => {
@@ -147,6 +180,7 @@ describe('P08-A2 Studio 卡片 REST 客户端', () => {
     const { transport, requests } = recordingTransport((request) => ({
       body: request.url.endsWith('/prepare')
         ? okEnvelope({
+            action_id: 'analyze',
             prepare_id: 'pre_1',
             revision: 3,
             summary: '可以提交',
@@ -228,14 +262,9 @@ describe('P08-A2 Studio 卡片 REST 客户端', () => {
 
   it('getOperation 按操作编号查询并解析回执', async () => {
     const { transport, requests } = recordingTransport(() => ({
-      body: okEnvelope({
-        operation_id: 'op_2r9',
-        action_id: 'analyze',
-        status: 'succeeded',
-        status_version: 3,
-        revision: 4,
-        receipt: { summary: '已完成' },
-      }),
+      body: okEnvelope(
+        operationBody({ status: 'succeeded', status_version: 3, revision: 4 }),
+      ),
     }));
     const client = createStudioSurfaceClient({ ...BASE, transport });
 
@@ -245,6 +274,61 @@ describe('P08-A2 Studio 卡片 REST 客户端', () => {
     expect(receipt.status).toBe('succeeded');
     expect(receipt.statusVersion).toBe(3);
     expect(receipt.receipt).toEqual({ summary: '已完成' });
+  });
+
+  it('快照按协议快照读取校验、回执与保护路径', async () => {
+    const { transport } = recordingTransport(() => ({
+      body: okEnvelope({
+        ...(snapshotBody(4) as Record<string, unknown>),
+        validation: {
+          dataRevision: 4,
+          templateFingerprint: 'fp_1',
+          sourceVersion: 'v1',
+          ruleVersion: 'r1',
+          expiresAt: '2026-12-20T00:05:00.000Z',
+          issues: [{ path: '/period', severity: 'warning', message: '注意' }],
+        },
+        receipts: [operationBody({ status: 'succeeded', status_version: 2, revision: 4 })],
+      }),
+    }));
+    const client = createStudioSurfaceClient({ ...BASE, transport });
+
+    const snapshot = await client.getSurface('sf_1');
+
+    expect(snapshot.validation?.dataRevision).toBe(4);
+    expect(snapshot.validation?.templateFingerprint).toBe('fp_1');
+    expect(snapshot.validation?.issues?.[0]?.severity).toBe('warning');
+    expect(snapshot.receipts?.[0]?.operationId).toBe('op_2r9');
+    expect(snapshot.receipts?.[0]?.statusVersion).toBe(2);
+    expect(snapshot.protected).toEqual(['/period']);
+    expect(snapshot.actions[0]?.prepare).toBe('none');
+    expect(snapshot.actions[0]?.executable).toBe(true);
+  });
+
+  it('快照只认协议快照字段名：snake_case 的 surface_id 不被当作 surfaceId', async () => {
+    const body = snapshotBody(1) as Record<string, unknown>;
+    delete body['surfaceId'];
+    body['surface_id'] = 'sf_1';
+    const { transport } = recordingTransport(() => ({ body: okEnvelope(body) }));
+    const client = createStudioSurfaceClient({ ...BASE, transport });
+
+    const failure = await client.getSurface('sf_1').catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(StudioRequestError);
+    expect((failure as StudioRequestError).code).toBe('HOST_UNAVAILABLE');
+  });
+
+  it('操作记录只认 snake_case 字段名：camelCase 的 operationId 不被当作 operation_id', async () => {
+    const body = operationBody() as Record<string, unknown>;
+    delete body['operation_id'];
+    body['operationId'] = 'op_2r9';
+    const { transport } = recordingTransport(() => ({ body: okEnvelope(body) }));
+    const client = createStudioSurfaceClient({ ...BASE, transport });
+
+    const failure = await client.getOperation('sf_1', 'op_2r9').catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(StudioRequestError);
+    expect((failure as StudioRequestError).code).toBe('HOST_UNAVAILABLE');
   });
 
   it('包络非法时按宿主不可用处理并保留追踪号', async () => {

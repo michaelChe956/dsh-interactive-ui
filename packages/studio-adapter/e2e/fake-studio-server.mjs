@@ -31,7 +31,9 @@ const VIEW = {
 
 const state = {
   surface: {
-    surface_id: 'sf_e2e1',
+    protocol: 'iui/1.0',
+    catalog: 'base/1',
+    surfaceId: 'sf_e2e1',
     revision: 1,
     status: 'open',
     title: '选择对比范围',
@@ -168,7 +170,7 @@ async function handleApi(req, res, url) {
   const tail = match[3] ?? '';
   const surface = state.surface;
 
-  if (surfaceId !== surface.surface_id) {
+  if (surfaceId !== surface.surfaceId) {
     send(res, envelopeFail('surface_not_found', '卡片不属于该会话', {}, 500));
     return true;
   }
@@ -206,7 +208,7 @@ async function handleApi(req, res, url) {
     surface.data = applied.data;
     surface.revision += 1;
     pushFrame('ui_updated', {
-      surface_id: surface.surface_id,
+      surface_id: surface.surfaceId,
       revision: surface.revision,
       status: surface.status,
     });
@@ -214,7 +216,7 @@ async function handleApi(req, res, url) {
     send(
       res,
       envelopeOk({
-        surface_id: surface.surface_id,
+        surface_id: surface.surfaceId,
         revision: surface.revision,
         changed: applied.changed,
         data: surface.data,
@@ -233,6 +235,7 @@ async function handleApi(req, res, url) {
     send(
       res,
       envelopeOk({
+        action_id: body.actionId,
         prepare_id: 'pre_fake_1',
         revision: surface.revision,
         summary: '可以提交',
@@ -270,16 +273,19 @@ async function handleApi(req, res, url) {
     state.businessCalls += 1;
     const record = {
       operation_id: body.operationId,
+      surface_id: surface.surfaceId,
       action_id: body.actionId,
+      kind: 'agent',
       status: 'succeeded',
       status_version: 1,
       revision: surface.revision,
+      input: body.input ?? {},
       receipt: { summary: '已完成' },
     };
     state.operations.set(body.operationId, record);
     surface.receipts.push(record);
     pushFrame('ui_operation', {
-      surface_id: surface.surface_id,
+      surface_id: surface.surfaceId,
       operation_id: record.operation_id,
       action_id: record.action_id,
       status: record.status,
@@ -301,10 +307,13 @@ async function handleApi(req, res, url) {
         res,
         envelopeOk({
           operation_id: operationId,
+          surface_id: surface.surfaceId,
           action_id: '',
+          kind: 'agent',
           status: 'unknown',
           status_version: 0,
           revision: surface.revision,
+          input: {},
         }),
       );
       return true;
@@ -370,7 +379,7 @@ const server = http.createServer((req, res) => {
     if (!state.frames.some((frame) => frame.event === 'ui_created')) {
       // 首建卡片在真实链路里由工具通道创建；假服务在第一次订阅时给出唯一锚点。
       pushFrame('ui_created', {
-        surface_id: state.surface.surface_id,
+        surface_id: state.surface.surfaceId,
         revision: state.surface.revision,
         status: state.surface.status,
         anchor_seq: 1,

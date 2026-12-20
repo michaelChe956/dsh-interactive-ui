@@ -4,6 +4,16 @@
  * 前缀 `/api/v1/conversations/{id}/ui`，`S = /surfaces/{surface_id}`。传输由调用方注入并已完成鉴权，
  * 适配层只负责路径、幂等头、六字段包络解析与逻辑码转换。写请求一律不自动重发：
  * 收到 HTTP 500 后按原操作编号回源核对，重发会破坏「同一请求只生效一次」的契约。
+ *
+ * 字段名按服务端契约固定，不做多写法兼容：
+ * - 公开快照（`GET S`）用协议快照的 camelCase：`surfaceId`、`title`、`summary`、`view`、`data`、
+ *   `actions`、`validation`、`receipts`、`protected`；
+ * - 操作记录（`POST S/actions`、`GET S/operations/{id}`、快照里的 `receipts`）用 snake_case：
+ *   `operation_id`、`surface_id`、`action_id`、`kind`、`status`、`status_version`、`revision`；
+ * - 预检结果（`POST S/prepare`）用 snake_case：`action_id`、`revision`、`summary`、`issues`、
+ *   `warnings`、`confirmation_ref`、`confirmation_expires_at`。
+ * 请求体一律用 camelCase：`baseRevision`、`mutationId`、`changes`、`operationId`、`actionId`、
+ * `input`、`confirmationRef`、`acknowledgedWarningIds`。
  */
 import type {
   ActionDescriptor,
@@ -107,42 +117,26 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function readString(source: Record<string, unknown>, ...keys: string[]): string | undefined {
-  for (const key of keys) {
-    const value = source[key];
-    if (typeof value === 'string') {
-      return value;
-    }
-  }
-  return undefined;
+/** 只按给定的一个键读值：字段名由服务端契约固定，不做多写法兼容。 */
+function readString(source: Record<string, unknown>, key: string): string | undefined {
+  const value = source[key];
+  return typeof value === 'string' ? value : undefined;
 }
 
-function readNumber(source: Record<string, unknown>, ...keys: string[]): number | undefined {
-  for (const key of keys) {
-    const value = source[key];
-    if (typeof value === 'number' && Number.isFinite(value)) {
-      return value;
-    }
-  }
-  return undefined;
+function readNumber(source: Record<string, unknown>, key: string): number | undefined {
+  const value = source[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
-function readBoolean(source: Record<string, unknown>, ...keys: string[]): boolean | undefined {
-  for (const key of keys) {
-    const value = source[key];
-    if (typeof value === 'boolean') {
-      return value;
-    }
-  }
-  return undefined;
+function readBoolean(source: Record<string, unknown>, key: string): boolean | undefined {
+  const value = source[key];
+  return typeof value === 'boolean' ? value : undefined;
 }
 
-function readStringArray(source: Record<string, unknown>, ...keys: string[]): string[] | undefined {
-  for (const key of keys) {
-    const value = source[key];
-    if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
-      return value as string[];
-    }
+function readStringArray(source: Record<string, unknown>, key: string): string[] | undefined {
+  const value = source[key];
+  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+    return value as string[];
   }
   return undefined;
 }
@@ -152,6 +146,12 @@ function invalidSnapshot(message: string): StudioRequestError {
   return new StudioRequestError({ code: 'HOST_UNAVAILABLE', message });
 }
 
+/** 协议主版本或目录版本不受支持。 */
+function unsupportedVersion(message: string): StudioRequestError {
+  return new StudioRequestError({ code: 'UNSUPPORTED_VERSION', message });
+}
+
+/** 问题条目：与协议 Issue 同形（camelCase）。 */
 function readIssues(value: unknown): Issue[] {
   if (!Array.isArray(value)) {
     return [];
@@ -174,7 +174,7 @@ function readIssues(value: unknown): Issue[] {
     if (path !== undefined) {
       issue.path = path;
     }
-    const ruleVersion = readString(item, 'ruleVersion', 'rule_version');
+    const ruleVersion = readString(item, 'ruleVersion');
     if (ruleVersion !== undefined) {
       issue.ruleVersion = ruleVersion;
     }
@@ -187,14 +187,15 @@ function readIssues(value: unknown): Issue[] {
   return issues;
 }
 
+/** 预检状态：协议快照的 camelCase 字段。 */
 function readValidation(value: unknown): ValidationState | undefined {
   if (!isPlainObject(value)) {
     return undefined;
   }
-  const dataRevision = readNumber(value, 'dataRevision', 'data_revision');
-  const templateFingerprint = readString(value, 'templateFingerprint', 'template_fingerprint');
-  const sourceVersion = readString(value, 'sourceVersion', 'source_version');
-  const ruleVersion = readString(value, 'ruleVersion', 'rule_version');
+  const dataRevision = readNumber(value, 'dataRevision');
+  const templateFingerprint = readString(value, 'templateFingerprint');
+  const sourceVersion = readString(value, 'sourceVersion');
+  const ruleVersion = readString(value, 'ruleVersion');
   if (
     dataRevision === undefined ||
     templateFingerprint === undefined ||
@@ -210,13 +211,14 @@ function readValidation(value: unknown): ValidationState | undefined {
     ruleVersion,
     issues: readIssues(value['issues']),
   };
-  const expiresAt = readString(value, 'expiresAt', 'expires_at');
+  const expiresAt = readString(value, 'expiresAt');
   if (expiresAt !== undefined) {
     validation.expiresAt = expiresAt;
   }
   return validation;
 }
 
+/** 宿主收窄后的有效动作清单：与协议 ActionDescriptor 同形。 */
 function readActions(value: unknown): ActionDescriptor[] {
   if (!Array.isArray(value)) {
     return [];
@@ -258,14 +260,15 @@ function readActions(value: unknown): ActionDescriptor[] {
   return actions;
 }
 
+/** 操作记录：服务端用 snake_case（operation_id、action_id、status_version…）。 */
 function readReceipt(value: unknown): Receipt | undefined {
   if (!isPlainObject(value)) {
     return undefined;
   }
-  const operationId = readString(value, 'operationId', 'operation_id');
-  const actionId = readString(value, 'actionId', 'action_id');
+  const operationId = readString(value, 'operation_id');
+  const actionId = readString(value, 'action_id');
   const status = readString(value, 'status');
-  const statusVersion = readNumber(value, 'statusVersion', 'status_version');
+  const statusVersion = readNumber(value, 'status_version');
   const revision = readNumber(value, 'revision');
   if (
     operationId === undefined ||
@@ -310,18 +313,23 @@ function readReceipts(value: unknown): Receipt[] | undefined {
 /**
  * 读取公开快照。
  *
- * 服务端给的是协议快照本体，键名同时接受 camelCase 与 snake_case 两种写法，
- * 以便服务端字段命名调整时不必同步改前端。
+ * 键名与协议快照一致（camelCase）；`receipts` 是操作记录，用服务端同一套 snake_case 字段。
  */
 export function readSnapshot(value: unknown): SurfaceSnapshot {
   if (!isPlainObject(value)) {
     throw invalidSnapshot('宿主返回的卡片快照不是对象');
   }
-  const surfaceId = readString(value, 'surfaceId', 'surface_id');
+  const protocol = readString(value, 'protocol');
+  if (protocol !== undefined && protocol !== 'iui/1.0') {
+    throw unsupportedVersion(`宿主返回的协议版本不受支持：${protocol}`);
+  }
+  const catalog = readString(value, 'catalog');
+  if (catalog !== undefined && catalog !== 'base/1') {
+    throw unsupportedVersion(`宿主返回的组件目录版本不受支持：${catalog}`);
+  }
+  const surfaceId = readString(value, 'surfaceId');
   const revision = readNumber(value, 'revision');
   const status = readString(value, 'status');
-  const title = readString(value, 'title');
-  const summary = readString(value, 'summary');
   if (surfaceId === undefined || revision === undefined || status === undefined) {
     throw invalidSnapshot('宿主返回的卡片快照缺少标识、版本或状态');
   }
@@ -364,8 +372,8 @@ export function readSnapshot(value: unknown): SurfaceSnapshot {
     surfaceId,
     revision,
     status: status as SurfaceStatus,
-    title: title ?? '',
-    summary: summary ?? '',
+    title: readString(value, 'title') ?? '',
+    summary: readString(value, 'summary') ?? '',
     view,
     data,
     actions: readActions(value['actions']),
@@ -378,14 +386,14 @@ export function readSnapshot(value: unknown): SurfaceSnapshot {
   if (receipts !== undefined) {
     snapshot.receipts = receipts;
   }
-  const protectedPaths = readStringArray(value, 'protected', 'protected_paths');
+  const protectedPaths = readStringArray(value, 'protected');
   if (protectedPaths !== undefined) {
     snapshot.protected = protectedPaths;
   }
   const origin = value['origin'];
   if (isPlainObject(origin)) {
-    const templateFingerprint = readString(origin, 'templateFingerprint', 'template_fingerprint');
-    const sourceVersion = readString(origin, 'sourceVersion', 'source_version');
+    const templateFingerprint = readString(origin, 'templateFingerprint');
+    const sourceVersion = readString(origin, 'sourceVersion');
     if (templateFingerprint !== undefined || sourceVersion !== undefined) {
       snapshot.origin = {};
       if (templateFingerprint !== undefined) {
@@ -490,12 +498,11 @@ export function createStudioSurfaceClient(
       changes: readChanges(mutation),
     };
     const data = await request('PATCH', surfaceUrl(surfaceId), body, mutation.mutationId);
-    try {
-      return readSnapshot(data);
-    } catch {
-      // 宿主只返回获准字段与新版本时按契约取完整快照再返回，避免适配层缓存整张卡片。
+    // 宿主按契约只返回获准字段与新版本（surface_id、revision、changed、data）：此时取完整快照再返回。
+    if (!isPlainObject(data) || data['view'] === undefined) {
       return getSurface(surfaceId);
     }
+    return readSnapshot(data);
   }
 
   async function prepare(surfaceId: string, intent: DispatchIntent): Promise<Confirmation> {
@@ -508,22 +515,21 @@ export function createStudioSurfaceClient(
     if (!isPlainObject(data)) {
       throw invalidSnapshot('宿主返回的预检结果不是对象');
     }
+    const actionId = readString(data, 'action_id');
     const revision = readNumber(data, 'revision');
     const summary = readString(data, 'summary');
-    if (revision === undefined || summary === undefined) {
-      throw invalidSnapshot('宿主返回的预检结果缺少版本或摘要');
+    if (actionId === undefined || revision === undefined || summary === undefined) {
+      throw invalidSnapshot('宿主返回的预检结果缺少动作、版本或摘要');
     }
-    const confirmation: Confirmation = {
-      actionId: intent.actionId,
+    return {
+      actionId,
       revision,
       summary,
       issues: readIssues(data['issues']),
       warnings: readIssues(data['warnings']),
-      confirmationRef: readString(data, 'confirmationRef', 'confirmation_ref') ?? null,
-      confirmationExpiresAt:
-        readString(data, 'confirmationExpiresAt', 'confirmation_expires_at') ?? null,
+      confirmationRef: readString(data, 'confirmation_ref') ?? null,
+      confirmationExpiresAt: readString(data, 'confirmation_expires_at') ?? null,
     };
-    return confirmation;
   }
 
   async function submitAction(surfaceId: string, intent: DispatchIntent): Promise<Receipt> {

@@ -44,7 +44,9 @@ function okEnvelope(data: unknown): unknown {
 
 function snapshotBody(revision: number): unknown {
   return {
-    surface_id: 'sf_1',
+    protocol: 'iui/1.0',
+    catalog: 'base/1',
+    surfaceId: 'sf_1',
     revision,
     status: 'open',
     title: '选择对比范围',
@@ -79,6 +81,7 @@ describe('P08-A4 Studio 宿主端口装配', () => {
       if (request.url.endsWith('/prepare')) {
         return {
           body: okEnvelope({
+            action_id: 'analyze',
             prepare_id: 'pre_1',
             revision: 1,
             summary: '可以提交',
@@ -263,6 +266,7 @@ describe('P08-A4 Studio 宿主端口装配', () => {
       if (request.url.endsWith('/prepare')) {
         return {
           body: okEnvelope({
+            action_id: 'analyze',
             prepare_id: 'pre_1',
             revision: 3,
             summary: '可以提交',
