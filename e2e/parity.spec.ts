@@ -578,7 +578,8 @@ for (const viewport of VIEWPORTS) {
     await check(pair, slug, await compareInline(pair, 'S4', STATES[3]!.name, ['R-A', 'R-B', 'R-C'], slug));
     await openFullscreen(pair);
     await check(pair, slug, await compareFullscreen(pair, 'S4@fullscreen', `${STATES[3]!.name}·全屏`, slug));
-    // 全屏行为：滚动位置在关闭重开后保留、点遮罩不关闭、Esc 关闭、焦点落点按原件（E9）
+    // 全屏行为：滚动位置在关闭重开后保留、点遮罩不关闭、Esc 关闭。
+    // 焦点落点属生产侧要求（E9：退出全屏把焦点还给触发元素）；原型不做焦点管理，Esc 后停在 body，不要求两侧相同。
     await both(pair, (driver) => driver.setFullscreenScroll(900, 120));
     await closeFullscreen(pair, 'close');
     await openFullscreen(pair);
@@ -589,7 +590,8 @@ for (const viewport of VIEWPORTS) {
     await both(pair, async (driver) => { await expect(driver.fullscreenRoot()).toHaveCount(1); });
     await both(pair, (driver) => driver.page.keyboard.press('Escape'));
     await both(pair, async (driver) => { await expect(driver.fullscreenRoot()).toHaveCount(0); });
-    expect(await pair.example.activeElement()).toBe(await pair.reference.activeElement());
+    expect(await pair.example.activeElement()).toContain('打开全屏核对视图');
+    await recordObservation(`${slug}-fullscreen-focus`, { example: await pair.example.activeElement(), reference: await pair.reference.activeElement() });
 
     // S5 编辑中：内嵌与全屏各聚焦一次
     await both(pair, (driver) => driver.field('inline', EDITED_FIELD).click());

@@ -98,8 +98,14 @@ const REFERENCE_FONTS: FontSources = { sans: 'body', mono: '.code' };
 
 const STACK_LABEL: Readonly<Record<FontProbe['stack'], string>> = { sans: '正文', mono: '等宽' };
 
-/** 禁用过渡与动画；两侧必须同样施加，样式断言才取到过渡结束值。 */
-export const FREEZE_MOTION_CSS = '*,*::before,*::after{transition:none!important;animation:none!important}';
+/**
+ * 禁用过渡与动画（两侧必须同样施加，样式断言才取到过渡结束值），并把两侧的全屏遮罩与卡头放进同一合成方式。
+ * 遮罩未提升为合成层时，半透明遮罩与面板阴影下的渐变会因页面其余部分不同而相差 ±1 级；
+ * 卡头留在遮罩层内时，胶囊圆角的抗锯齿会随图块划分相差 ±1 级。两侧同样提示 will-change 后按同一方式栅格化。
+ */
+export const FREEZE_MOTION_CSS =
+  '*,*::before,*::after{transition:none!important;animation:none!important}'
+  + '#fillViewer,.iui-surface--fullscreen,#fillViewer .fv-hd,.iui-surface--fullscreen [data-iui-id="fs-head"]{will-change:transform}';
 
 export async function measureEnvironment(page: Page, fonts: FontSources): Promise<EnvironmentSnapshot> {
   const measured = await page.evaluate(async ({ fonts, probes, receiptFormat }) => {

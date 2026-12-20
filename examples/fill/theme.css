@@ -749,11 +749,11 @@
   color: #fff;
 }
 
-/* ---------- 全屏核对：面板本身是网格，四行依次是卡头、图例、主体、底栏 ---------- */
+/* ---------- 全屏核对：面板按原型的卡头、图例、主体、底栏纵向 Flex 布局 ---------- */
 .fill-theme.iui-surface--fullscreen .iui-surface__panel {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  position: relative;
+  display: flex;
+  flex-direction: column;
 }
 
 .fill-theme.iui-surface--fullscreen .iui-surface__header {
@@ -766,27 +766,23 @@
 
 /* 关闭按钮叠放在卡头右侧：文字换成原型的 ✕（外壳自带的是 ×）。 */
 .fill-theme.iui-surface--fullscreen .iui-surface__close {
-  grid-row: 1;
-  grid-column: 2;
-  justify-self: end;
-  align-self: center;
+  position: absolute;
+  top: 18px;
+  right: 20px;
   z-index: 1;
   flex-shrink: 0;
   width: 32px;
   height: 32px;
-  margin-right: 20px;
   border: none;
   border-radius: 8px;
   background: #eef1f6;
   color: var(--ink2);
-  font-size: 0;
+  /* 原型的关闭按钮继承页面字体、行高为 normal：✕ 的回退字体决定 24px 的文字行盒。 */
+  font-family: inherit;
+  font-size: 16px;
+  font-weight: 400;
   line-height: normal;
   cursor: pointer;
-}
-
-.fill-theme.iui-surface--fullscreen .iui-surface__close::before {
-  content: "✕";
-  font-size: 16px;
 }
 
 /* 内嵌专属部分在全屏下不显示；全屏专属部分在内嵌下不显示。 */
@@ -803,11 +799,14 @@
   display: none;
 }
 
+.fill-theme.iui-surface--inline [data-iui-id="fs-main"] {
+  display: contents;
+}
+
 /* 卡头：图标、标题块、占位、三枚胶囊；关闭按钮由外壳叠放在右侧。 */
 .fill-theme.iui-surface--fullscreen [data-iui-id="fs-head"] {
-  grid-row: 1;
-  grid-column: 1 / -1;
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 12px;
   padding: 13px 64px 13px 20px;
@@ -865,9 +864,8 @@
 }
 
 .fill-theme.iui-surface--fullscreen [data-iui-id="fs-legend"] {
-  grid-row: 2;
-  grid-column: 1 / -1;
   display: flex;
+  flex-shrink: 0;
   flex-wrap: wrap;
   gap: 16px;
   padding: 8px 20px;
@@ -904,10 +902,18 @@
 }
 
 /* 左列字段区滚动；表单本身不再有卡头与滚动，分组变成卡片。 */
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-main"] {
+  display: flex;
+  flex: 1;
+  flex-direction: row;
+  gap: 0;
+  min-width: 0;
+  min-height: 0;
+}
+
 .fill-theme.iui-surface--fullscreen [data-iui-id="rc-form"] {
-  grid-row: 3;
-  grid-column: 1;
   display: block;
+  flex: 1;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
@@ -977,10 +983,10 @@
 
 /* 右列侧栏：案例与预检两个分块，整体可滚动。 */
 .fill-theme.iui-surface--fullscreen [data-iui-id="fs-side"] {
-  grid-row: 3;
-  grid-column: 2;
   display: flex;
+  flex: 0 0 300px;
   flex-direction: column;
+  gap: normal;
   min-height: 0;
   overflow-y: auto;
   border-left: 1px solid var(--line);
@@ -989,6 +995,7 @@
 
 .fill-theme.iui-surface--fullscreen :is([data-iui-id="fs-case"], [data-iui-id="fs-check"]) {
   display: block;
+  gap: normal;
   padding: 14px 16px;
   border-bottom: 1px solid var(--line);
 }
@@ -1002,7 +1009,9 @@
 .fill-theme.iui-surface--fullscreen [data-iui-id="fs-case-title"] {
   display: block;
   margin-bottom: 9px;
+  font-size: 12px;
   font-weight: 700;
+  line-height: normal;
 }
 
 .fill-theme.iui-surface--fullscreen [data-iui-id="fs-case-name"] > .iui-text {
@@ -1042,6 +1051,7 @@
 .fill-theme.iui-surface--fullscreen [data-iui-id="fs-extras"] {
   display: block;
   margin-top: 9px;
+  margin-bottom: 6px;
   padding-top: 8px;
   border-top: 1px dashed var(--line);
   font-size: 11px;
@@ -1056,6 +1066,7 @@
 /* 预检标题行：文字在前，「重新预检」右浮，不撑高标题行。 */
 .fill-theme.iui-surface--fullscreen [data-iui-id="fs-check-head"] {
   display: block;
+  gap: normal;
   margin-bottom: 9px;
   font-size: 12px;
   font-weight: 700;
@@ -1091,9 +1102,8 @@
 
 /* 底栏：说明占满剩余宽度，三个按钮靠右。 */
 .fill-theme.iui-surface--fullscreen [data-iui-id="fs-footer"] {
-  grid-row: 4;
-  grid-column: 1 / -1;
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 10px;
   padding: 12px 18px;
@@ -1101,9 +1111,10 @@
   background: #fff;
 }
 
-.fill-theme.iui-surface--fullscreen [data-iui-id="fs-footer"] > .iui-action-bar__note {
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-footer"] .iui-action-bar__note {
   flex: 1;
   font-size: 11px;
+  line-height: normal;
   color: var(--mut);
 }
 
@@ -1118,6 +1129,10 @@
   line-height: normal;
 }
 
+.fill-theme.iui-surface--fullscreen :is([data-iui-id="fs-reset-all"], [data-iui-id="fs-close"]) > .iui-button {
+  color: #000;
+}
+
 .fill-theme.iui-surface--fullscreen [data-iui-id="fs-submit"] > .iui-button {
   border-color: var(--blue);
   background: var(--blue);
@@ -1126,7 +1141,7 @@
 }
 
 @media (max-width: 1150px) {
-  .fill-theme.iui-surface--fullscreen .iui-surface__panel {
-    grid-template-columns: minmax(0, 1fr) 250px;
+  .fill-theme.iui-surface--fullscreen [data-iui-id="fs-side"] {
+    flex-basis: 250px;
   }
 }

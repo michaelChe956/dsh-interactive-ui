@@ -202,7 +202,7 @@ export async function textRuns(page: Page, target: TextRoot): Promise<TextRun[]>
         return NodeFilter.FILTER_ACCEPT;
       },
     });
-    const runs: { text: string; raw: string; rects: [number, number, number, number][]; style: Record<string, string> }[] = [];
+    const runs: { text: string; raw: string; rects: [number, number, number, number][]; style: Record<string, string>; node: Node }[] = [];
     let previousNode: Node | null = null;
     let previousRun: (typeof runs)[number] | null = null;
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -248,15 +248,72 @@ export async function textRuns(page: Page, target: TextRoot): Promise<TextRun[]>
           previousRun.rects.push(...rects);
         }
       } else {
-        previousRun = { text: data.slice(start, end).replace(/\s+/g, ' '), raw: data, rects, style };
+        previousRun = { text: data.slice(start, end).replace(/\s+/g, ' '), raw: data, rects, style, node };
         runs.push(previousRun);
       }
       previousNode = node;
     }
-    return runs.map(({ raw: _raw, ...run }) => ({
-      ...run,
-      rects: run.rects.map((rect): [number, number, number, number] => rect.map((value) => Math.round(value * 100) / 100) as [number, number, number, number]),
-    }));
+    // CSS 生成文字（::before / ::after 的 content）同样是渲染出来的文字：并入它所在元素的文字。
+    // 计数器按文档顺序求值；无法在此求值的生成内容（counters()、attr()、图片）不参与比较。
+    const counters = new Map<string, number>();
+    const counterValue = (declaration: string, fallback: number): [string, number][] =>
+      declaration === 'none' ? [] : declaration.split(' ').reduce((entries, token, index, tokens) => (index % 2 === 0 ? [...entries, [token, Number(tokens[index + 1] ?? fallback)] as [string, number]] : entries), [] as [string, number][]);
+    const generated = (content: string): string | null => {
+      if (content === '' || content === 'none' || content === 'normal') return null;
+      let text = '';
+      for (const match of content.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|counter\(\s*([\w-]+)(?:\s*,\s*([\w-]+))?\s*\)|(\S)/g)) {
+        if (match[1] !== undefined || match[2] !== undefined) {
+          text += (match[1] ?? match[2])!.replace(/\\(["'\\])/g, '$1');
+        } else if (match[3] !== undefined && (match[4] === undefined || match[4] === 'decimal' || match[4] === 'decimal-leading-zero')) {
+          const value = counters.get(match[3]) ?? 0;
+          text += match[4] === 'decimal-leading-zero' ? String(value).padStart(2, '0') : String(value);
+        } else {
+          return null;
+        }
+      }
+      return text === '' ? null : text;
+    };
+    const hidden = (element: Element): boolean => element.closest('script, style, noscript, [hidden], .toast:not(.on)') !== null;
+    for (const element of [root, ...Array.from(root.querySelectorAll<Element>('*'))]) {
+      if (hidden(element) || !element.getClientRects().length) continue;
+      const computed = getComputedStyle(element);
+      for (const [name, value] of counterValue(computed.counterReset, 0)) counters.set(name, value);
+      for (const [name, step] of counterValue(computed.counterIncrement, 1)) counters.set(name, (counters.get(name) ?? 0) + step);
+      const own = runs.filter((run) => run.node.parentElement === element);
+      const before = generated(getComputedStyle(element, '::before').content);
+      const after = generated(getComputedStyle(element, '::after').content);
+      if (own.length === 0 || (before === null && after === null)) continue;
+      // 生成文字与元素文字同行时，行盒扩展到元素的内容盒边缘。
+      const boxes = element.getClientRects();
+      const stretch = (rect: [number, number, number, number], left: boolean): [number, number, number, number] => {
+        if (boxes.length !== 1) return rect;
+        return left ? [boxes[0].left, rect[1], rect[0] + rect[2] - boxes[0].left, rect[3]] : [rect[0], rect[1], boxes[0].right - rect[0], rect[3]];
+      };
+      if (before !== null) {
+        const first = own[0]!;
+        first.text = `${before}${first.text}`;
+        first.rects[0] = stretch(first.rects[0]!, true);
+      }
+      if (after !== null) {
+        const last = own.at(-1)!;
+        last.text = `${last.text}${after}`;
+        last.rects[last.rects.length - 1] = stretch(last.rects.at(-1)!, false);
+      }
+    }
+    return runs
+      .map(({ raw: _raw, node: _node, ...run }, order) => ({
+        ...run,
+        order,
+        rects: run.rects.map((rect): [number, number, number, number] => rect.map((value) => Math.round(value * 100) / 100) as [number, number, number, number]),
+      }))
+      // SurfaceView 与原型卡片的 DOM 层级不同；逐条文本对照按实际可见行盒顺序比较。
+      .sort((a, b) => {
+        const firstA = a.rects[0];
+        const firstB = b.rects[0];
+        if (firstA === undefined || firstB === undefined) return a.order - b.order;
+        return firstA[1] - firstB[1] || firstA[0] - firstB[0] || a.order - b.order;
+      })
+      .map(({ order: _order, ...run }) => run);
   }, { selector: target.selector, nth: target.nth, props: [...TEXT_STYLE_PROPS] });
 }
 
@@ -284,8 +341,8 @@ export async function boxReadings(page: Page, targets: readonly BoxTarget[], pro
   }, { targets, props: [...props] });
 }
 
-// DOM 把 JSX 的数值与字面量拆成相邻文本节点；拼接后的盒宽最多相差 0.02 CSS px，且整像素图仍严格比较。
-const nearly = (a: number, b: number): boolean => Math.abs(a - b) <= 0.02;
+// 相邻内联盒各按 1/64 px 取整：文字与 CSS 生成文字分段时，行盒宽最多相差 0.04 CSS px；整像素图仍逐通道严格比较。
+const nearly = (a: number, b: number): boolean => Math.abs(a - b) <= 0.05;
 
 function truncate(text: string): string {
   return text.length > 24 ? `${text.slice(0, 24)}…` : text;

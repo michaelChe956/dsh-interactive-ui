@@ -138,7 +138,7 @@ export function Overlay({ className, style, title, onClose, children }: OverlayP
             </h2>
           )}
           <button type="button" className="iui-surface__close" aria-label="关闭全屏" onClick={requestClose}>
-            ×
+            ✕
           </button>
         </div>
         {children}

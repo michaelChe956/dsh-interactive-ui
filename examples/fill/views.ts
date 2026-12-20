@@ -62,7 +62,7 @@ export const ID = {
   rcForm: 'rc-form', rcOpen: 'rc-open', rcCheckGap: 'rc-check-gap', rcCheckTitle: 'rc-check-title', rcChecks: 'rc-checks',
   rcConclusion: 'rc-conclusion', rcConfirm: 'rc-confirm', rcSubmit: 'rc-submit', rcEdit: 'rc-edit', rcSource: 'rc-source',
   fsHead: 'fs-head', fsIcon: 'fs-icon', fsTitle: 'fs-title', fsTitleMain: 'fs-title-main', fsTitleSub: 'fs-title-sub',
-  fsSpacer: 'fs-spacer', fsPillEdit: 'fs-pill-edit', fsPillCount: 'fs-pill-count', fsPillScore: 'fs-pill-score',
+  fsSpacer: 'fs-spacer', fsPillEdit: 'fs-pill-edit', fsPillCount: 'fs-pill-count', fsPillScore: 'fs-pill-score', fsMain: 'fs-main',
   fsLegend: 'fs-legend', fsLegendOk: 'fs-legend-ok', fsLegendWarn: 'fs-legend-warn', fsLegendErr: 'fs-legend-err',
   fsLegendHint: 'fs-legend-hint', fsSide: 'fs-side', fsCase: 'fs-case', fsCaseTitle: 'fs-case-title',
   fsCaseName: 'fs-case-name', fsCaseMeta: 'fs-case-meta', fsCaseView: 'fs-case-view', fsFile: (index: number) => `fs-file-${index}`,
@@ -184,8 +184,8 @@ export function draftView(input: DraftViewInput): View {
   const components: Component[] = [
     // 内嵌部分
     stack(ID.rc, [
-      ID.rcIntro, ID.rcCase, ID.rcForm, ID.rcOpen, ID.rcCheckGap, ID.rcCheckTitle, ID.rcChecks, ID.rcConclusion, ID.rcConfirm, ID.rcSource,
-      ID.fsHead, ID.fsLegend, ID.fsSide, ID.fsFooter,
+      ID.rcIntro, ID.rcCase, ID.fsHead, ID.fsLegend, ID.fsMain,
+      ID.rcOpen, ID.rcCheckGap, ID.rcCheckTitle, ID.rcChecks, ID.rcConclusion, ID.rcConfirm, ID.rcSource, ID.fsFooter,
     ]),
     text(ID.rcIntro, toSegments(COPY.rc.intro(type))),
     stack(ID.rcCase, [ID.rcCaseTitle, ID.rcCaseMeta, ID.rcCaseView, ID.rcCaseFiles]),
@@ -218,6 +218,7 @@ export function draftView(input: DraftViewInput): View {
     text(ID.fsLegendWarn, [fs.legend.warn]),
     text(ID.fsLegendErr, [fs.legend.err]),
     text(ID.fsLegendHint, [fs.legendHint]),
+    stack(ID.fsMain, [ID.rcForm, ID.fsSide]),
     stack(ID.fsSide, [ID.fsCase, ID.fsCheck]),
     stack(ID.fsCase, [
       ID.fsCaseTitle, ID.fsCaseName, ID.fsCaseMeta, ID.fsCaseView,
@@ -255,7 +256,8 @@ export function draftView(input: DraftViewInput): View {
 
 /** 全屏侧栏的「案例补充信息」：未映射到字段的提取键逐行列出。 */
 function extrasSegments(extras: readonly string[]): Segment[] {
-  const segments: Segment[] = [COPY.rc.fullscreen.extrasTitle, { br: true }];
+  // 文案模块的加粗分段带 kind 字段：渲染器只认 strong 标记，原样传入会被当成普通文字。
+  const segments: Segment[] = [{ text: COPY.rc.fullscreen.extrasTitle.text, strong: true }, { br: true }];
   extras.forEach((line, index) => {
     if (index > 0) segments.push({ br: true });
     segments.push(line);
