@@ -39,6 +39,9 @@ const test = baseTest.extend({
   }, { scope: 'worker' }],
 });
 
+// 定位动作默认不限时：选择器写错时会一直等到整条用例超时。给出上限，让这类错误尽快暴露。
+test.use({ actionTimeout: 60_000 });
+
 /** 守卫用例对照用的两个视口：矩阵首个视口与最小视口。 */
 const PRIMARY = VIEWPORTS[0];
 const SMALLEST = VIEWPORTS[3];

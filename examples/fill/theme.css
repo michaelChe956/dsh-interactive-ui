@@ -757,6 +757,11 @@
   flex-direction: column;
 }
 
+/* 面板只是对话框内部的焦点落点：键盘操作后收回焦点时不应在整块面板外画出焦点环（原型没有）。 */
+.fill-theme.iui-surface--fullscreen .iui-surface__panel:focus-visible {
+  outline: none;
+}
+
 .fill-theme.iui-surface--fullscreen .iui-surface__header {
   display: contents;
 }

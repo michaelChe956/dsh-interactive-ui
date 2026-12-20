@@ -151,7 +151,8 @@ export function referenceDriver(handle: ReferenceHandle): Driver {
     field(scope, key, part = 'value') {
       const fid = fieldId(key);
       const root = scope === 'inline' ? CHAT : '#fillViewer';
-      const selector = part === 'value' ? `${root} .v.edit[data-fid="${fid}"]` : `${root} .fld-rst[data-fid="${fid}"]`;
+      // 原型的还原按钮自己不带 data-fid，只能经由所在字段框定位。
+      const selector = part === 'value' ? `${root} .v.edit[data-fid="${fid}"]` : `${root} .fv-f[data-fid="${fid}"] .fld-rst`;
       return page.locator(selector).last();
     },
     editedCount: (scope) => page.locator(scope === 'inline' ? `${CHAT} .fill-card .edit-badge` : '#fvEditCnt').last(),
