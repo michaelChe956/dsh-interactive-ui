@@ -3,7 +3,4 @@ dist/
 coverage/
 *.tsbuildinfo
 .DS_Store
-test-results/
-playwright-report/
-e2e/artifacts/
 .vitest/
