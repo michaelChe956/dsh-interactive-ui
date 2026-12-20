@@ -138,7 +138,7 @@ export async function bootHost(): Promise<HostState> {
 /** 为一个独立浏览器验收场景重置 mock FIFO；仍使用同一真实 DSH Web 与端口。 */
 export async function restartMockServer(
   state: HostState,
-  options: { sequence?: readonly string[]; toolArguments?: string } = {},
+  options: { sequence?: readonly string[]; toolArguments?: string; dumpMessages?: boolean } = {},
 ): Promise<HostState> {
   await stopProcessGroup(state.mockPid);
   const entry = join(pluginRoot, 'e2e', 'native-mock-server.mjs');
@@ -152,7 +152,10 @@ export async function restartMockServer(
     MOCK_PACKAGE_ENTRY: mockPackageEntry,
   };
   delete env.MOCK_TOOL_ARGUMENTS;
+  delete env.MOCK_DUMP_MESSAGES;
   if (options.toolArguments !== undefined) env.MOCK_TOOL_ARGUMENTS = options.toolArguments;
+  // 只在场景明确需要时记录消息角色与文本摘要；请求头与密钥从不记录
+  if (options.dumpMessages === true) env.MOCK_DUMP_MESSAGES = '1';
   const child = spawn(process.execPath, [entry], {
     cwd: repo,
     env,

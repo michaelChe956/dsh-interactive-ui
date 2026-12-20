@@ -29,8 +29,22 @@ const server = await startMockLlmServer({
   toolArguments: process.env.MOCK_TOOL_ARGUMENTS ?? args,
   successText: process.env.MOCK_SUCCESS_TEXT ?? '模型已完成这次处理',
   chunkSize: 16,
-  // 只记请求序号与脚本结果，不记录请求头、apiKey 或参数内容
-  onEvent: (event) => console.log(JSON.stringify({ mock: 'llm', ...event })),
+  // 只记请求序号与脚本结果，不记录请求头、apiKey 或参数内容；需要时可另记消息角色与文本摘要
+  onEvent: (event) => {
+    console.log(JSON.stringify({ mock: 'llm', ...event }));
+    if (process.env.MOCK_DUMP_MESSAGES !== '1' || event.type !== 'request') return;
+    const body = server.requests.at(-1)?.body;
+    const messages = typeof body === 'object' && body !== null && Array.isArray(body.messages) ? body.messages : [];
+    const summary = messages.map((message) => ({
+      role: message.role,
+      blocks: (Array.isArray(message.content) ? message.content : [{ type: 'text', text: String(message.content ?? '') }]).map((block) => ({
+        type: block.type,
+        name: block.name,
+        text: String(block.text ?? block.partial_json ?? block.content ?? '').slice(0, 200),
+      })),
+    }));
+    console.log(`MOCK_MESSAGES ${JSON.stringify(summary)}`);
+  },
 });
 console.log(`MOCK_READY ${server.baseURL}`);
 const close = async () => {

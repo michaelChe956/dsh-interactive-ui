@@ -126,4 +126,29 @@ test.describe('原生 DSH Web', () => {
     await expect(processToggle).toBeHidden();
     await expect(card.getByRole('radiogroup')).toBeVisible();
   });
+
+  test('编辑选择值后确认继续，真实 Host 投递普通用户消息并启动下一轮', async ({ page }) => {
+    let state = host();
+    state = await restartMockServer(state, { sequence: ['tool_call_success', 'success', 'success'], dumpMessages: true });
+    await openWorkspace(page, state.url);
+    await sendPrompt(page, '请创建一张报销周期选择卡，提供近七天和近三十天两个选项。');
+    const card = page.locator('[data-iui-anchor]');
+    await expect(card.getByRole('radio', { name: '近七天' })).toBeVisible({ timeout: 45_000 });
+    const next = card.getByRole('radio', { name: '近三十天' });
+    await next.check();
+    await expect(next).toBeChecked();
+    await card.getByRole('button', { name: 'analyze', exact: true }).click();
+    const preview = card.locator('[data-iui-preview]');
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText('period = "30d"');
+    await card.getByRole('button', { name: '确认并发送', exact: true }).click();
+    // 这条消息由真实 Host 投递给活跃 Agent，在正文里是一条普通的用户消息
+    const followUp = page.getByText(/来自卡片「原生验收卡片」的继续请求/);
+    await expect(followUp).toBeVisible({ timeout: 20_000 });
+    // 后续轮次完成：正文里有两轮各自的助手回复（会话标题等其他位置不计）
+    await expect(page.locator('p', { hasText: /^模型已完成这次处理$/ })).toHaveCount(2, { timeout: 45_000 });
+    // 模型边界上也能看到：后续请求里带着这条普通用户消息，且只投递了一次
+    const delivered = readFileSync(state.mockLog, 'utf8').split('\n').filter((line) => line.startsWith('MOCK_MESSAGES') && line.includes('继续请求'));
+    expect(delivered).toHaveLength(1);
+  });
 });

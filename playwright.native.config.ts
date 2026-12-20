@@ -12,6 +12,8 @@ export default defineConfig({
   testMatch: /native.*\.spec\.ts/,
   workers: 1,
   timeout: 60_000,
+  // 产物单独放：并行的其他 Playwright 运行共用仓库根的 test-results，会互相覆盖临时 trace 文件
+  outputDir: 'test-results/native',
   // 总预算要覆盖全局 setup 里的打包、安装与启动
   globalTimeout: 480_000,
   reporter: [['list']],
