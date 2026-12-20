@@ -5,7 +5,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
-import { NATIVE_HOST_STATE_FILE, NATIVE_PORT, type HostState } from '../packages/dsh-plugin/e2e/native-host.ts';
+import { NATIVE_HOST_STATE_FILE, NATIVE_PORT, restartMockServer, type HostState } from '../packages/dsh-plugin/e2e/native-host.ts';
 
 test.use({ baseURL: `http://127.0.0.1:${NATIVE_PORT}` });
 
@@ -17,13 +17,16 @@ async function openWorkspace(page: Page, url: string): Promise<void> {
   await page.goto(url);
   const notice = page.getByRole('button', { name: 'Continue' });
   if (await notice.count()) await notice.click();
-  const choose = page.getByRole('button', { name: /Choose workspace/ });
-  if (await choose.count()) {
-    await choose.click();
+  const composer = page.locator('[data-composer-input]');
+  await expect(composer).toBeVisible();
+  if (await composer.getAttribute('data-phase') === 'inert') {
+    await page.getByRole('button', { name: /Choose workspace/ }).click();
     const picker = page.getByRole('dialog');
     await picker.getByRole('button', { name: 'workspace', exact: true }).click();
     await picker.getByRole('button', { name: 'Open', exact: true }).click();
   }
+  const newSession = page.getByRole('button', { name: 'New Session', exact: true });
+  if (await newSession.count()) await newSession.click();
   await expect(page.getByRole('textbox', { name: /Describe what you want/ })).toBeVisible();
 }
 
@@ -95,5 +98,17 @@ test.describe('原生 DSH Web', () => {
     await expect(card.getByRole('radio', { name: '近七天' })).toBeVisible({ timeout: 20_000 });
     await expect(card.getByRole('radio', { name: '近三十天' })).toBeVisible();
     expect(readFileSync(state.mockLog, 'utf8')).toContain('"scriptBehavior":"tool_call_success"');
+  });
+
+  test('正文有且仅有一张带两项单选项的选择卡', async ({ page }) => {
+    let state = host();
+    state = await restartMockServer(state, { sequence: ['tool_call_success', 'success'] });
+    await openWorkspace(page, state.url);
+    await sendPrompt(page, '请创建一张报销周期选择卡，提供近七天和近三十天两个选项。');
+    const cards = page.locator('[data-iui-anchor]');
+    await expect(cards).toHaveCount(1, { timeout: 45_000 });
+    await expect(cards.getByRole('radiogroup')).toBeVisible({ timeout: 20_000 });
+    await expect(cards.getByRole('radio', { name: '近七天' })).toBeChecked();
+    await expect(cards.getByRole('radio', { name: '近三十天' })).not.toBeChecked();
   });
 });

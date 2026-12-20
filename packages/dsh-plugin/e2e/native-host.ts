@@ -135,6 +135,48 @@ export async function bootHost(): Promise<HostState> {
   return { pid, mockPid: mock.pid ?? 0, home, url, log, mockBaseURL, mockLog };
 }
 
+/** 为一个独立浏览器验收场景重置 mock FIFO；仍使用同一真实 DSH Web 与端口。 */
+export async function restartMockServer(
+  state: HostState,
+  options: { sequence?: readonly string[]; toolArguments?: string } = {},
+): Promise<HostState> {
+  await stopProcessGroup(state.mockPid);
+  const entry = join(pluginRoot, 'e2e', 'native-mock-server.mjs');
+  const mockLog = state.mockLog;
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    MOCK_PORT: new URL(state.mockBaseURL).port,
+    MOCK_API_KEY: 'mock-key',
+    MOCK_SEQUENCE: options.sequence?.join(',') ?? 'tool_call_success,success',
+    MOCK_REPEAT_LAST: '1',
+    MOCK_PACKAGE_ENTRY: mockPackageEntry,
+  };
+  delete env.MOCK_TOOL_ARGUMENTS;
+  if (options.toolArguments !== undefined) env.MOCK_TOOL_ARGUMENTS = options.toolArguments;
+  const child = spawn(process.execPath, [entry], {
+    cwd: repo,
+    env,
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  const collect = (chunk: Buffer | string): void => {
+    output += String(chunk);
+    writeFileSync(mockLog, output);
+  };
+  child.stdout?.on('data', collect);
+  child.stderr?.on('data', collect);
+  const deadline = Date.now() + 20_000;
+  while (!output.includes('MOCK_READY') && Date.now() < deadline && child.exitCode === null) await delay(100);
+  if (!output.includes('MOCK_READY')) {
+    await stopProcessGroup(child.pid ?? 0);
+    throw new Error('官方 Messages 假模型重启失败');
+  }
+  const updated = { ...state, mockPid: child.pid ?? 0, mockLog };
+  writeFileSync(NATIVE_HOST_STATE_FILE, JSON.stringify(updated));
+  return updated;
+}
+
 /** 关停整个进程组并删除这次用的 DSH_HOME。 */
 export async function stopHost(state: HostState): Promise<void> {
   await stopProcessGroup(state.pid);
