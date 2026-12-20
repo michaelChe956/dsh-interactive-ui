@@ -108,6 +108,28 @@ function safeOperationSummary(status: OperationStatus): string {
   return `宿主已返回${STATUS_LABEL[status]}回执`;
 }
 
+/** 已发出执行的阶段：这些阶段的操作状态以控制器快照为准。 */
+const TRACKS_RECEIPT: Readonly<Record<ActionPhase, boolean>> = {
+  receipt: true,
+  executing: true,
+  failed: true,
+  idle: false,
+  unavailable: false,
+  preparing: false,
+  'awaiting-confirmation': false,
+};
+
+/**
+ * 已发出执行的动作以控制器快照为准：控制器收到 ui_operation 事件后会自己回查，把同一操作号的最新回执
+ * 合并进快照再通知订阅者。出口每次渲染都读快照里的回执，不用执行当时记下的那一份，用户不必再点查询；
+ * 执行请求在途时快照里已有回执，同样按回执显示。
+ */
+function settledRecord(controller: SurfaceController, record: ActionRecord): ActionRecord {
+  if (!TRACKS_RECEIPT[record.phase] || record.operationId === undefined) return record;
+  const receipt = controller.snapshot.receipts?.find((item) => item.operationId === record.operationId);
+  return receipt === undefined ? record : { ...record, phase: 'receipt', receipt };
+}
+
 interface ActionOutletHook {
   readonly hub: ActionHub;
   readonly records: Readonly<Record<string, ActionRecord>>;
@@ -300,13 +322,7 @@ export function useActionOutlet(controller: SurfaceController, actionClient?: Ac
   const stateOf = useCallback(
     (actionId: string): ActionState => {
       const current = records[actionId];
-      if (current !== undefined) {
-        const receipt = current.operationId === undefined ? undefined : controller.snapshot.receipts?.find((item) => item.operationId === current.operationId);
-        if (receipt !== undefined && current.phase !== 'awaiting-confirmation' && current.phase !== 'preparing') {
-          return { ...current, phase: 'receipt', receipt };
-        }
-        return current;
-      }
+      if (current !== undefined) return settledRecord(controller, current);
       const descriptor = descriptorOf(controller, actionId);
       if (actionClient === undefined && descriptor !== undefined && descriptor.kind !== 'local') {
         return descriptor.executable
@@ -360,8 +376,9 @@ function IssueList({ title, issues }: { title: string; issues: readonly Confirma
 
 /** 固定动作出口 UI：确认面板和回执只展示安全字段，不展示宿主回执的任意内容。 */
 export function ActionOutletView({ records, hub, controller }: { records: Readonly<Record<string, ActionRecord>>; hub: ActionHub; controller: SurfaceController }): ReactElement | null {
-  const entries = Object.entries(records);
-  const persisted = entries.filter(([, record]) => record.phase !== 'idle');
+  const persisted = Object.entries(records)
+    .map(([actionId, record]) => [actionId, settledRecord(controller, record)] as const)
+    .filter(([, record]) => record.phase !== 'idle');
   if (persisted.length === 0) return null;
   return (
     <div className="iui-action-outlet" data-iui-actions="">

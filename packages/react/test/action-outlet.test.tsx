@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /** 外壳动作出口行为：动作统一发起、确认、幂等重试与安全回执。 */
-import { fireEvent, render, screen, waitFor, cleanup } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ActionClient } from '@iui/core';
 import type { ActionDescriptor, Confirmation, Receipt, SurfaceSnapshot } from '@iui/protocol';
@@ -53,8 +53,10 @@ function confirmation(overrides: Partial<Confirmation> = {}): Confirmation {
   };
 }
 
-function receipt(status: Receipt['status'], operationId = 'op_0123456789abcdef01234567'): Receipt {
-  return { operationId, actionId: 'send', status, statusVersion: 1, revision: 1 };
+const OPERATION_ID = 'op_0123456789abcdef01234567';
+
+function receipt(status: Receipt['status'], operationId = OPERATION_ID, statusVersion = 1): Receipt {
+  return { operationId, actionId: 'send', status, statusVersion, revision: 1 };
 }
 
 function fakeClient(options: {
@@ -62,20 +64,44 @@ function fakeClient(options: {
   execute?: Receipt;
   getOperation?: Receipt;
   canRun?: ReturnType<typeof vi.fn>;
+  /** 出口的订阅；真实 ActionClient 透传控制器的通知。 */
+  subscribe?: (listener: () => void) => () => void;
 } = {}): { client: ActionClient; prepare: ReturnType<typeof vi.fn>; execute: ReturnType<typeof vi.fn>; getOperation: ReturnType<typeof vi.fn>; newOperationId: ReturnType<typeof vi.fn> } {
   const prepare = vi.fn(async () => ({ ok: true as const, value: options.prepare ?? confirmation() }));
   const execute = vi.fn(async () => ({ ok: true as const, value: options.execute ?? receipt('succeeded') }));
   const getOperation = vi.fn(async () => ({ ok: true as const, value: options.getOperation ?? receipt('succeeded') }));
-  const newOperationId = vi.fn(() => 'op_0123456789abcdef01234567');
+  const newOperationId = vi.fn(() => OPERATION_ID);
   const client = {
     canRun: options.canRun ?? vi.fn(() => ({ available: true, descriptor: ACTION, requiresConfirmation: true })),
     prepare,
     execute,
     getOperation,
     newOperationId,
-    subscribe: vi.fn(() => () => undefined),
+    subscribe: options.subscribe ?? vi.fn(() => () => undefined),
   } as unknown as ActionClient;
   return { client, prepare, execute, getOperation, newOperationId };
+}
+
+/** 从点击按钮走到执行请求返回。 */
+async function runToReceipt(harness: ReturnType<typeof fakeClient>): Promise<void> {
+  fireEvent.click(screen.getByRole('button', { name: '发送摘要' }));
+  await waitFor(() => expect(harness.prepare).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByRole('button', { name: '确认并执行' }));
+  await waitFor(() => expect(harness.execute).toHaveBeenCalledTimes(1));
+}
+
+/** 控制器收到 ui_operation 事件后自己回查，把同一操作号的回执合并进快照并通知订阅者。 */
+function mergeReceipt(fake: FakeSurfaceController, next: Receipt): void {
+  act(() => fake.update({ snapshot: { ...fake.snapshot, receipts: [next] } }));
+}
+
+/** 由用例决定何时兑现的执行结果：react 包的编译目标没有 Promise.withResolvers。 */
+function deferred<T>(): { readonly promise: Promise<T>; resolve(value: T): void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
 describe('ActionOutlet', () => {
@@ -154,5 +180,61 @@ describe('ActionOutlet', () => {
     await waitFor(() => expect(harness.getOperation).toHaveBeenCalledTimes(1));
     expect(harness.getOperation).toHaveBeenCalledWith('op_0123456789abcdef01234567');
     expect(harness.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('控制器合并同一操作号的成功回执后，不点查询出口也更新到终态，终态后不再有查询入口', async () => {
+    const fake = new FakeSurfaceController(snapshot());
+    const harness = fakeClient({ execute: receipt('pending'), subscribe: (listener) => fake.subscribe(listener) });
+    render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    await runToReceipt(harness);
+    expect(screen.getByText(/发送摘要：处理中/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '查询状态' })).toBeTruthy();
+
+    mergeReceipt(fake, receipt('succeeded', OPERATION_ID, 2));
+
+    await waitFor(() => expect(screen.getByText(/发送摘要：成功/)).toBeTruthy());
+    expect(harness.getOperation).not.toHaveBeenCalled();
+    expect(harness.execute).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: '查询状态' })).toBeNull();
+  });
+
+  it.each([
+    ['failed', '失败', false],
+    ['partial', '部分生效', false],
+    ['unknown', '结果待核对', true],
+  ] as const)('控制器合并同一操作号的 %s 回执后出口显示「%s」', async (status, label, unsettled) => {
+    const fake = new FakeSurfaceController(snapshot());
+    const harness = fakeClient({ execute: receipt('pending'), subscribe: (listener) => fake.subscribe(listener) });
+    render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    await runToReceipt(harness);
+
+    mergeReceipt(fake, receipt(status, OPERATION_ID, 2));
+
+    await waitFor(() => expect(screen.getByText(new RegExp(`发送摘要：${label}`))).toBeTruthy());
+    expect(harness.getOperation).not.toHaveBeenCalled();
+    expect(harness.execute).toHaveBeenCalledTimes(1);
+    // 结果待核对不是终态：只能用同一操作号继续查询，不发第二次执行。
+    expect(screen.queryByRole('button', { name: '查询状态' }) !== null).toBe(unsettled);
+  });
+
+  it('执行请求尚未返回时控制器已合并同一操作号的回执，出口按控制器回执显示', async () => {
+    const fake = new FakeSurfaceController(snapshot());
+    const harness = fakeClient({ subscribe: (listener) => fake.subscribe(listener) });
+    const reply = deferred<{ ok: true; value: Receipt }>();
+    harness.execute.mockReturnValue(reply.promise);
+    render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    fireEvent.click(screen.getByRole('button', { name: '发送摘要' }));
+    await waitFor(() => expect(harness.prepare).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: '确认并执行' }));
+    await waitFor(() => expect(harness.execute).toHaveBeenCalledTimes(1));
+    expect(screen.getByText(/发送摘要：正在执行/)).toBeTruthy();
+
+    mergeReceipt(fake, receipt('succeeded'));
+
+    await waitFor(() => expect(screen.getByText(/发送摘要：成功/)).toBeTruthy());
+    expect(screen.queryByRole('button', { name: '查询状态' })).toBeNull();
+    expect(harness.getOperation).not.toHaveBeenCalled();
+    await act(async () => reply.resolve({ ok: true, value: receipt('succeeded') }));
+    expect(screen.getByText(/发送摘要：成功/)).toBeTruthy();
   });
 });
