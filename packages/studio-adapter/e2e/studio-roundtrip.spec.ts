@@ -18,6 +18,9 @@ const CONVERSATION_ID = 'conv_e2e_1';
 const SURFACE_ID = 'sf_e2e1';
 const EVENTS = ['ui_created', 'ui_updated', 'ui_closed', 'ui_operation'] as const;
 
+/** 假服务地址：与配置里的 baseURL 一致（默认 5183，可用环境变量换端口）。 */
+const SERVICE_BASE_URL = `http://127.0.0.1:${process.env['IUI_STUDIO_E2E_PORT'] ?? 5183}`;
+
 /** 页面内发起 fetch 的传输：请求与响应都经浏览器网络栈。 */
 function browserTransport(page: Page): StudioTransport {
   return async (request) => {
@@ -116,7 +119,7 @@ async function roundtripCase({ page }: { page: Page }): Promise<void> {
 
   const port: StudioHostPort = createStudioHostPort({
     transport: browserTransport(page),
-    baseUrl: 'http://127.0.0.1:5183',
+    baseUrl: SERVICE_BASE_URL,
     conversationId: CONVERSATION_ID,
     subscribeFrames: (handler) => {
       deliver = handler;
@@ -191,7 +194,7 @@ async function roundtripCase({ page }: { page: Page }): Promise<void> {
   await page.reload();
   const reloadedPort = createStudioHostPort({
     transport: browserTransport(page),
-    baseUrl: 'http://127.0.0.1:5183',
+    baseUrl: SERVICE_BASE_URL,
     conversationId: CONVERSATION_ID,
   });
   const restored = await reloadedPort.load(SURFACE_ID);
@@ -215,7 +218,7 @@ async function reconnectCase({ page }: { page: Page }): Promise<void> {
 
   const port: StudioHostPort = createStudioHostPort({
     transport: browserTransport(page),
-    baseUrl: 'http://127.0.0.1:5183',
+    baseUrl: SERVICE_BASE_URL,
     conversationId: CONVERSATION_ID,
     subscribeFrames: (handler) => {
       deliver = handler;
