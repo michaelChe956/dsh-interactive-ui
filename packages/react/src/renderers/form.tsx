@@ -197,6 +197,28 @@ function cached<T>(cache: Map<string, T>, key: string, build: () => T): T {
 
 const schemaCache = new Map<string, JsonSchema>();
 
+/** 就地删除 Schema 副本里某个取值的 format 关键字。 */
+function dropFormat(node: unknown, format: string): void {
+  if (!isPlainObject(node)) {
+    return;
+  }
+  if (node['format'] === format) {
+    delete node['format'];
+  }
+  for (const key of ['properties', 'items']) {
+    const child = node[key];
+    if (isPlainObject(child)) {
+      if (key === 'items') {
+        dropFormat(child, format);
+      } else {
+        for (const sub of Object.values(child)) {
+          dropFormat(sub, format);
+        }
+      }
+    }
+  }
+}
+
 interface Labels {
   readonly schema: unknown;
   readonly bind: Bind;
@@ -223,6 +245,8 @@ function labelledSchema(props: Props, bind: Bind): JsonSchema {
           node['title'] = label;
         }
       }
+      // 协议的 decimal 不是 JSON Forms 认识的格式（金额按十进制字符串处理）：去掉，免得校验器每次编译都告警。
+      dropFormat(copy, 'decimal');
       return copy as JsonSchema;
     },
   );

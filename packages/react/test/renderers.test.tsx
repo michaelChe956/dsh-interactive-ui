@@ -956,6 +956,20 @@ describe('Form', () => {
     expect(values.every((value) => value.getAttribute('contenteditable') === 'false')).toBe(true);
     expect(readonly.querySelector('input, button')).toBeNull();
     expect(values.map((value) => value.textContent)).toContain('张三');
+    // 只读标题：物化元数据的标签就是地址，所以取 Schema 的 title；行叶子按行顺序平铺。
+    expect([...readonly.querySelectorAll('.iui-field__label')].map((label) => label.textContent)).toEqual([
+      '姓名',
+      '金额',
+      '数量',
+      '急件',
+      '类型',
+      '日期',
+      '标签',
+      '项目',
+      '行数量',
+      '项目',
+      '行数量',
+    ]);
     expect(unknownText(mount([form({ schema: { type: 'object', properties: [] } })]).container)).toBe('无法显示的内容');
   });
 });
