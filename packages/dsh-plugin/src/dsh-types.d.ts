@@ -186,8 +186,10 @@ declare module '@deepseek-ai/dsh-agent' {
     readonly id: SessionId;
     readonly session: Session;
     readonly inbox: {
-      readonly 'next-turn': readonly UserMessage[];
-      readonly 'next-step': readonly UserMessage[];
+      /** 等着各自开一轮的提示。 */
+      readonly nextTurn: readonly UserMessage[];
+      /** 等着下一个步骤边界的输入。 */
+      readonly nextStep: readonly UserMessage[];
     };
     /** 排队一条普通的下一轮提示词并唤醒驱动器；排队成功只表示已接收。 */
     followup(message: UserMessage): void;

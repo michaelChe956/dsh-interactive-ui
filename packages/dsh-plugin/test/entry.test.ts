@@ -139,15 +139,18 @@ describe('投递目标适配', () => {
   it('活着的 Agent：收件箱与日志按消息标识查找，投递原样交给 followup', () => {
     const followup = vi.fn();
     const message = { id: 'm1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] };
+    // 形状取自锁版 dsh-agent 的 Inbox：两个只读数组 nextTurn / nextStep，没有按目标取值的索引签名
+    const steered = { id: 'm3', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '引导' }] };
     const agent = {
       id: 's1',
-      inbox: { 'next-turn': [message], 'next-step': [] },
+      inbox: { nextTurn: [message], nextStep: [steered] },
       session: { snapshotEvents: () => [{ type: 'user/message', seq: 1, time: 0, data: { id: 'm0' } }] },
       followup,
     };
     const target = deliveryTargetOf(agent as never);
     expect(target).not.toBeUndefined();
     expect(target?.inboxHas('m1')).toBe(true);
+    expect(target?.inboxHas('m3')).toBe(true);
     expect(target?.inboxHas('m2')).toBe(false);
     expect(target?.logHasMessage('m0')).toBe(true);
     expect(target?.logHasMessage('m1')).toBe(false);

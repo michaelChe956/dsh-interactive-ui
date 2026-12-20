@@ -44,8 +44,9 @@ const CLEANUP_INTERVAL_MS = 10 * 60_000;
 /** 把一个活着的 Agent 适配成卡片所属会话的投递目标；消息按受理时冻结的原样投递，标识不变。 */
 export function deliveryTargetOf(agent: Agent | undefined): DeliveryTarget | undefined {
   if (agent === undefined) return undefined;
+  // 锁版 dsh-agent 的 Inbox 以 nextTurn / nextStep 两个只读数组暴露待处理消息
   const inboxHas = (messageId: string): boolean =>
-    [...agent.inbox['next-turn'], ...agent.inbox['next-step']].some((message) => message.id === messageId);
+    [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some((message) => message.id === messageId);
   return {
     inboxHas,
     logHasMessage: (messageId) =>
