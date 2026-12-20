@@ -1,0 +1,27 @@
+/* 宿主根与 React 主题端口（Theme.className）共用此可信类名。
+ * SurfaceView 的默认变量是行内样式，限定在示例主题内覆盖它们。
+ */
+.fill-theme {
+  --ink: #1f2430 !important;
+  --ink2: #4a5265 !important;
+  --mut: #8a92a6 !important;
+  --line: #e3e6ee !important;
+  --bg: #f3f5f9 !important;
+  --card: #fff !important;
+  --blue: #2f5ce6 !important;
+  --blue-soft: #eaf0ff !important;
+  --green: #0f8a5f !important;
+  --green-soft: #e6f5ee !important;
+  --orange: #c96a11 !important;
+  --orange-soft: #fdf1e3 !important;
+  --red: #c23a3a !important;
+  --red-soft: #fbebeb !important;
+  --purple: #6b46c1 !important;
+  --purple-soft: #f1ecfa !important;
+  --shadow: 0 1px 3px rgba(30,40,70,.06),0 6px 18px rgba(30,40,70,.05) !important;
+  --iui-font: "PingFang SC","Microsoft YaHei",sans-serif !important;
+  --iui-font-mono: ui-monospace,Menlo,monospace !important;
+  --iui-font-size: 14px !important;
+  font-family: var(--iui-font);
+  font-size: var(--iui-font-size);
+}
