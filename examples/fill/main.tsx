@@ -13,7 +13,7 @@ import type { SurfaceSnapshot } from '@iui/protocol';
 import '@iui/react/theme.css';
 import './shell.css';
 import './theme.css';
-import { FLOW_NODES, QA_COPY, flowActionCopy, flowCardCopy, flowPopupSub, qaScriptOf, verdictCardState } from './data/approval.js';
+import { FLOW_NODES, QA_COPY, flowActionCopy, flowCardCopy, flowPopupSub, qaScriptOf, stageClassName, verdictCardState } from './data/approval.js';
 import { CAPABILITY_GROUPS, FILL_SKILL_ID, type Capability } from './data/capabilities.js';
 import type { ReceiptState } from './data/copy.js';
 import { DraftController } from './controller.js';
@@ -122,7 +122,7 @@ function FlowCard({ surfaceId, demo, inPopup }: {
         </div>
         <div className="qf-list">
           {card.stages.map((stage) => (
-            <div key={stage.key} className={`qf-stage${stage.highlighted ? ' hl' : ''}`}>
+            <div key={stage.key} className={stageClassName(stage)}>
               <div className={`qf-stage-h ${stage.status}`} onClick={act(() => demo.openFlowStage(stage.key))}>
                 <span>{stage.icon}</span><span>{stage.label}</span><span className="qf-stage-s">{stage.statusLabel}</span>
               </div>

@@ -464,7 +464,7 @@ export class FillDemo {
       case 'leader': this.startApproval('A1'); return;
       case 'risk': this.startApproval('A2'); return;
       case 'progress':
-      case 'query-flow': this.queryFlow(); return;
+      case 'query-flow': this.queryFlow(surfaceId); return;
       case 'open-flow': this.openFlowPopup(); return;
       case 'resubmit': this.resubmit(surfaceId); return;
       default: return;
@@ -784,16 +784,24 @@ export class FillDemo {
     return this.receipts.at(-1)?.surfaceId ?? '';
   }
 
-  /** 只读的进度查询：加载后给出全流程进度卡，不改任何数据或版本。 */
-  queryFlow(): void {
-    const orderId = this.receipts.at(-1)?.info.id ?? '';
+  /**
+   * 只读的进度查询：加载后给出全流程进度卡，不改任何数据或版本。
+   *
+   * 查询发起时记下加载提示与目标回执：期间用户可能发起审批，完成时按编号原位替换加载提示，
+   * 不动最后一条消息。查询的单号与流程卡一致，都取固定的流程案例。
+   */
+  queryFlow(surfaceId?: string): void {
+    const orderId = this.flowCase.id;
+    const target = surfaceId !== undefined && this.receipts.some((item) => item.surfaceId === surfaceId)
+      ? surfaceId
+      : this.latestReceiptId();
+    const loadingId = this.nextId('m');
     this.push({
-      id: this.nextId('m'), role: 'ai', kind: 'rich',
+      id: loadingId, role: 'ai', kind: 'rich',
       segments: [{ loading: true }, QA_COPY.queryLoadingLead, { strong: orderId }, QA_COPY.queryLoadingTail],
     });
     this.after(TIMING.query, () => {
-      this.pop();
-      this.push({ id: this.nextId('m'), role: 'ai', kind: 'block', wide: true, block: { kind: 'flow-card', surfaceId: this.latestReceiptId() } });
+      this.replace(loadingId, { id: this.nextId('m'), role: 'ai', kind: 'block', wide: true, block: { kind: 'flow-card', surfaceId: target } });
     });
   }
 
@@ -820,6 +828,17 @@ export class FillDemo {
 
   private pop(): void {
     this.update({ messages: this.stateValue.messages.slice(0, -1), scrollTick: this.stateValue.scrollTick + 1 });
+  }
+
+  /** 按编号原位替换一条消息：找不到就不动，不影响期间追加的其他消息。 */
+  private replace(id: string, message: Message): void {
+    const index = this.stateValue.messages.findIndex((item) => item.id === id);
+    if (index < 0) {
+      return;
+    }
+    const messages = [...this.stateValue.messages];
+    messages[index] = message;
+    this.update({ messages, scrollTick: this.stateValue.scrollTick + 1 });
   }
 
   private toast(text: string): void {

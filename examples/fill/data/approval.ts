@@ -248,9 +248,11 @@ export function flowActionCopy(
   const node = FLOW_NODES.find((item) => item.id === action.nodeId)!;
   const current = FLOW_NODES.find((item) => item.id === state.current)!;
   const rejected = action.operation === 'reject';
+  // 原型判定「全流程已处理完毕」还要当前环节已完成：只比对环节编号会把旧流转卡说成已处理完毕。
+  const currentDone = (state.statuses[current.id] ?? 'todo') === 'done';
   const approve = rejected
     ? { text: `✗ ${node.name} 已驳回，可重新处理`, action: `↺ 重新处理${node.name} →`, rejected: true, target: node.id }
-    : current.id === node.id
+    : current.id === node.id && currentDone
       ? { text: `🏁 ${flowCase.product} 全流程已处理完毕，可查看完整流转记录`, action: '查看全流程进度 →', rejected: false, target: null }
       : {
         text: `👉 下一步：${current.name}（${current.owner}）— ${current.stage === 'A' ? 'AI 将引导你逐步完成审批' : 'AI 将引导你逐步完成处理'}`,
@@ -337,6 +339,11 @@ export interface FlowCardCopy {
   readonly currentId: string;
   readonly ops: readonly FlowCardOp[];
   readonly source: string;
+}
+
+/** 阶段高亮的类名：原型的 .qf-stage.hl，样式在 shell.css 里。 */
+export function stageClassName(stage: FlowStageCopy): string {
+  return `qf-stage${stage.highlighted ? ' hl' : ''}`;
 }
 
 /** highlight 是点选高亮的阶段（原型 QF_STAGE_HL）；没有则为 null。 */

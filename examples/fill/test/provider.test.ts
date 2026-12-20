@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SurfaceController } from '@iui/core';
 import { COMPONENT_TYPES, validateSnapshot, type Component, type SurfaceSnapshot } from '@iui/protocol';
-import { FLOW_NODES, flowActionCopy, flowCardCopy, flowPopupSub, qaScriptOf, verdictCardState } from '../data/approval.js';
+import { FLOW_NODES, flowActionCopy, flowCardCopy, flowPopupSub, qaScriptOf, stageClassName, verdictCardState } from '../data/approval.js';
 import { COPY } from '../data/copy.js';
 import { getTemplate, TEMPLATE_KEYS, type TemplateKey } from '../data/templates.js';
 import {
@@ -784,5 +784,60 @@ describe('S11 回执的审批路径', () => {
     demo.startApproval('A2');
     expect(demo.getState().qa?.nodeId).toBe('A2');
     expect(outline(demo).at(-1)).toBe('ai:block(qstep)');
+  });
+
+  it('阶段高亮：类名带 hl，样式表里有对应的高亮规则', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    demo.openFlowStage('A');
+    const view = demo.flowView(receipt);
+    if (view === undefined) throw new Error('回执没有流程数据');
+    const stages = flowCardCopy(view.flow, view.flowCase, view.highlight).stages;
+    const highlighted = stages.find((stage) => stage.highlighted);
+    if (highlighted === undefined) throw new Error('没有高亮的阶段');
+    // 实际渲染用的类名：高亮阶段带 hl，其余不带
+    expect(stageClassName(highlighted)).toBe('qf-stage hl');
+    expect(stageClassName(stages.find((stage) => !stage.highlighted)!)).toBe('qf-stage');
+  });
+
+  it('流转卡：当前环节还没完成时不误示「全流程已处理完毕」', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    const view = demo.flowView(receipt);
+    if (view === undefined) throw new Error('回执没有流程数据');
+    // 流程还停在部门领导审批（进行中）：A1 的流转卡不能说全流程已处理完毕
+    const copy = flowActionCopy(view.flow, { nodeId: 'A1', operation: 'next', time: '02-20 10:00' }, view.flowCase);
+    expect(copy.approve.text).not.toContain('全流程已处理完毕');
+    expect(copy.approve.text).toContain('下一步');
+  });
+
+  it('进度查询：加载提示原位换成进度卡，期间发起的审批不被删掉', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    demo.intent(receipt, 'progress');
+    expect(outline(demo).at(-1)).toMatch(/^ai:rich\( 正在查询工单 /);
+    const loadingIndex = outline(demo).length - 1;
+    // 查询期间用户点了「开始客服风险审批」
+    demo.intent(receipt, 'risk');
+    vi.advanceTimersByTime(TIMING.query);
+    const after = outline(demo);
+    // 加载提示原位换成进度卡，问答卡留在原处
+    expect(after[loadingIndex]).toBe('ai:block(flow-card)');
+    expect(after.slice(loadingIndex + 1)).toEqual(['me:处理「客服风险审批」环节', 'ai:block(intro)', 'ai:block(qstep)']);
+  });
+
+  it('进度查询的单号与流程卡一致：非基础类型也用固定流程案例的单号', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo, 'modify');
+    expect(cellValues(demo.snapshotOf(receipt))[0]).toBe('GBJ202-DEMO07');
+    demo.intent(receipt, 'progress');
+    const loading = demo.getState().messages.at(-1);
+    if (loading === undefined || loading.kind !== 'rich') throw new Error('没有加载提示');
+    expect(plain(loading.segments)).toContain('GGX202-DEMO01');
+    expect(plain(loading.segments)).not.toContain('GBJ202-DEMO07');
+    vi.advanceTimersByTime(TIMING.query);
+    const view = demo.flowView(receipt);
+    expect(view?.flowCase.id).toBe('GGX202-DEMO01');
+    expect(flowCardCopy(view!.flow, view!.flowCase, view!.highlight).caseId).toBe('GGX202-DEMO01');
   });
 });
