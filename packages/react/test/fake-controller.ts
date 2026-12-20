@@ -177,11 +177,13 @@ export class FakeSurfaceController {
     return unused('humanTouched');
   }
 
-  edit(): ValueOf<'edit'> {
+  edit(...args: Parameters<Real['edit']>): ValueOf<'edit'> {
+    void args;
     return unused('edit');
   }
 
-  reset(): ValueOf<'reset'> {
+  reset(...args: Parameters<Real['reset']>): ValueOf<'reset'> {
+    void args;
     return unused('reset');
   }
 
@@ -193,20 +195,24 @@ export class FakeSurfaceController {
     return unused('confirmResetAll');
   }
 
-  beginComposition(): ValueOf<'beginComposition'> {
-    return unused('beginComposition');
+  beginComposition(...args: Parameters<Real['beginComposition']>): ValueOf<'beginComposition'> {
+    void args;
+    unused('beginComposition');
   }
 
-  updateComposition(): ValueOf<'updateComposition'> {
-    return unused('updateComposition');
+  updateComposition(...args: Parameters<Real['updateComposition']>): ValueOf<'updateComposition'> {
+    void args;
+    unused('updateComposition');
   }
 
-  endComposition(): ValueOf<'endComposition'> {
+  endComposition(...args: Parameters<Real['endComposition']>): ValueOf<'endComposition'> {
+    void args;
     return unused('endComposition');
   }
 
-  blur(): ValueOf<'blur'> {
-    return unused('blur');
+  blur(...args: Parameters<Real['blur']>): ValueOf<'blur'> {
+    void args;
+    unused('blur');
   }
 
   flush(): ValueOf<'flush'> {
