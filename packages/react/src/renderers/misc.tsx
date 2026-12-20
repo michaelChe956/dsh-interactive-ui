@@ -1,0 +1,407 @@
+/**
+ * 附件与核对渲染器：FileList、FileUpload、Issues、ActionBar、Button、Receipt。
+ *
+ * 附件只显示宿主给的文件引用；选择与打开都是本地动作：组件发出 local-action 意图，由宿主决定做什么，
+ * 再把新的文件引用经数据或视图送回来。动作类组件每个只能发出自己声明的那个 actionId；整卡提交、
+ * 全量还原与重新校验由外壳独占，不是组件意图。
+ */
+import { useId, type ReactElement } from 'react';
+import { Unknown, isPlainObject, type RendererContext, type RendererDefinition } from '../catalog.js';
+import {
+  EMPTY,
+  PushButton,
+  cx,
+  formatBytes,
+  isNumber,
+  isPointer,
+  isText,
+  optionalFlag,
+  optionalPick,
+  optionalText,
+  pick,
+  readIssues,
+  type ButtonVariant,
+  type DeclaredIssue,
+  type Props,
+} from './shared.js';
+
+/** 发出组件自己声明的本地动作；没有声明 actionId 时什么都不发。 */
+function emitAction(props: Props, ctx: RendererContext, payload: unknown): unknown {
+  if (props.actionId === undefined) {
+    return undefined;
+  }
+  return ctx.emit({ type: 'local-action', actionId: props.actionId, payload });
+}
+
+// ---------- 附件 ----------
+
+interface FileItem {
+  readonly id: string;
+  readonly name: string;
+  readonly mimeType: string | undefined;
+  readonly size: number | undefined;
+}
+
+/** 文件引用清单：每项至少有名字；形状不对时返回 null。 */
+function readFiles(value: unknown): readonly FileItem[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const files: FileItem[] = [];
+  for (const item of value) {
+    if (!isPlainObject(item) || !isText(item['name'])) {
+      return null;
+    }
+    const size = item['size'];
+    files.push({
+      id: isText(item['id']) ? item['id'] : item['name'],
+      name: item['name'],
+      mimeType: isText(item['mimeType']) ? item['mimeType'] : undefined,
+      size: isNumber(size) && size >= 0 ? size : undefined,
+    });
+  }
+  return files;
+}
+
+const extension = (name: string): string => {
+  const match = /\.([A-Za-z0-9]{1,4})$/.exec(name);
+  return match?.[1]?.toUpperCase() ?? 'FILE';
+};
+
+interface FileListProps {
+  readonly label: string | undefined;
+  readonly files: readonly FileItem[];
+  /** 申请打开某个文件引用。 */
+  readonly open: ((file: FileItem) => void) | undefined;
+}
+
+function FileListView({ label, files, open }: FileListProps): ReactElement {
+  const titleId = useId();
+  return (
+    <div className="iui-file-list">
+      {label === undefined ? null : (
+        <div className="iui-file-list__title" id={titleId}>
+          {label}
+        </div>
+      )}
+      {files.length === 0 ? (
+        <p className="iui-file-list__empty">暂无附件</p>
+      ) : (
+        <ul className="iui-file-list__items" aria-labelledby={label === undefined ? undefined : titleId}>
+          {files.map((file, index) => (
+            <li key={`${file.id}:${index}`} className="iui-file-list__item">
+              <span className="iui-file-list__icon" aria-hidden="true">
+                {extension(file.name)}
+              </span>
+              <span className="iui-file-list__body">
+                <span className="iui-file-list__name">{file.name}</span>
+                <span className="iui-file-list__meta">
+                  {[file.size === undefined ? '' : formatBytes(file.size), file.mimeType ?? ''].filter(Boolean).join(' · ')}
+                </span>
+              </span>
+              {open === undefined ? null : (
+                <button type="button" className="iui-file-list__open" aria-label={`打开${file.name}`} onClick={() => open(file)}>
+                  打开
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** 绑定到文件引用数组时取切片里的值，否则取声明里的静态清单。 */
+function filesOf(props: Props, ctx: RendererContext): readonly FileItem[] | null {
+  const slice = ctx.state.data;
+  const source = slice.kind === 'value' && slice.address.exists ? slice.address.value : props.files;
+  return readFiles(source === undefined ? [] : source);
+}
+
+export const FILE_LIST: RendererDefinition = {
+  type: 'FileList',
+  version: '1.0.0',
+  validateProps: (props) => readFiles(props.files ?? []) !== null && (props.bind === undefined || isPointer(props.bind)),
+  render: (props, ctx) => {
+    const files = filesOf(props, ctx);
+    if (files === null) {
+      return <Unknown text="无法显示的附件" />;
+    }
+    return (
+      <FileListView
+        label={isText(props.label) && props.label !== '' ? props.label : undefined}
+        files={files}
+        open={props.actionId === undefined ? undefined : (file) => void emitAction(props, ctx, { fileId: file.id, name: file.name })}
+      />
+    );
+  },
+};
+
+const ACCEPT_ITEM = /^[A-Za-z0-9!#&.*_+/-]{1,64}$/;
+
+export const FILE_UPLOAD: RendererDefinition = {
+  type: 'FileUpload',
+  version: '1.0.0',
+  validateProps: (props) =>
+    (props.bind === undefined || isPointer(props.bind)) &&
+    optionalText(props.buttonText) &&
+    (props.accept === undefined || (Array.isArray(props.accept) && props.accept.every((pattern) => isText(pattern) && ACCEPT_ITEM.test(pattern)))) &&
+    optionalFlag(props.multiple) &&
+    optionalFlag(props.busy) &&
+    (props.maxFiles === undefined || isNumber(props.maxFiles)),
+  render: (props, ctx) => {
+    const files = filesOf(props, ctx);
+    if (files === null) {
+      return <Unknown text="无法显示的附件" />;
+    }
+    const label = isText(props.label) && props.label !== '' ? props.label : undefined;
+    const labelId = `${ctx.idPrefix}-label`;
+    const hintId = `${ctx.idPrefix}-hint`;
+    const accept = Array.isArray(props.accept) ? props.accept.filter(isText) : [];
+    const busy = props.busy === true;
+    // 选择入口只在声明了本地动作时出现：选文件必须经宿主的授权入口。
+    const canPick = props.actionId !== undefined && !busy && (props.maxFiles === undefined || (isNumber(props.maxFiles) && files.length < props.maxFiles));
+    const hint = [accept.length > 0 ? `支持：${accept.join('、')}` : '', isText(props.description) ? props.description : ''].filter(Boolean).join('；');
+    return (
+      <div className="iui-file-upload">
+        {label === undefined ? null : (
+          <span className="iui-file-upload__label" id={labelId}>
+            {label}
+          </span>
+        )}
+        {props.actionId === undefined ? null : (
+          <PushButton
+            className="iui-file-upload__trigger"
+            label={isText(props.buttonText) && props.buttonText !== '' ? props.buttonText : '选择文件'}
+            icon="↑"
+            disabled={!canPick}
+            loading={busy}
+            describedBy={hint === '' ? undefined : hintId}
+            onClick={() => emitAction(props, ctx, { accept, multiple: props.multiple === true })}
+          />
+        )}
+        {hint === '' ? null : (
+          <span className="iui-file-upload__hint" id={hintId}>
+            {hint}
+          </span>
+        )}
+        <FileListView label={undefined} files={files} open={undefined} />
+      </div>
+    );
+  },
+};
+
+// ---------- Issues ----------
+
+/** 属性选择器里的字符串：受限指针不含引号与反斜杠，这里只是兜底。 */
+const cssString = (value: string): string => value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+/** 把焦点移到同一张卡片里这个地址上的控件；找不到时只播报。 */
+function locateField(path: string, surface: HTMLElement | null, announce: (message: string) => void): void {
+  const field = surface?.querySelector<HTMLElement>(`[data-iui-path="${cssString(path)}"]`);
+  const control = field?.querySelector<HTMLElement>('input:not([type="hidden"]), textarea, [contenteditable="true"], button');
+  if (control === undefined || control === null) {
+    announce(`找不到字段 ${path}`);
+    return;
+  }
+  control.focus();
+  announce(`已定位到 ${path}`);
+}
+
+export const ISSUES: RendererDefinition = {
+  type: 'Issues',
+  version: '1.0.0',
+  validateProps: (props) => (props.items === undefined || readIssues(props.items) !== null) && (props.bind === undefined || isPointer(props.bind)) && optionalFlag(props.locate),
+  render: (props, ctx) => {
+    const slice = ctx.state.data;
+    const bound = slice.kind === 'value' && slice.address.exists ? slice.address.value : undefined;
+    const source = bound === undefined ? props.items : bound;
+    const issues = readIssues(source === undefined ? [] : source) ?? [];
+    const label = isText(props.label) && props.label !== '' ? props.label : undefined;
+    const titleId = `${ctx.idPrefix}-title`;
+    const locate = props.locate === true;
+    return (
+      <div className="iui-issues" role="list" aria-labelledby={label === undefined ? undefined : titleId}>
+        {label === undefined ? null : (
+          <div className="iui-issues__title" id={titleId}>
+            {label}
+          </div>
+        )}
+        {issues.length === 0 ? (
+          <div className="iui-issues__empty">没有需要处理的问题</div>
+        ) : (
+          issues.map((issue: DeclaredIssue, index) => (
+            <div key={`${issue.severity}:${issue.message}:${index}`} className={cx('iui-issue', `iui-issue--${issue.severity}`)} role="listitem">
+              {issue.message}
+              {locate && isText(issue.path) ? (
+                <button
+                  type="button"
+                  className="iui-issue__locate"
+                  aria-label={`定位：${issue.message}`}
+                  onClick={(event) => locateField(issue.path as string, event.currentTarget.closest('.iui-surface'), ctx.announce)}
+                >
+                  定位
+                </button>
+              ) : null}
+            </div>
+          ))
+        )}
+      </div>
+    );
+  },
+};
+
+// ---------- ActionBar / Button ----------
+
+export const ACTION_BAR: RendererDefinition = {
+  type: 'ActionBar',
+  version: '1.0.0',
+  validateProps: (props) => optionalText(props.actionLabel) && optionalFlag(props.requireSubmittable),
+  render: (props, ctx) => {
+    const card = ctx.state.card;
+    const note = isText(props.label) && props.label !== '' ? props.label : undefined;
+    const submittable = props.requireSubmittable === false || card.canSubmit;
+    const statusId = `${ctx.idPrefix}-status`;
+    return (
+      <div className="iui-action-bar">
+        {note === undefined ? null : <span className="iui-action-bar__note">{note}</span>}
+        {card.unsaved ? (
+          <span className="iui-action-bar__status" role="status" id={statusId}>
+            有未保存的修改
+          </span>
+        ) : null}
+        {props.actionId === undefined ? null : (
+          <PushButton
+            className="iui-action-bar__primary"
+            variant="primary"
+            label={isText(props.actionLabel) && props.actionLabel !== '' ? props.actionLabel : '继续'}
+            disabled={!submittable}
+            describedBy={card.unsaved ? statusId : undefined}
+            onClick={() => emitAction(props, ctx, undefined)}
+          />
+        )}
+      </div>
+    );
+  },
+};
+
+const BUTTON_VARIANTS: readonly ButtonVariant[] = ['primary', 'secondary', 'ghost', 'danger'];
+
+export const BUTTON: RendererDefinition = {
+  type: 'Button',
+  version: '1.0.0',
+  validateProps: (props) =>
+    isText(props.actionId) &&
+    props.actionId !== '' &&
+    isText(props.label) &&
+    props.label !== '' &&
+    optionalText(props.icon) &&
+    optionalText(props.description) &&
+    optionalPick(props.variant, BUTTON_VARIANTS) &&
+    optionalFlag(props.disabled) &&
+    optionalFlag(props.loading) &&
+    (props.payload === undefined || isPlainObject(props.payload)),
+  render: (props, ctx) => (
+    <PushButton
+      label={props.label ?? ''}
+      icon={isText(props.icon) ? props.icon : undefined}
+      description={isText(props.description) ? props.description : undefined}
+      variant={pick(props.variant, BUTTON_VARIANTS, 'secondary')}
+      disabled={props.disabled === true}
+      loading={props.loading === true}
+      onClick={() => {
+        const accepted = emitAction(props, ctx, props.payload);
+        if (accepted !== undefined) {
+          ctx.announce(`已受理：${String(props.label)}`);
+        }
+      }}
+    />
+  ),
+};
+
+// ---------- Receipt ----------
+
+const RECEIPT_STATUSES = ['pending', 'succeeded', 'partial', 'failed', 'unknown'] as const;
+type ReceiptStatus = (typeof RECEIPT_STATUSES)[number];
+const RECEIPT_NAME: Record<ReceiptStatus, string> = { pending: '处理中', succeeded: '成功', partial: '部分生效', failed: '失败', unknown: '结果待核对' };
+const RECEIPT_GLYPH: Record<ReceiptStatus, string> = { pending: '…', succeeded: '✓', partial: '◐', failed: '×', unknown: '?' };
+
+interface ReceiptItem {
+  readonly label: string;
+  readonly value: string;
+  readonly highlight: boolean;
+}
+
+function readReceiptItems(value: unknown): readonly ReceiptItem[] | null {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const items: ReceiptItem[] = [];
+  for (const item of value) {
+    if (!isPlainObject(item) || !isText(item['label'])) {
+      return null;
+    }
+    const raw = item['value'];
+    if (raw !== null && !isText(raw) && !isNumber(raw) && typeof raw !== 'boolean') {
+      return null;
+    }
+    items.push({ label: item['label'], value: raw === null ? EMPTY : String(raw), highlight: item['highlight'] === true });
+  }
+  return items;
+}
+
+export const RECEIPT: RendererDefinition = {
+  type: 'Receipt',
+  version: '1.0.0',
+  validateProps: (props) =>
+    optionalPick(props.status, RECEIPT_STATUSES) && optionalText(props.summary) && optionalText(props.meta) && optionalText(props.actionLabel) && readReceiptItems(props.items) !== null,
+  render: (props, ctx) => {
+    const status = pick(props.status, RECEIPT_STATUSES, 'succeeded');
+    const titleId = `${ctx.idPrefix}-title`;
+    const items = readReceiptItems(props.items) ?? [];
+    const label = isText(props.label) && props.label !== '' ? props.label : '处理回执';
+    return (
+      <section className={cx('iui-receipt', `iui-receipt--${status}`)} aria-labelledby={titleId}>
+        <div className="iui-receipt__header">
+          <span className="iui-receipt__icon" aria-hidden="true">
+            {RECEIPT_GLYPH[status]}
+          </span>
+          <span className="iui-receipt__title" id={titleId}>
+            {label}
+          </span>
+          <span className="iui-receipt__status">{RECEIPT_NAME[status]}</span>
+        </div>
+        <div className="iui-receipt__body">
+          {isText(props.summary) ? <p className="iui-receipt__summary">{props.summary}</p> : null}
+          {items.length === 0 ? null : (
+            <dl className="iui-receipt__items">
+              {items.map((item, index) => (
+                <div key={`${item.label}:${index}`} className={cx('iui-receipt__item', item.highlight && 'iui-receipt__item--highlight')}>
+                  <dt className="iui-receipt__item-label">{item.label}</dt>
+                  <dd className="iui-receipt__item-value">{item.value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {isText(props.meta) ? <p className="iui-receipt__meta">{props.meta}</p> : null}
+          {props.actionId === undefined ? null : (
+            <div className="iui-receipt__footer">
+              <PushButton
+                variant="ghost"
+                label={isText(props.actionLabel) && props.actionLabel !== '' ? props.actionLabel : '查看详情'}
+                icon="→"
+                onClick={() => emitAction(props, ctx, undefined)}
+              />
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  },
+};
+
+export const REVIEW: readonly RendererDefinition[] = [FILE_LIST, FILE_UPLOAD, ISSUES, ACTION_BAR, BUTTON, RECEIPT];

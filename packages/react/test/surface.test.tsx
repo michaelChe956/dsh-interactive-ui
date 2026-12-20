@@ -5,6 +5,8 @@
  * 控制器是内存假控制器（fake-controller.ts）；对 @iui/core 只做类型引用，只有「组字状态」那组用例
  * 用真实控制器核对组字状态的清除。
  * 渲染器在 beforeAll 里各登记一次：同一 type 重复登记会抛错，用例之间共享同一份定义。
+ * 用例直接引入外壳与登记模块，不经会登记全部内置渲染器的公共入口：这是与内置实现隔开的独立模块作用域，
+ * 用例因此可以登记自己的测试渲染器。
  */
 import { readFileSync } from 'node:fs';
 import { useLayoutEffect, useState } from 'react';
@@ -22,17 +24,9 @@ import type {
   ValidationState,
   Writable,
 } from '@iui/protocol';
-import {
-  SurfaceView,
-  defaultTheme,
-  hasRenderer,
-  registerRenderer,
-  type RendererContext,
-  type RendererDefinition,
-  type SurfaceIntent,
-  type SurfaceViewProps,
-  type Theme,
-} from '../src/index.js';
+import { SurfaceView, type SurfaceViewProps } from '../src/SurfaceView.js';
+import { defaultTheme, type Theme } from '../src/theme.js';
+import { hasRenderer, registerRenderer, type RendererContext, type RendererDefinition, type SurfaceIntent } from '../src/catalog.js';
 import { FakeSurfaceController, asController, type FakeFlags } from './fake-controller.js';
 import { at, sourceFiles } from './sources.js';
 

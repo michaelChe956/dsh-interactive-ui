@@ -174,7 +174,8 @@ const isText = (value: unknown): value is string => typeof value === 'string';
 const isName = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
 const isArrayIndex = (segment: string): boolean => /^(0|[1-9][0-9]*)$/.test(segment);
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+/** 普通对象：原型是 Object.prototype 或 null；内置渲染器经公共出口共用这一处判定。 */
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
   }

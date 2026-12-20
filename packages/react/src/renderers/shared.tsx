@@ -1,0 +1,787 @@
+/**
+ * 内置渲染器共用的工具与字段控件。
+ *
+ * 控件只认两样东西：获准切片里的当前值，和交到控件手上的 emit。改动一律发编辑或还原意图，由外壳复核后
+ * 交给控制器；被拒绝时在字段下方说明原因并撤回输入。本人修改标记只记录本控件自己发出的改动，
+ * 直到本人还原：控件读不到控制器的初值与人工保护清单。
+ */
+import { useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
+import type { Component, FieldMeta } from '@iui/protocol';
+import { isPlainObject, type AddressSlice, type DeepReadonly, type RendererContext } from '../catalog.js';
+
+/** 组件声明：协议固定属性加渲染器自有属性。 */
+export type Props = Readonly<Component>;
+
+export type Emit = RendererContext['emit'];
+
+export const cx = (...parts: Array<string | false | null | undefined>): string => parts.filter(Boolean).join(' ');
+
+export const isText = (value: unknown): value is string => typeof value === 'string';
+export const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+export const optionalText = (value: unknown): boolean => value === undefined || isText(value);
+export const optionalFlag = (value: unknown): boolean => value === undefined || typeof value === 'boolean';
+export const isCount = (value: unknown, min: number, max: number): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
+
+/** 枚举属性：取允许值之一，否则用缺省值。 */
+export function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+  for (const candidate of allowed) {
+    if (candidate === value) {
+      return candidate;
+    }
+  }
+  return fallback;
+}
+
+export function optionalPick<T extends string>(value: unknown, allowed: readonly T[]): boolean {
+  return value === undefined || allowed.some((candidate) => candidate === value);
+}
+
+const FORBIDDEN_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/** 协议的受限 JSON Pointer：以斜杠开头，每一段非空、不含波浪号、不是原型链字段名。 */
+export const isPointer = (value: unknown): value is string =>
+  isText(value) &&
+  value.startsWith('/') &&
+  value
+    .slice(1)
+    .split('/')
+    .every((segment) => segment.length > 0 && !segment.includes('~') && !FORBIDDEN_KEYS.includes(segment));
+
+/** 把任意字符串转成可放进 HTML ID 的记号。 */
+export const idToken = (value: string): string => value.replace(/[^A-Za-z0-9-]/g, (char) => `_${char.charCodeAt(0).toString(16)}_`);
+
+/** 空值的占位文字。 */
+export const EMPTY = '—';
+
+/** 展示一个数据值：空值为空串，基本类型转文字，结构化值转缩进 JSON；一律作为文本节点输出。 */
+export function displayValue(value: DeepReadonly): string {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    return String(value);
+  }
+  if (typeof value === 'boolean') {
+    return value ? '是' : '否';
+  }
+  try {
+    return JSON.stringify(value, null, 2) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/** 可编辑字段的当前值：地址在数据里不存在时按空值处理。 */
+export const fieldValue = (address: AddressSlice): DeepReadonly => (address.exists ? address.value : undefined);
+
+/** 文本控件的当前值：字符串原样，空值为空串，其余类型转成文字。 */
+export function textOf(value: DeepReadonly): string {
+  if (isText(value)) {
+    return value;
+  }
+  return value === null || value === undefined ? '' : displayValue(value);
+}
+
+export function formatBytes(size: number): string {
+  if (size < 1024) {
+    return `${size} B`;
+  }
+  if (size < 1024 * 1024) {
+    return `${(size / 1024).toFixed(1)} KB`;
+  }
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// ---------- 问题清单与展示状态 ----------
+
+export type Severity = 'error' | 'warning' | 'info';
+export type Status = 'ok' | 'warn' | 'err';
+
+const STATUSES: readonly Status[] = ['ok', 'warn', 'err'];
+const SEVERITIES: readonly Severity[] = ['error', 'warning', 'info'];
+export const SEVERITY_LABEL: Record<Severity, string> = { error: '错误', warning: '警告', info: '提示' };
+
+export interface DeclaredIssue {
+  readonly severity: Severity;
+  readonly message: string;
+  /** 问题指向的字段地址；没有时表示整张卡片或整张表单的问题。 */
+  readonly path: string | undefined;
+}
+
+/** 组件声明里的问题清单；形状不对时返回 null，由 validateProps 拒绝。缺省严重级别为错误。 */
+export function readIssues(value: unknown): readonly DeclaredIssue[] | null {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const issues: DeclaredIssue[] = [];
+  for (const item of value) {
+    if (!isPlainObject(item) || !isText(item['message']) || item['message'] === '' || (item['path'] !== undefined && !isText(item['path']))) {
+      return null;
+    }
+    const severity = SEVERITIES.find((candidate) => candidate === item['severity']);
+    if (severity === undefined && item['severity'] !== undefined) {
+      return null;
+    }
+    issues.push({ severity: severity ?? 'error', message: item['message'], path: item['path'] });
+  }
+  return issues;
+}
+
+/** 宿主声明的展示状态；缺省或非法时为 undefined。 */
+export function readStatus(value: unknown): Status | undefined {
+  return STATUSES.find((candidate) => candidate === value);
+}
+
+export const statusClass = (status: Status | undefined): string | undefined =>
+  status === undefined ? undefined : `iui-field--${status}`;
+
+/** 宿主在字段元数据上声明的展示状态（status）与已修改标记（edited）。 */
+export interface FieldState {
+  readonly status: Status | undefined;
+  readonly edited: boolean;
+}
+
+export function declaredState(meta: FieldMeta | undefined): FieldState {
+  const extra = (meta ?? {}) as Record<string, unknown>;
+  return { status: readStatus(extra['status']), edited: extra['edited'] === true };
+}
+
+// ---------- 选项 ----------
+
+export interface Option {
+  readonly value: string;
+  readonly label: string;
+}
+
+/** 选项清单：值与标签都是字符串且值不重复；不合法时返回 null。 */
+export function readOptions(value: unknown): readonly Option[] | null {
+  if (!Array.isArray(value) || value.length === 0) {
+    return null;
+  }
+  const options: Option[] = [];
+  for (const item of value) {
+    if (!isPlainObject(item) || !isText(item['value']) || !isText(item['label'])) {
+      return null;
+    }
+    options.push({ value: item['value'], label: item['label'] });
+  }
+  return new Set(options.map((option) => option.value)).size === options.length ? options : null;
+}
+
+/** 选中项的文字：已知值换成选项标签，未知值原样列出，用顿号连接。 */
+export function choiceText(options: readonly Option[], multi: boolean, value: DeepReadonly): string {
+  const values = multi
+    ? Array.isArray(value)
+      ? value.map(String)
+      : []
+    : value === null || value === undefined
+      ? []
+      : [String(value)];
+  const known = new Set(options.map((option) => option.value));
+  return options
+    .filter((option) => values.includes(option.value))
+    .map((option) => option.label)
+    .concat(values.filter((item) => !known.has(item)))
+    .join('、');
+}
+
+// ---------- 字段意图 ----------
+
+/** 一个字段控件的共同输入：地址、意图出口与本人修改状态。 */
+export interface FieldBridge {
+  readonly path: string;
+  readonly emit: Emit;
+  announce(message: string): void;
+  /** 本控件自己改过这个地址：显示已修改标记与还原入口，直到本人还原。 */
+  readonly edited: boolean;
+  setEdited(edited: boolean): void;
+  /** 最近一次被拒绝的意图说明；没有时为 null。 */
+  readonly transient: string | null;
+  setTransient(message: string | null): void;
+}
+
+export function useFieldBridge(path: string, emit: Emit, announce: (message: string) => void): FieldBridge {
+  const [edited, setEdited] = useState(false);
+  const [transient, setTransient] = useState<string | null>(null);
+  return { path, emit, announce, edited, setEdited, transient, setTransient };
+}
+
+/** 被拒绝的写意图的说明文字；通过时为 null。 */
+export function refusal(result: unknown): string | null {
+  if (!isPlainObject(result) || result['ok'] !== false) {
+    return null;
+  }
+  const error = result['error'];
+  if (isPlainObject(error) && isText(error['message'])) {
+    return error['message'];
+  }
+  return result['reason'] === 'read-only' ? '当前内容只读' : '修改未通过校验';
+}
+
+/** 处理一次写意图的结果：有改动则记为本人修改；被拒则说明原因、播报，并调用 revert 撤回输入。 */
+export function settle(field: FieldBridge, result: unknown, revert: () => void): void {
+  const refused = refusal(result);
+  if (refused !== null) {
+    field.setTransient(refused);
+    field.announce(`修改被拒绝：${refused}`);
+    revert();
+    return;
+  }
+  field.setTransient(null);
+  if (isPlainObject(result) && result['changed'] === true) {
+    field.setEdited(true);
+  }
+}
+
+/** 把字段还原到初值：只对本人的地址发还原意图，通过后清掉本人修改标记。 */
+export function resetField(field: FieldBridge): void {
+  const result = field.emit({ type: 'reset', path: field.path });
+  const refused = refusal(result);
+  if (refused !== null) {
+    field.setTransient(refused);
+    field.announce(`还原被拒绝：${refused}`);
+    return;
+  }
+  field.setTransient(null);
+  field.setEdited(false);
+}
+
+/** 字段下显示的问题：宿主声明的问题加上最近一次被拒绝的意图说明。 */
+export function issuesOf(declared: readonly DeclaredIssue[], transient: string | null): readonly DeclaredIssue[] {
+  return transient === null ? declared : [...declared, { severity: 'error', message: transient, path: undefined }];
+}
+
+// ---------- 字段框架 ----------
+
+interface FrameProps {
+  /** 组件类型类名，如 iui-text-input：主题可按类型区分字段外观。 */
+  readonly className?: string | undefined;
+  readonly id: string;
+  readonly labelId: string;
+  readonly label: string;
+  readonly path: string;
+  readonly required: boolean;
+  readonly hint: string | undefined;
+  readonly issues: readonly DeclaredIssue[];
+  readonly edited: boolean;
+  readonly onReset: (() => void) | undefined;
+  readonly status: Status | undefined;
+  /** 控件自带文字标签（单选、复选、可编辑文本）：标题只作读屏引用。 */
+  readonly grouped: boolean;
+  readonly children: (slot: ControlSlot) => ReactNode;
+}
+
+/** 字段框架交给控件的入参：说明与问题的 aria 引用，以及当前是否处于阻断状态。 */
+export interface ControlSlot {
+  readonly describedBy: string;
+  readonly invalid: boolean;
+}
+
+/** 字段外框里共用的标题与必填标记。 */
+function title(label: string, required: boolean): ReactNode {
+  return (
+    <>
+      {label}
+      {required ? (
+        <>
+          <span className="iui-field__required" aria-hidden="true">
+            *
+          </span>
+          <span className="iui-visually-hidden">（必填）</span>
+        </>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * 字段的外框：还原入口、标题、控件、说明与问题；说明与问题经 aria-describedby 关联到控件。
+ * 状态类来自宿主声明（ok / warn / err），is-edited 表示本人改过。
+ */
+export function FieldFrame({ className, id, labelId, label, path, required, hint, issues, edited, onReset, status, grouped, children }: FrameProps): ReactElement {
+  const hintId = hint === undefined ? '' : `${id}-hint`;
+  const issueIds = issues.map((_, index) => `${id}-issue-${index}`);
+  const slot: ControlSlot = {
+    describedBy: [hintId, ...issueIds].filter(Boolean).join(' '),
+    invalid: issues.some((issue) => issue.severity === 'error'),
+  };
+  return (
+    <div className={cx('iui-field', className, statusClass(status), edited && 'is-edited')} data-iui-path={path}>
+      {edited && onReset !== undefined ? (
+        <button type="button" className="iui-field__reset" title="还原为原值" aria-label={`还原${label}`} onClick={onReset}>
+          ↺
+        </button>
+      ) : null}
+      {grouped ? (
+        <span className="iui-field__label" id={labelId}>
+          {title(label, required)}
+        </span>
+      ) : (
+        <label className="iui-field__label" htmlFor={id}>
+          {title(label, required)}
+        </label>
+      )}
+      {children(slot)}
+      {hint === undefined ? null : (
+        <span className="iui-field__hint" id={hintId}>
+          {hint}
+        </span>
+      )}
+      {issues.map((issue, index) => (
+        <div key={`${issue.severity}:${issue.message}:${index}`} className={cx('iui-field__issue', `iui-field__issue--${issue.severity}`)} id={issueIds[index]}>
+          {SEVERITY_LABEL[issue.severity]}：{issue.message}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+interface ReadonlyFieldProps {
+  readonly className?: string | undefined;
+  readonly path: string;
+  readonly label: string;
+  readonly text: string;
+  readonly hint: string | undefined;
+  readonly status: Status | undefined;
+}
+
+/** 只读字段：与可编辑字段同一外框，值不可编辑，没有任何控件。 */
+export function ReadonlyField({ className, path, label, text, hint, status }: ReadonlyFieldProps): ReactElement {
+  const labelId = useId();
+  return (
+    <div className={cx('iui-field', className, 'iui-field--readonly', statusClass(status))} data-iui-path={path}>
+      <span className="iui-field__label" id={labelId}>
+        {label}
+      </span>
+      <span
+        className={cx('iui-field__value', 'iui-field__value--text', text === '' && 'iui-field__value--empty')}
+        contentEditable={false}
+        suppressContentEditableWarning
+        aria-labelledby={labelId}
+        data-placeholder={EMPTY}
+      >
+        {text}
+      </span>
+      {hint === undefined ? null : <span className="iui-field__hint">{hint}</span>}
+    </div>
+  );
+}
+
+// ---------- 按钮 ----------
+
+export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
+
+interface PushButtonProps {
+  readonly className?: string | undefined;
+  readonly label: string;
+  readonly icon?: string | undefined;
+  /** 第二行副文本。 */
+  readonly description?: string | undefined;
+  readonly variant?: ButtonVariant | undefined;
+  readonly disabled?: boolean | undefined;
+  /** 处理中：禁用并带忙碌标记，图标位置换成转圈。 */
+  readonly loading?: boolean | undefined;
+  readonly title?: string | undefined;
+  readonly describedBy?: string | undefined;
+  readonly onClick: () => void;
+}
+
+/** 全部内置按钮共用的结构：[图标][主体[文字][副文本]]；图标只作装饰，可访问名称是文字。 */
+export function PushButton({
+  label,
+  icon,
+  description,
+  variant = 'secondary',
+  disabled = false,
+  loading = false,
+  className,
+  title,
+  describedBy,
+  onClick,
+}: PushButtonProps): ReactElement {
+  return (
+    <button
+      type="button"
+      className={cx('iui-button', `iui-button--${variant}`, className)}
+      disabled={disabled || loading}
+      aria-busy={loading || undefined}
+      aria-describedby={describedBy}
+      title={title}
+      onClick={onClick}
+    >
+      {loading ? (
+        <span className="iui-button__spinner" aria-hidden="true" />
+      ) : icon === undefined ? null : (
+        <span className="iui-button__icon" aria-hidden="true">
+          {icon}
+        </span>
+      )}
+      <span className="iui-button__body">
+        <span className="iui-button__label">{label}</span>
+        {description === undefined ? null : <span className="iui-button__description">{description}</span>}
+      </span>
+    </button>
+  );
+}
+
+// ---------- 控件 ----------
+
+type ChangeEvent = FormEvent<HTMLInputElement | HTMLTextAreaElement>;
+
+interface ControlProps {
+  readonly field: FieldBridge;
+  readonly id: string;
+  readonly slot: ControlSlot;
+  readonly value: DeepReadonly;
+  readonly required: boolean;
+}
+
+interface TextProps extends ControlProps {
+  readonly placeholder: string | undefined;
+  readonly maxLength: number | undefined;
+  readonly minLength: number | undefined;
+  readonly inputMode: 'text' | 'email' | 'url' | 'tel' | 'search' | undefined;
+  readonly multiline: boolean;
+  readonly rows: number | undefined;
+}
+
+/** 输入框共用的属性：受控值、读屏引用与输入法组合意图；输入时先记草稿，再交给 commit 发意图。 */
+function useTextInput(field: FieldBridge, source: string, commit: (text: string) => void) {
+  const [draft, setDraft] = useState(source);
+  const [synced, setSynced] = useState(source);
+  // 外部换了值（远端更新、还原）时让草稿跟上；本人输入后切片与草稿一致，不触发。
+  if (source !== synced) {
+    setSynced(source);
+    setDraft(source);
+  }
+  const composing = useRef(false);
+  return {
+    draft,
+    revert: () => setDraft(source),
+    handlers: {
+      onCompositionStart: () => {
+        composing.current = true;
+        field.emit({ type: 'composition-start', path: field.path });
+      },
+      onCompositionUpdate: (event: ChangeEvent) => {
+        setDraft(event.currentTarget.value);
+        field.emit({ type: 'composition-update', path: field.path, text: event.currentTarget.value });
+      },
+      onCompositionEnd: (event: ChangeEvent) => {
+        composing.current = false;
+        const text = event.currentTarget.value;
+        setDraft(text);
+        settle(
+          field,
+          field.emit({ type: 'composition-end', path: field.path, text }),
+          () => setDraft(source),
+        );
+      },
+      onInput: (event: ChangeEvent) => {
+        if (composing.current) {
+          setDraft(event.currentTarget.value);
+          return;
+        }
+        setDraft(event.currentTarget.value);
+        commit(event.currentTarget.value);
+      },
+    },
+  };
+}
+
+/** 文本输入：输入法组合期间只同步草稿与组合意图，结束后才作为一次编辑落下。 */
+export function TextControl({ field, id, slot, value, required, placeholder, maxLength, minLength, inputMode, multiline, rows }: TextProps): ReactElement {
+  const source = textOf(value);
+  const { draft, revert, handlers } = useTextInput(field, source, (text) => {
+    settle(field, field.emit({ type: 'edit', path: field.path, value: text === '' ? null : text }), revert);
+  });
+  const shared = {
+    id,
+    value: draft,
+    required,
+    autoComplete: 'off',
+    className: multiline ? 'iui-textarea' : 'iui-input',
+    'aria-describedby': slot.describedBy,
+    'aria-invalid': slot.invalid || field.transient !== null ? true : undefined,
+    maxLength,
+    minLength,
+    placeholder,
+    onBlur: () => field.emit({ type: 'blur', path: field.path }),
+    ...handlers,
+  };
+  return multiline ? <textarea {...shared} rows={rows ?? 3} /> : <input {...shared} type="text" inputMode={inputMode} />;
+}
+
+const NUMBER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+interface NumberProps extends ControlProps {
+  readonly min: number | undefined;
+  readonly max: number | undefined;
+  readonly step: number | undefined;
+  readonly integer: boolean;
+  readonly unit: string | undefined;
+}
+
+/** 数字输入：文字由控件自己解析，不是合法数字或越界时不发意图，只在字段下说明。 */
+export function NumberControl({ field, id, slot, value, required, min, max, step, integer, unit }: NumberProps): ReactElement {
+  const source = isNumber(value) ? String(value) : '';
+  const { draft, revert, handlers } = useTextInput(field, source, (text) => {
+    const trimmed = text.trim();
+    const parsed = Number(trimmed);
+    let result: { value: number | null } | { problem: string } = { value: null };
+    if (trimmed !== '') {
+      if (!NUMBER_PATTERN.test(trimmed) || (integer && !Number.isInteger(parsed))) {
+        result = { problem: integer ? '请输入整数' : '请输入有效的数字' };
+      } else if (min !== undefined && parsed < min) {
+        result = { problem: `不能小于 ${min}` };
+      } else if (max !== undefined && parsed > max) {
+        result = { problem: `不能大于 ${max}` };
+      } else {
+        result = { value: parsed };
+      }
+    }
+    if ('problem' in result) {
+      field.setTransient(result.problem);
+      field.announce(result.problem);
+      return;
+    }
+    settle(field, field.emit({ type: 'edit', path: field.path, value: result.value }), revert);
+  });
+  return (
+    <>
+      <input
+        id={id}
+        className="iui-input"
+        type="text"
+        inputMode={integer ? 'numeric' : 'decimal'}
+        value={draft}
+        required={required}
+        step={step}
+        min={min}
+        max={max}
+        autoComplete="off"
+        aria-describedby={slot.describedBy}
+        aria-invalid={slot.invalid || field.transient !== null ? true : undefined}
+        onBlur={() => field.emit({ type: 'blur', path: field.path })}
+        {...handlers}
+      />
+      {unit === undefined ? null : (
+        <span className="iui-field__unit" aria-hidden="true">
+          {unit}
+        </span>
+      )}
+    </>
+  );
+}
+
+interface DateProps extends ControlProps {
+  readonly format: 'date' | 'date-time';
+  readonly min: string | undefined;
+  readonly max: string | undefined;
+}
+
+/** 日期输入：值是 ISO 日期文字，清空时写回 null。 */
+export function DateControl({ field, id, slot, value, required, format, min, max }: DateProps): ReactElement {
+  const source = isText(value) ? value : '';
+  const { draft, revert, handlers } = useTextInput(field, source, (text) => {
+    settle(field, field.emit({ type: 'edit', path: field.path, value: text === '' ? null : text }), revert);
+  });
+  return (
+    <input
+      id={id}
+      className="iui-input"
+      type={format === 'date-time' ? 'datetime-local' : 'date'}
+      value={draft}
+      required={required}
+      min={min}
+      max={max}
+      autoComplete="off"
+      aria-describedby={slot.describedBy}
+      aria-invalid={slot.invalid || field.transient !== null ? true : undefined}
+      onBlur={() => field.emit({ type: 'blur', path: field.path })}
+      {...handlers}
+    />
+  );
+}
+
+interface EditProps extends ControlProps {
+  readonly labelId: string;
+  readonly placeholder: string;
+  readonly multiline: boolean;
+  /** 多值：数组与文字之间按分隔符互相转换。 */
+  readonly list: boolean;
+}
+
+const LIST_SEPARATOR = '，';
+
+/**
+ * 可编辑文本：值直接写在 contenteditable 元素里，失焦才提交。编辑期间不动 DOM，光标与输入法组合
+ * 由浏览器保管；失焦后或外部换值时再按切片同步。空值留空，占位文字由 data-placeholder 经样式显示。
+ */
+export function EditSpan({ field, id, labelId, slot, value, required, placeholder, multiline, list }: EditProps): ReactElement {
+  const source = list
+    ? Array.isArray(value)
+      ? value.filter(isText).join(LIST_SEPARATOR)
+      : ''
+    : textOf(value);
+  const ref = useRef<HTMLSpanElement>(null);
+  const focused = useRef(false);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (node === null || focused.current || node.textContent === source) {
+      return;
+    }
+    node.textContent = source;
+  });
+  const commit = (): void => {
+    const node = ref.current;
+    if (node === null) {
+      return;
+    }
+    const raw = node.textContent ?? '';
+    const text = multiline ? raw.trim() : raw.replace(/\s*\n\s*/g, ' ').trim();
+    const next = list ? (text === '' ? [] : text.split(/[,，、]/).map((item) => item.trim()).filter(Boolean)) : text === '' ? null : text;
+    const result = field.emit({ type: 'edit', path: field.path, value: next });
+    const refused = refusal(result);
+    // 粘贴进来的富文本只提交文字；提交后把 DOM 收回到纯文字。
+    if (refused === null && node.childElementCount > 0) {
+      node.textContent = text;
+    }
+    settle(field, result, () => {
+      node.textContent = source;
+    });
+  };
+  return (
+    <span
+      ref={ref}
+      id={id}
+      className={cx('iui-field__value', 'iui-field__value--edit', multiline && 'iui-field__value--multiline')}
+      role="textbox"
+      aria-multiline={multiline}
+      aria-labelledby={labelId}
+      aria-describedby={slot.describedBy}
+      aria-required={required || undefined}
+      aria-invalid={slot.invalid || field.transient !== null ? true : undefined}
+      contentEditable
+      suppressContentEditableWarning
+      spellCheck={false}
+      data-placeholder={placeholder}
+      onFocus={() => {
+        focused.current = true;
+      }}
+      onBlur={() => {
+        focused.current = false;
+        field.emit({ type: 'blur', path: field.path });
+        commit();
+      }}
+      onKeyDown={(event) => {
+        if (!multiline && event.key === 'Enter') {
+          event.preventDefault();
+          event.currentTarget.blur();
+        }
+      }}
+      onCompositionStart={() => field.emit({ type: 'composition-start', path: field.path })}
+      onCompositionUpdate={(event) => field.emit({ type: 'composition-update', path: field.path, text: event.currentTarget.textContent ?? '' })}
+      onCompositionEnd={(event) =>
+        settle(
+          field,
+          field.emit({ type: 'composition-end', path: field.path, text: event.currentTarget.textContent ?? '' }),
+          () => {
+            const node = ref.current;
+            if (node !== null) {
+              node.textContent = source;
+            }
+          },
+        )
+      }
+    />
+  );
+}
+
+interface ChoiceProps {
+  readonly field: FieldBridge;
+  readonly labelId: string;
+  readonly slot: ControlSlot;
+  readonly value: DeepReadonly;
+  readonly options: readonly Option[];
+  readonly multi: boolean;
+  readonly inline: boolean;
+}
+
+/** 选项组：单选用单选框、多选用复选框；当前值不在选项内时照实说明，不替它选中任何一项。 */
+export function ChoiceControl({ field, labelId, slot, value, options, multi, inline }: ChoiceProps): ReactElement {
+  const values = multi
+    ? Array.isArray(value)
+      ? value.filter(isText)
+      : []
+    : value === null || value === undefined
+      ? []
+      : [String(value)];
+  const known = new Set(options.map((option) => option.value));
+  const unknown = values.filter((item) => !known.has(item));
+  const choose = (option: Option): void => {
+    if (multi) {
+      const next = values.includes(option.value) ? values.filter((item) => item !== option.value) : [...values, option.value];
+      settle(field, field.emit({ type: 'edit', path: field.path, value: next }), () => undefined);
+      return;
+    }
+    settle(field, field.emit({ type: 'edit', path: field.path, value: option.value }), () => undefined);
+  };
+  return (
+    <div className="iui-field__value">
+      <div
+        role={multi ? 'group' : 'radiogroup'}
+        aria-labelledby={labelId}
+        aria-describedby={slot.describedBy}
+        aria-invalid={slot.invalid ? true : undefined}
+        className={cx('iui-choice__options', inline && 'iui-choice__options--inline')}
+      >
+        {options.map((option) => (
+          <label key={option.value} className="iui-choice__option">
+            <input
+              type={multi ? 'checkbox' : 'radio'}
+              name={labelId}
+              value={option.value}
+              checked={values.includes(option.value)}
+              onChange={() => choose(option)}
+            />
+            <span>{option.label}</span>
+          </label>
+        ))}
+      </div>
+      {unknown.length === 0 ? null : (
+        <div className="iui-field__issue iui-field__issue--warning">当前值不在可选项内：{unknown.join('、')}</div>
+      )}
+    </div>
+  );
+}
+
+interface CheckProps extends ControlProps {
+  readonly labelId: string;
+}
+
+/** 布尔字段：一个复选框，标题经 aria-labelledby 关联。 */
+export function CheckControl({ field, id, labelId, slot, value }: CheckProps): ReactElement {
+  return (
+    <div className="iui-field__value">
+      <input
+        id={id}
+        className="iui-check"
+        type="checkbox"
+        checked={value === true}
+        aria-labelledby={labelId}
+        aria-describedby={slot.describedBy}
+        onChange={(event) =>
+          settle(field, field.emit({ type: 'edit', path: field.path, value: event.currentTarget.checked }), () => undefined)
+        }
+      />
+    </div>
+  );
+}
