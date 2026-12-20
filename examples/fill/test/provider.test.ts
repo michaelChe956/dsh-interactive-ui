@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SurfaceController } from '@iui/core';
 import { COMPONENT_TYPES, validateSnapshot, type Component, type SurfaceSnapshot } from '@iui/protocol';
-import { FLOW_NODES } from '../data/approval.js';
+import { FLOW_NODES, qaScriptOf, verdictCardState } from '../data/approval.js';
 import { COPY } from '../data/copy.js';
 import { getTemplate, TEMPLATE_KEYS, type TemplateKey } from '../data/templates.js';
 import {
@@ -432,6 +432,26 @@ describe('S11 回执的审批路径', () => {
     return lastCard(demo).surfaceId;
   }
 
+  /** 对话里第 index 张问答卡的消息块及其展示状态；卡片被移除时直接报错。 */
+  function verdictCard(demo: FillDemo, index = 0) {
+    const blocks = demo.getState().messages.flatMap((message) => (message.kind === 'block' && message.block.kind === 'qstep' ? [message.block] : []));
+    const block = blocks[index];
+    const script = block === undefined ? undefined : qaScriptOf(block.nodeId);
+    if (block === undefined || script === undefined) throw new Error(`对话里没有第 ${index + 1} 张问答卡`);
+    return { block, card: verdictCardState(script, block.live ? demo.getState().qa : null) };
+  }
+
+  /** 原型确认后的卡片：resetQA 清空草稿后回到脚本默认结论与默认意见，提示与「确认 →」照旧留在卡里。 */
+  const SETTLED_A1 = {
+    options: [
+      { label: '同意', rejected: false, selected: true },
+      { label: '退回修改', rejected: true, selected: false },
+    ],
+    opinion: '同意申报，按流程推进',
+    tip: '结论与意见在同一卡片一次提交，无需分步',
+    commit: '确认 →',
+  };
+
   it('通过分支：原回执变为审批通过并流向客服风险审批，关联入口都是只读导航', () => {
     const { demo } = mount();
     const receipt = toReceipt(demo);
@@ -439,11 +459,13 @@ describe('S11 回执的审批路径', () => {
 
     demo.intent(receipt, 'leader');
     expect(outline(demo).slice(-3)).toEqual(['me:处理「部门领导审批」环节', 'ai:block(intro)', 'ai:block(qstep)']);
-    expect(demo.getState().qa).toEqual({ nodeId: 'A1', option: '同意', opinion: '同意申报，按流程推进' });
+    // 没点过选项时 option 是空串：卡片高亮的默认结论不算选过（原型 qaVerdict 的判定）。
+    expect(demo.getState().qa).toEqual({ nodeId: 'A1', option: '', opinion: '同意申报，按流程推进' });
     demo.chooseOption('同意');
     demo.setOpinion('同意申报，按流程推进');
     demo.confirmVerdict();
-    expect(outline(demo).slice(-3)).toEqual(['ai:block(waiting)', 'ai:block(answered)', 'ai:block(flow-action)']);
+    // 原型 qaCommit 先压用户气泡「所选结论｜意见」，再是等待、完成与流转卡。
+    expect(outline(demo).slice(-4)).toEqual(['me:同意｜同意申报，按流程推进', 'ai:block(waiting)', 'ai:block(answered)', 'ai:block(flow-action)']);
 
     const snapshot = demo.snapshotOf(receipt);
     expect(snapshot.revision).toBe(revision + 1);
@@ -478,6 +500,9 @@ describe('S11 回执的审批路径', () => {
     demo.setOpinion('材料不齐，请补充');
     demo.confirmVerdict();
     expect(outline(demo).at(-1)).toBe('ai:block(flow-action)');
+    // 驳回分支（原型 qaFinalReject）没有用户气泡；问答卡留在对话里，按原型回到默认结论与默认意见。
+    expect(outline(demo).slice(-2)).toEqual(['ai:block(qstep)', 'ai:block(flow-action)']);
+    expect(verdictCard(demo)).toEqual({ block: { kind: 'qstep', nodeId: 'A1', live: false }, card: SETTLED_A1 });
     const rejected = demo.snapshotOf(receipt);
     expect(textOf(componentOf(rejected, ID.rdBadge))).toBe('已驳回');
     expect(textOf(componentOf(rejected, ID.rdPct))).toBe('整体进度 0%（已驳回 · 待重新提交）');
@@ -491,5 +516,75 @@ describe('S11 回执的审批路径', () => {
     expect(textOf(componentOf(snapshot, ID.rdBadge))).toBe('已提交');
     expect(textOf(componentOf(snapshot, ID.rdMeta))).toBe('📋 新增基础套餐 · 按 AI 原值提交 · 数据已脱敏');
     expect(textOf(componentOf(snapshot, ID.rdPct))).toContain('（已提交 · 待部门领导审批）');
+  });
+
+  it('通过分支确认后：问答卡留在对话里，默认结论带选中态、意见为脚本默认文字，提示与确认按钮照旧', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    demo.intent(receipt, 'leader');
+    demo.chooseOption('同意');
+    demo.setOpinion('材料齐全，同意申报');
+    // 确认前卡片跟随草稿。
+    expect(verdictCard(demo)).toEqual({ block: { kind: 'qstep', nodeId: 'A1', live: true }, card: { ...SETTLED_A1, opinion: '材料齐全，同意申报' } });
+
+    demo.confirmVerdict();
+    expect(verdictCard(demo)).toEqual({ block: { kind: 'qstep', nodeId: 'A1', live: false }, card: SETTLED_A1 });
+    expect(demo.getState().qa).toBeNull();
+    // 已确认的卡片不再推进流程。
+    const count = demo.getState().messages.length;
+    demo.confirmVerdict();
+    expect(demo.getState().messages).toHaveLength(count);
+  });
+
+  it('驳回后重新提交并再次发起同一环节：已确认的旧卡保持原状，只有新卡跟随草稿', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    demo.intent(receipt, 'leader');
+    demo.chooseOption('退回修改');
+    demo.setOpinion('材料不齐，请补充');
+    demo.confirmVerdict();
+    demo.intent(receipt, 'resubmit');
+    demo.intent(lastCard(demo).surfaceId, 'leader');
+    expect(verdictCard(demo, 0)).toEqual({ block: { kind: 'qstep', nodeId: 'A1', live: false }, card: SETTLED_A1 });
+    expect(verdictCard(demo, 1)).toEqual({ block: { kind: 'qstep', nodeId: 'A1', live: true }, card: SETTLED_A1 });
+
+    demo.chooseOption('退回修改');
+    expect(verdictCard(demo, 0).card).toEqual(SETTLED_A1);
+    expect(verdictCard(demo, 1).card.options.map((option) => option.selected)).toEqual([false, true]);
+  });
+
+  it('通过分支的用户气泡是「所选结论｜意见原文」，意见去掉首尾空白', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    demo.intent(receipt, 'leader');
+    demo.chooseOption('同意');
+    demo.setOpinion('  材料齐全，同意申报  ');
+    demo.confirmVerdict();
+    expect(outline(demo).slice(-4)).toEqual(['me:同意｜材料齐全，同意申报', 'ai:block(waiting)', 'ai:block(answered)', 'ai:block(flow-action)']);
+  });
+
+  it('意见清空后确认：回落脚本默认意见照常提交，不提示「请填写处理意见」', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    demo.intent(receipt, 'leader');
+    demo.chooseOption('同意');
+    demo.setOpinion('   ');
+    demo.confirmVerdict();
+    expect(outline(demo).slice(-4)).toEqual(['me:同意｜同意申报，按流程推进', 'ai:block(waiting)', 'ai:block(answered)', 'ai:block(flow-action)']);
+    expect(textOf(componentOf(demo.snapshotOf(receipt), ID.rdBadge))).toBe('审批通过');
+  });
+
+  it('没点选项直接确认：提示「请选择处理结论」，不追加消息也不推进流程', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    const before = demo.snapshotOf(receipt);
+    demo.intent(receipt, 'leader');
+    demo.setOpinion('材料齐全，同意申报');
+    demo.confirmVerdict();
+    expect(demo.getState().toast?.text).toBe('请选择处理结论');
+    expect(outline(demo).at(-1)).toBe('ai:block(qstep)');
+    expect(demo.snapshotOf(receipt)).toEqual(before);
+    // 卡片高亮的是脚本默认结论，但不算选过。
+    expect(verdictCard(demo)).toEqual({ block: { kind: 'qstep', nodeId: 'A1', live: true }, card: { ...SETTLED_A1, opinion: '材料齐全，同意申报' } });
   });
 });
