@@ -227,9 +227,15 @@ importers:
 
   packages/dsh-plugin:
     dependencies:
+      '@iui/core':
+        specifier: workspace:*
+        version: link:../core
       '@iui/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@iui/react':
+        specifier: workspace:*
+        version: link:../react
     devDependencies:
       '@types/node':
         specifier: ^24.19.5
