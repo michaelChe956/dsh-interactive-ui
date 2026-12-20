@@ -407,6 +407,7 @@ function Shell({ demo }: ShellProps): ReactElement {
                         return (
                           <Bubble key={message.id} role="ai" wide={message.wide} style={cardStyle} receipt={meta?.state}>
                             <SurfaceView
+                              key={`${message.surfaceId}:${state.resets[message.surfaceId] ?? 0}`}
                               controller={controllerFor(message.surfaceId)}
                               mode="inline"
                               theme={FILL_THEME}
@@ -456,6 +457,7 @@ function Shell({ demo }: ShellProps): ReactElement {
       </div>
       {fullscreenId === null ? null : (
         <FullscreenCard
+          key={`${fullscreenId}:${state.resets[fullscreenId] ?? 0}`}
           surfaceId={fullscreenId}
           controller={controllerFor(fullscreenId)}
           onLocalIntent={localIntent(fullscreenId)}

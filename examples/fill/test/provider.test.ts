@@ -350,6 +350,21 @@ describe('演示策略与生产策略可区分（E1–E8）', () => {
     expect(formOf(snapshot).badge).toBe('已人工修改 0 项');
   });
 
+  it('还原发生后该卡片的重建序号加一，普通编辑不加', async () => {
+    const { demo, attach } = mount();
+    const { draft } = toDraft(demo);
+    const controller = attach(draft.surfaceId);
+    controller.edit(APPLICANT, '王*二');
+    await settle();
+    expect(demo.getState().resets[draft.surfaceId]).toBeUndefined();
+    controller.reset(APPLICANT);
+    await settle();
+    expect(demo.getState().resets[draft.surfaceId]).toBe(1);
+    demo.intent(draft.surfaceId, 'reset-all');
+    await settle();
+    expect(demo.getState().resets[draft.surfaceId]).toBe(2);
+  });
+
   it('E4 / D7：修改后演示保留初始分数并在重检时前置一行；生产让旧预检立即过期', async () => {
     const initialLine = COPY.preflight.line('err', getTemplate('basic').checks[0]!.text);
     for (const presentation of [DEMO_PRESENTATION, PRODUCTION_PRESENTATION]) {

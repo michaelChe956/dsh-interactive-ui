@@ -632,6 +632,7 @@
 /* 七格摘要：格子是「标签 + 值」；单号、下一步审批人、当前进度三格的值为高亮色。 */
 .fill-theme [data-iui-id^="rd-cell-"]:not([data-iui-id$="-label"]):not([data-iui-id$="-value"]) {
   display: block;
+  gap: normal;
   min-width: 0;
   padding: 7px 9px;
   background: #fafbfe;
@@ -645,16 +646,17 @@
   color: var(--mut);
 }
 
+/* 值是气泡里的加粗文字：原型的 .bub .msg b 让它取 --ink，而不是 .od-grid b 的 --ink2。 */
 .fill-theme [data-iui-id^="rd-cell-"][data-iui-id$="-value"] > .iui-text {
   display: block;
   margin-top: 2px;
   font-size: 11.5px;
   line-height: 1.45;
   font-weight: 700;
-  color: var(--ink2);
+  color: var(--ink);
 }
 
-.fill-theme :is([data-iui-id="rd-cell-0-value"], [data-iui-id="rd-cell-3-value"], [data-iui-id="rd-cell-4-value"]) > .iui-text {
+.fill-theme [data-iui-id^="rd-cell-"][data-iui-id$="-value"]:is([data-iui-id="rd-cell-0-value"], [data-iui-id="rd-cell-3-value"], [data-iui-id="rd-cell-4-value"]) > .iui-text {
   color: var(--blue);
 }
 
