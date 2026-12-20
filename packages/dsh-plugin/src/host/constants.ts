@@ -30,5 +30,8 @@ export const MAX_REQUEST_BYTES = 2 * 1024 * 1024 + 64 * 1024;
 /** 浏览器请求的读取与应答超时。 */
 export const REQUEST_TIMEOUT_MS = 15_000;
 
+/** 相对于宿主挂载点的路径前缀；浏览器半侧与宿主共用，两端都只依赖协议包。 */
+export const API_PREFIX = '/api/interactive-ui/v1';
+
 /** 默认的草稿有效期与只读保留期（毫秒）。 */
 export const DRAFT_TTL_MS = DEFAULT_LIMITS.draftTtlMs;

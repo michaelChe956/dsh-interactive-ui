@@ -14,7 +14,7 @@
  */
 import type { HostEvent, Mutation } from '@iui/protocol';
 import type { Context } from '@deepseek-ai/cordis';
-import { MAX_REQUEST_BYTES, REQUEST_TIMEOUT_MS } from './constants.js';
+import { API_PREFIX, MAX_REQUEST_BYTES, REQUEST_TIMEOUT_MS } from './constants.js';
 import { HostError, hostError, toHostError } from './error.js';
 import { OperationLifecycle, type ResultEvidence } from './lifecycle.js';
 import { ProviderHost, createProviderHost } from './provider.js';
@@ -27,8 +27,7 @@ import {
 } from './service.js';
 import { CommandRejectedError, SURFACE_TOOLS, type CommandContext, type CommandSink, type CommandReceipt } from '../tools.js';
 
-/** 相对于宿主挂载点的路径前缀。 */
-export const API_PREFIX = '/api/interactive-ui/v1';
+export { API_PREFIX };
 
 /** 每个路由允许的方法。 */
 type Method = 'GET' | 'PATCH' | 'POST';
@@ -131,6 +130,8 @@ export function statusOf(error: HostError): number {
 export interface WebHostOptions extends Omit<SurfaceServiceOptions, 'providers'> {
   /** 替换默认的空提供方宿主（接入方登记了业务提供方时）。 */
   providers?: ProviderHost;
+  /** 宿主建好后同步回调：入口用它取回宿主，安排周期任务并登记工具。 */
+  onReady?: (host: WebHost) => void;
 }
 
 export interface WebHost {
@@ -400,6 +401,7 @@ export function mountWeb(
   options: WebHostOptions,
 ): () => void {
   const host = createWebHost(options);
+  options.onReady?.(host);
   const toolNames = new Map<string, string>();
   const disposers = [
     ctx.on('connection/request', (request, response, next) => host.handle(request, response, next)),

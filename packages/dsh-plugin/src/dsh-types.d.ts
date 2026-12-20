@@ -166,16 +166,16 @@ declare module '@deepseek-ai/dsh-session/types' {
     readonly parentSession?: SessionId;
     readonly origin?: 'subagent';
   }
-}
-
-declare module '@deepseek-ai/dsh-session' {
-  import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session/types';
   /** 宿主里一条会话的日志；本插件只读它来给待核对的创建对账。 */
   export interface Session {
     readonly id: SessionId;
     readonly header: SessionHeader;
     snapshotEvents(fromSeq?: number, toSeqExclusive?: number): readonly SessionEvent[];
   }
+}
+
+declare module '@deepseek-ai/dsh-session' {
+  export type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session/types';
 }
 
 declare module '@deepseek-ai/dsh-agent' {
@@ -219,6 +219,7 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
 
 declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
   import type { SessionEventLike } from '@deepseek-ai/dsh-api-session-controller/client';
+  import type { ChatConversationViewNode } from '@deepseek-ai/dsh-client-ui-chat/client';
   export type ConversationLocation =
     | { readonly kind: 'session' }
     | { readonly kind: 'turn'; readonly turn: unknown }
@@ -255,6 +256,10 @@ declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
     match(event: SessionEventLike): ConversationMatchResult | null;
     start(context: ConversationNodeContext<State>, match: ConversationMatch): State;
     update(context: ConversationNodeContext<State> & { readonly state: State }, match: ConversationMatch): State;
+    /** 把 Context 投影成会话视图节点；返回 null 时不出节点。 */
+    buildViewNode(
+      context: ConversationNodeContext<State> & { readonly state: State },
+    ): ChatConversationViewNode | null;
   }
   export interface UiConversation {
     events: {
@@ -347,7 +352,15 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
       entry: { readonly name: string; readonly key?: string; readonly locale?: string },
       component: ComponentType<P>,
     ): () => void;
+    /** 等某个插槽被声明后再登记；返回撤销函数。 */
+    inject?(name: string, callback: () => (() => void) | void): () => void;
   }
+}
+
+/** 浏览器包把样式当文本打进来，由入口注入文档。 */
+declare module '*.css' {
+  const text: string;
+  export default text;
 }
 
 declare module '@deepseek-ai/cordis' {

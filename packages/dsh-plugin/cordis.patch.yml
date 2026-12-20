@@ -1,0 +1,4 @@
+# 把本插件接入原生 DSH 的启动组合：Node 半侧来自包入口，浏览器半侧来自包内 dsh.client 的声明。
+- insert:
+    - id: interactive-ui
+      name: '@iui/dsh-plugin'
