@@ -1,0 +1,153 @@
+{
+  "description": "业务动作（kind=tool）的来源规则，对账报告 A02、设计 v1.1 §7.1：模型内联描述只可申请 local 与 agent；tool 只能来自获准模板展开后的宿主视图。\n每条只针对一个入口：带 intent 的是模型工具意图原文，交给意图校验入口（发布 Schema 的 intent 分支）；带 snapshot 的是宿主快照原文，交给快照校验入口（发布 Schema 的 snapshot 分支）。两者都是紧凑 JSON 文本。\n宿主能力集固定为 actions = analyze、commit、preview；export 未声明。\nexpected 是校验器入口的结果：ok 为 true 时必须通过；为 false 时 code、path 必须逐字一致。发布 Schema 只能给出通过与否，不产出错误码与路径。\nschemaSkipped 为 true 的条目所依赖的规则发布 Schema 表达不了（宿主能力协商、有效动作与视图动作的类别一致性），只对拍校验器；其余条目发布 Schema 的判定必须与 expected.ok 相同。\n同样表达不了的还有：来源标记只说明快照自称来自获准模板，模板是否真的获准、绑定是否登记，仍由宿主在展开与执行时把关。",
+  "cases": [
+    {
+      "name": "模型内联申请 tool 被拒绝，宿主声明了同名能力也不例外",
+      "intent": "{\"kind\":\"present\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\"}]},\"data\":{}}",
+      "expected": {
+        "ok": false,
+        "code": "ACTION_UNAVAILABLE",
+        "path": "/view/actions/0/id"
+      }
+    },
+    {
+      "name": "模型内联申请 local 通过",
+      "intent": "{\"kind\":\"present\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"local\"}]},\"data\":{}}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "模型内联申请 agent 通过",
+      "intent": "{\"kind\":\"present\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"go\"]},{\"id\":\"go\",\"type\":\"Button\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\"}]},\"data\":{}}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "模型意图不能自带动作来源标记",
+      "intent": "{\"kind\":\"present\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\"}]},\"data\":{},\"origin\":{\"actionSource\":\"template\"}}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/origin"
+      }
+    },
+    {
+      "name": "更新意图不能携带 tool 动作清单",
+      "intent": "{\"kind\":\"update\",\"surfaceId\":\"sf_actions\",\"baseRevision\":1,\"changes\":[{\"op\":\"set\",\"path\":\"/period\",\"value\":\"30d\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\",\"prepare\":\"required\",\"executable\":true,\"terminal\":true}]}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/actions"
+      }
+    },
+    {
+      "name": "不带任何动作的更新意图通过",
+      "intent": "{\"kind\":\"update\",\"surfaceId\":\"sf_actions\",\"baseRevision\":1,\"changes\":[{\"op\":\"set\",\"path\":\"/period\",\"value\":\"30d\"}]}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "标明 template 来源的 tool 快照通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\"}]},\"data\":{},\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\",\"prepare\":\"required\",\"executable\":true,\"terminal\":true}],\"origin\":{\"actionSource\":\"template\",\"templateFingerprint\":\"f3b1c9e2a7d84c06b5e9f1a2d3c4b5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d\",\"sourceVersion\":\"draft-7\"}}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "tool 快照缺少来源标记被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\"}]},\"data\":{},\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\",\"prepare\":\"required\",\"executable\":true,\"terminal\":true}]}",
+      "expected": {
+        "ok": false,
+        "code": "ACTION_UNAVAILABLE",
+        "path": "/view/actions/0/id"
+      }
+    },
+    {
+      "name": "tool 快照标明 model 来源被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\"}]},\"data\":{},\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\",\"prepare\":\"required\",\"executable\":true,\"terminal\":true}],\"origin\":{\"actionSource\":\"model\"}}",
+      "expected": {
+        "ok": false,
+        "code": "ACTION_UNAVAILABLE",
+        "path": "/view/actions/0/id"
+      }
+    },
+    {
+      "name": "tool 快照只有指纹与版本、没有来源标记被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\"}]},\"data\":{},\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\",\"prepare\":\"required\",\"executable\":true,\"terminal\":true}],\"origin\":{\"templateFingerprint\":\"f3b1c9e2a7d84c06b5e9f1a2d3c4b5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d\",\"sourceVersion\":\"draft-7\"}}",
+      "expected": {
+        "ok": false,
+        "code": "ACTION_UNAVAILABLE",
+        "path": "/view/actions/0/id"
+      }
+    },
+    {
+      "name": "来源标记取值非法按字段错误拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\"}]},\"data\":{},\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\",\"prepare\":\"required\",\"executable\":true,\"terminal\":true}],\"origin\":{\"actionSource\":\"host\"}}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/origin/actionSource"
+      }
+    },
+    {
+      "name": "视图里的 tool 动作没有有效描述符时同样要有来源标记",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\"}]},\"data\":{},\"actions\":[]}",
+      "expected": {
+        "ok": false,
+        "code": "ACTION_UNAVAILABLE",
+        "path": "/view/actions/0/id"
+      }
+    },
+    {
+      "name": "视图里的 tool 动作没有有效描述符、标明来源后通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\"}]},\"data\":{},\"actions\":[],\"origin\":{\"actionSource\":\"template\",\"templateFingerprint\":\"f3b1c9e2a7d84c06b5e9f1a2d3c4b5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d\",\"sourceVersion\":\"draft-7\"}}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "顶层描述符不能单独把 local 动作改成 tool",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"commit\"]},{\"id\":\"commit\",\"type\":\"Button\",\"actionId\":\"commit\"}],\"actions\":[{\"id\":\"commit\",\"kind\":\"local\"}]},\"data\":{},\"actions\":[{\"id\":\"commit\",\"kind\":\"tool\",\"prepare\":\"required\",\"executable\":true,\"terminal\":true}],\"origin\":{\"actionSource\":\"template\",\"templateFingerprint\":\"f3b1c9e2a7d84c06b5e9f1a2d3c4b5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d\",\"sourceVersion\":\"draft-7\"}}",
+      "expected": {
+        "ok": false,
+        "code": "INVALID_FIELD",
+        "path": "/actions/0/kind"
+      },
+      "schemaSkipped": true
+    },
+    {
+      "name": "不带 tool 动作的快照不需要来源标记",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"go\"]},{\"id\":\"go\",\"type\":\"Button\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\"}]},\"data\":{},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"prepare\":\"required\",\"executable\":true,\"terminal\":false}]}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "不带 tool 动作的快照标明 model 来源照常通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"go\"]},{\"id\":\"go\",\"type\":\"Button\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\"}]},\"data\":{},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"prepare\":\"required\",\"executable\":true,\"terminal\":false}],\"origin\":{\"actionSource\":\"model\"}}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "不带 tool 动作的快照标明 template 来源照常通过",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"go\"]},{\"id\":\"go\",\"type\":\"Button\",\"actionId\":\"analyze\"}],\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\"}]},\"data\":{},\"actions\":[{\"id\":\"analyze\",\"kind\":\"agent\",\"prepare\":\"required\",\"executable\":true,\"terminal\":false}],\"origin\":{\"actionSource\":\"template\",\"templateFingerprint\":\"f3b1c9e2a7d84c06b5e9f1a2d3c4b5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d\",\"sourceVersion\":\"draft-7\"}}",
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "name": "标明 template 来源但宿主没有声明该动作能力仍被拒绝",
+      "snapshot": "{\"protocol\":\"iui/1.0\",\"catalog\":\"base/1\",\"surfaceId\":\"sf_actions\",\"revision\":1,\"status\":\"open\",\"title\":\"核对草稿\",\"summary\":\"确认后提交。\",\"view\":{\"modes\":[\"inline\"],\"root\":\"root\",\"components\":[{\"id\":\"root\",\"type\":\"Stack\",\"children\":[\"export\"]},{\"id\":\"export\",\"type\":\"Button\",\"actionId\":\"export\"}],\"actions\":[{\"id\":\"export\",\"kind\":\"tool\"}]},\"data\":{},\"actions\":[{\"id\":\"export\",\"kind\":\"tool\",\"prepare\":\"required\",\"executable\":true,\"terminal\":true}],\"origin\":{\"actionSource\":\"template\",\"templateFingerprint\":\"f3b1c9e2a7d84c06b5e9f1a2d3c4b5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d\",\"sourceVersion\":\"draft-7\"}}",
+      "expected": {
+        "ok": false,
+        "code": "ACTION_UNAVAILABLE",
+        "path": "/view/actions/0/id"
+      },
+      "schemaSkipped": true
+    }
+  ]
+}

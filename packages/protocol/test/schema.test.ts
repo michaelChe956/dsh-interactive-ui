@@ -1911,6 +1911,46 @@ describe('跨语言一致性向量', () => {
       expect(validate(intent), `${testCase.name}（发布 Schema 内联）`).toBe(testCase.expected.ok);
     }
   });
+
+  it('动作来源向量：模型意图、宿主快照与发布 Schema 逐条同判', () => {
+    const vector = readVector('actions.json') as {
+      cases: {
+        name: string;
+        /** 模型工具意图原文；与 snapshot 二选一。 */
+        intent?: string;
+        /** 宿主快照原文；与 intent 二选一。 */
+        snapshot?: string;
+        /** 所依赖的规则发布 Schema 表达不了（宿主能力、描述符与视图动作的类别一致性）：只对拍校验器。 */
+        schemaSkipped?: boolean;
+        expected: { ok: true } | { ok: false; code: IUIErrorCode; path?: string };
+      }[];
+    };
+    const validate = new Ajv2020({ strict: false, allErrors: true }).compile(readSchema());
+    const entries = new Set<string>();
+    for (const testCase of vector.cases) {
+      const isIntent = testCase.intent !== undefined;
+      const raw = expectOk(parseStrictJSON((isIntent ? testCase.intent : testCase.snapshot) ?? '')) as Record<
+        string,
+        unknown
+      >;
+      entries.add(isIntent ? 'intent' : 'snapshot');
+      const result: Result<unknown> = isIntent ? validateIntent(raw, CAPS) : validateSnapshot(raw, CAPS);
+      if (testCase.expected.ok) {
+        expect(result.ok, `${testCase.name}（校验器）`).toBe(true);
+      } else {
+        const error = expectErr(result);
+        expect(error.code, `${testCase.name}（校验器）`).toBe(testCase.expected.code);
+        if (testCase.expected.path !== undefined) {
+          expect(error.path, `${testCase.name}（校验器）`).toBe(testCase.expected.path);
+        }
+      }
+      if (!testCase.schemaSkipped) {
+        expect(validate(raw), `${testCase.name}（发布 Schema）`).toBe(testCase.expected.ok);
+      }
+    }
+    // 两个入口都要有条目，向量不能只覆盖一侧。
+    expect([...entries].sort()).toEqual(['intent', 'snapshot']);
+  });
 });
 
 describe('发布 Schema 与校验器一致', () => {
@@ -4855,6 +4895,90 @@ describe('声明索引回归', () => {
       for (const kind of ['present', 'update', 'close'] as const) {
         expect(validate({ ...snapshot, kind }), kind).toBe(false);
       }
+    });
+
+    /** 声明了业务动作 commit 的快照原文；来源标记由各用例按需叠加。 */
+    const TOOL_SNAPSHOT: Record<string, unknown> = {
+      view: TOOL_VIEW,
+      data: {},
+      actions: [{ id: 'commit', kind: 'tool', prepare: 'required', executable: true, terminal: true }],
+    };
+    const withOrigin = (raw: Record<string, unknown>, origin: Record<string, unknown>): Record<string, unknown> => ({
+      ...raw,
+      origin,
+    });
+
+    it('快照声明 tool 动作时必须标明 template 来源', () => {
+      const validate = compileSchema();
+      // 模板卡快照标明来源后通过；标记随快照保留，保存的结果原样重读仍然通过。
+      const marked = withOrigin(snapshotWith(TOOL_SNAPSHOT), { actionSource: 'template', templateFingerprint: 'abc' });
+      const accepted = expectOk(validateSnapshot(marked, CAPS));
+      expect(accepted.origin).toEqual({ actionSource: 'template', templateFingerprint: 'abc' });
+      expect(validateSnapshot(JSON.parse(JSON.stringify(accepted)), CAPS).ok).toBe(true);
+      expect(validate(marked)).toBe(true);
+      // 旧的带 tool 快照没有豁免：缺失或 model 一律拒绝，路径与模型内联一致。
+      for (const [entry, raw] of [
+        ['缺失', snapshotWith(TOOL_SNAPSHOT)],
+        ['model', withOrigin(snapshotWith(TOOL_SNAPSHOT), { actionSource: 'model' })],
+        ['只有指纹与版本', withOrigin(snapshotWith(TOOL_SNAPSHOT), { templateFingerprint: 'abc' })],
+      ] as const) {
+        const error = expectCode(validateSnapshot(raw, CAPS), 'ACTION_UNAVAILABLE');
+        expect(error.path, entry).toBe('/view/actions/0/id');
+        expect(validate(raw), entry).toBe(false);
+      }
+      // 取值非法是字段错误，指向标记本身。
+      const invalid = withOrigin(snapshotWith(TOOL_SNAPSHOT), { actionSource: 'host' });
+      expect(expectCode(validateSnapshot(invalid, CAPS), 'INVALID_FIELD').path).toBe('/origin/actionSource');
+      expect(validate(invalid)).toBe(false);
+    });
+
+    it('视图里的 tool 动作与顶层 tool 描述符都算作业务动作声明', () => {
+      // 视图动作是 tool：即使顶层没有对应的有效描述符，也要标明来源。
+      const viewOnly = snapshotWith({ ...TOOL_SNAPSHOT, actions: [] });
+      expect(expectCode(validateSnapshot(viewOnly, CAPS), 'ACTION_UNAVAILABLE').path).toBe('/view/actions/0/id');
+      const sourced = withOrigin(viewOnly, { actionSource: 'template' });
+      expect(validateSnapshot(sourced, CAPS).ok).toBe(true);
+      expect(compileSchema()(sourced)).toBe(true);
+      // 顶层描述符是 tool：不能凭标明来源就把视图里的 local 动作改成 tool。
+      const smuggled = withOrigin(
+        snapshotWith({ ...TOOL_SNAPSHOT, view: { ...TOOL_VIEW, actions: [{ id: 'commit', kind: 'local' }] } }),
+        { actionSource: 'template' },
+      );
+      const error = expectCode(validateSnapshot(smuggled, CAPS), 'INVALID_FIELD');
+      expect(error.path).toBe('/actions/0/kind');
+    });
+
+    it('不带 tool 动作的快照不要求来源标记', () => {
+      const validate = compileSchema();
+      const plain = expectOk(validateSnapshot(snapshotWith(), CAPS));
+      expect(plain.origin).toBeUndefined();
+      expect(validate(snapshotWith())).toBe(true);
+      // 带了标记也不改变结果，标记原样保留。
+      for (const actionSource of ['model', 'template'] as const) {
+        const raw = withOrigin(snapshotWith(), { actionSource });
+        expect(expectOk(validateSnapshot(raw, CAPS)).origin, actionSource).toEqual({ actionSource });
+        expect(validate(raw), actionSource).toBe(true);
+      }
+    });
+
+    it('模型意图不能自带来源标记，更新意图不能携带动作清单', () => {
+      const validate = compileSchema();
+      // 意图里带上快照专用的 origin：按混装拒绝，模型无法靠自称模板来源绕过。
+      const disguised = { ...present(TOOL_VIEW), origin: { actionSource: 'template' } };
+      expect(expectCode(validateIntent(disguised, CAPS), 'INVALID_FIELD').path).toBe('/origin');
+      expect(validate(disguised)).toBe(false);
+      // 更新意图不能新增或改成 tool 动作：动作清单是快照专用字段。
+      const update = {
+        kind: 'update',
+        surfaceId: 'sf_7n2',
+        baseRevision: 1,
+        changes: [{ op: 'set', path: '/period', value: '30d' }],
+      };
+      expect(validateIntent(update, CAPS).ok).toBe(true);
+      expect(validate(update)).toBe(true);
+      const withActions = { ...update, actions: TOOL_SNAPSHOT.actions };
+      expect(expectCode(validateIntent(withActions, CAPS), 'INVALID_FIELD').path).toBe('/actions');
+      expect(validate(withActions)).toBe(false);
     });
   });
 
