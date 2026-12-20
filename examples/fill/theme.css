@@ -82,6 +82,12 @@
   padding: 0;
 }
 
+/* WebKit 用 -webkit-user-modify 实现 contenteditable，而上面的 all: revert 会把它回退成只读，
+   可编辑字段就点不进也改不了。这里显式恢复可编辑；Chromium 不认识这个属性，不受影响。 */
+.fill-theme :is(.iui-field__value--edit, [contenteditable="true"]) {
+  -webkit-user-modify: read-write;
+}
+
 .fill-theme .iui-text {
   display: inline;
   font: inherit;
