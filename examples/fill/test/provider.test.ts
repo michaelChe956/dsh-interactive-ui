@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SurfaceController } from '@iui/core';
 import { COMPONENT_TYPES, validateSnapshot, type Component, type SurfaceSnapshot } from '@iui/protocol';
-import { FLOW_NODES, qaScriptOf, verdictCardState } from '../data/approval.js';
+import { FLOW_NODES, flowActionCopy, flowCardCopy, flowPopupSub, qaScriptOf, verdictCardState } from '../data/approval.js';
 import { COPY } from '../data/copy.js';
 import { getTemplate, TEMPLATE_KEYS, type TemplateKey } from '../data/templates.js';
 import {
@@ -424,9 +424,9 @@ describe('演示策略与生产策略可区分（E1–E8）', () => {
 });
 
 describe('S11 回执的审批路径', () => {
-  /** 提交后返回原回执的 surfaceId。 */
-  function toReceipt(demo: FillDemo): string {
-    const { draft } = toDraft(demo);
+  /** 提交后返回原回执的 surfaceId；默认基础套餐。 */
+  function toReceipt(demo: FillDemo, key: TemplateKey = 'basic'): string {
+    const { draft } = toDraft(demo, key);
     demo.intent(draft.surfaceId, 'submit');
     vi.advanceTimersByTime(TIMING.submit);
     return lastCard(demo).surfaceId;
@@ -586,5 +586,203 @@ describe('S11 回执的审批路径', () => {
     expect(demo.snapshotOf(receipt)).toEqual(before);
     // 卡片高亮的是脚本默认结论，但不算选过。
     expect(verdictCard(demo)).toEqual({ block: { kind: 'qstep', nodeId: 'A1', live: true }, card: { ...SETTLED_A1, opinion: '材料齐全，同意申报' } });
+  });
+
+  /* ---------- 流程卡：流转卡、进度卡、全流程弹窗（原型 flowActionCardHTML / flowCardHTML / openFlowPop） ---------- */
+
+  /** 对话里最后一张流转卡的消息块。 */
+  function flowAction(demo: FillDemo) {
+    const message = demo.getState().messages.filter((item) => item.kind === 'block' && item.block.kind === 'flow-action').at(-1);
+    if (message === undefined || message.kind !== 'block' || message.block.kind !== 'flow-action') throw new Error('对话里没有流转卡');
+    return message.block;
+  }
+
+  /** 部门领导审批确认后，原回执的流程数据。 */
+  function toFlow(demo: FillDemo, option: '同意' | '退回修改' = '同意') {
+    const receipt = toReceipt(demo);
+    demo.intent(receipt, 'leader');
+    demo.chooseOption(option);
+    demo.setOpinion('材料齐全');
+    demo.confirmVerdict();
+    const view = demo.flowView(receipt);
+    if (view === undefined) throw new Error('回执没有流程数据');
+    return view;
+  }
+
+  /** 流转卡底部固定的两个按钮。 */
+  const FLOW_QUERIES = [{ label: '查看该单全流程进度 →', primary: true }, { label: '打开全流程弹窗', primary: false }];
+  /** 进度卡里还没轮到的环节。 */
+  const pending = (id: string, name: string, owner: string, parallel = false) => (
+    { id, name, status: 'todo', dot: '', who: owner, time: '待处理', statusLabel: '待处理', parallel }
+  );
+  const stageHead = (key: string, icon: string, label: string) => ({ key, icon, label, status: 'todo', statusLabel: '待处理', highlighted: false });
+
+  it('通过分支的流转卡：副标题带环节图标与名称，单据名称是环节加固定产品名，底部有进度与弹窗两个按钮', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    const submittedAt = cellValues(demo.snapshotOf(receipt))[5];
+    vi.advanceTimersByTime(5 * 60_000);
+    demo.intent(receipt, 'leader');
+    demo.chooseOption('同意');
+    demo.setOpinion('同意，材料齐全');
+    demo.confirmVerdict();
+    const view = demo.flowView(receipt);
+    if (view === undefined) throw new Error('回执没有流程数据');
+    const action = flowAction(demo);
+    expect(flowActionCopy(view.flow, action, view.flowCase)).toEqual({
+      icon: '✅', title: '部门领导审批已完成并流转', badge: '已流转',
+      caseTitle: '关于广西融合基础套餐的示例申请',
+      meta: '👔 部门领导审批 · 环节 A1 · 人工确认执行 · 数据已脱敏',
+      cells: [
+        ['单号', 'GGX202-DEMO01', true],
+        ['单据名称', '部门领导审批 · 新增基础套餐（两档示例）', false],
+        ['发起人', '王*一（已脱敏）', false],
+        ['审批人', '张*一（已脱敏）', true],
+        ['当前进度', '客服风险审批（处理中）', true],
+        ['处理时间', receiptTime(), false],
+        ['附件', '5 份', false],
+      ],
+      percent: 11, doneCount: 1, total: FLOW_NODES.length,
+      approve: { text: '👉 下一步：客服风险审批（张*一）— AI 将引导你逐步完成审批', action: '开始客服风险审批 →', rejected: false, target: 'A2' },
+      ops: FLOW_QUERIES,
+      source: '📎 工单系统 · 全流程引擎｜结论为 AI 建议，需人工确认，操作已留痕',
+    });
+    // 处理时间是确认那一刻，不是回执的提交时间。
+    expect(action.time).toBe(receiptTime());
+    expect(action.time).not.toBe(submittedAt);
+  });
+
+  it('驳回分支的流转卡：副标题、单据名称与底部两个按钮与通过分支同一规则，审批提示块是驳回内容', () => {
+    const { demo } = mount();
+    const view = toFlow(demo, '退回修改');
+    expect(flowActionCopy(view.flow, flowAction(demo), view.flowCase)).toEqual({
+      icon: '⛔', title: '部门领导审批已驳回', badge: '已驳回',
+      caseTitle: '关于广西融合基础套餐的示例申请',
+      meta: '👔 部门领导审批 · 环节 A1 · 人工确认执行 · 数据已脱敏',
+      cells: [
+        ['单号', 'GGX202-DEMO01', true],
+        ['单据名称', '部门领导审批 · 新增基础套餐（两档示例）', false],
+        ['发起人', '王*一（已脱敏）', false],
+        ['审批人', '张*一（已脱敏）', true],
+        ['当前进度', '部门领导审批 · 待重新处理', true],
+        ['处理时间', receiptTime(), false],
+        ['附件', '5 份', false],
+      ],
+      percent: 0, doneCount: 0, total: FLOW_NODES.length,
+      approve: { text: '✗ 部门领导审批 已驳回，可重新处理', action: '↺ 重新处理部门领导审批 →', rejected: true, target: 'A1' },
+      ops: FLOW_QUERIES,
+      source: '📎 工单系统 · 全流程引擎｜结论为 AI 建议，需人工确认，操作已留痕',
+    });
+  });
+
+  it('风险审批通过的流转卡：下一环节不是审批时，提示与按钮改用「处理」措辞', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    demo.intent(receipt, 'leader');
+    demo.chooseOption('同意');
+    demo.setOpinion('同意');
+    demo.confirmVerdict();
+    demo.intent(receipt, 'risk');
+    demo.chooseOption('通过（附关注项）');
+    demo.setOpinion('同意，关注分摊比例');
+    demo.confirmVerdict();
+    const view = demo.flowView(receipt);
+    if (view === undefined) throw new Error('回执没有流程数据');
+    expect(flowActionCopy(view.flow, flowAction(demo), view.flowCase)).toMatchObject({
+      icon: '✅', title: '客服风险审批已完成并流转', badge: '已流转',
+      meta: '⚖️ 客服风险审批 · 环节 A2 · 人工确认执行 · 数据已脱敏',
+      cells: expect.arrayContaining([
+        ['单据名称', '客服风险审批 · 新增基础套餐（两档示例）', false],
+        ['审批人', '张*一（已脱敏）', true],
+        ['当前进度', '评估分配（处理中）', true],
+      ]),
+      percent: 18, doneCount: 2,
+      approve: { text: '👉 下一步：评估分配（李*一）— AI 将引导你逐步完成处理', action: '开始处理评估分配 →', rejected: false, target: 'B0' },
+      ops: FLOW_QUERIES,
+    });
+  });
+
+  it('流程卡固定引用基础套餐的案例：提交别的单据类型，流转卡的单号、标题与单据名称不变', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo, 'modify');
+    // 回执本身仍是这次提交的单据。
+    expect(cellValues(demo.snapshotOf(receipt))[0]).toBe('GBJ202-DEMO07');
+    expect(demo.flowView(receipt)?.flowCase).toEqual({
+      id: 'GGX202-DEMO01', title: '关于广西融合基础套餐的示例申请', product: '新增基础套餐（两档示例）', prov: '广西', files: 5,
+    });
+  });
+
+  it('进度卡（部门领导审批通过后）：标题行、六个阶段与逐环节状态，底部两个按钮', () => {
+    const view = toFlow(mount().demo);
+    expect(flowCardCopy(view.flow, view.flowCase, view.highlight)).toEqual({
+      title: '全流程进度', badge: '客服风险审批 · 处理中',
+      caseTitle: '关于广西融合基础套餐的示例申请', caseId: 'GGX202-DEMO01', product: '新增基础套餐（两档示例）', prov: '广西', applicant: '王*一',
+      percent: 11, doneCount: 1, total: FLOW_NODES.length,
+      stat: ['✓ 已完成 1', '● 进行中 1', '○ 待处理 12', '✗ 已驳回 0'],
+      steps: [
+        { key: 'A', status: 'doing', dot: '●', label: '1. 政策审批' },
+        { key: 'B', status: 'todo', dot: '2', label: '2. 信息化配置' },
+        { key: 'C', status: 'todo', dot: '3', label: '3. 备案公示' },
+        { key: 'D', status: 'todo', dot: '4', label: '4. 验证' },
+        { key: 'E', status: 'todo', dot: '5', label: '5. 商用赋权' },
+        { key: 'F', status: 'todo', dot: '6', label: '6. 发起人确认' },
+      ],
+      stages: [
+        { key: 'A', icon: '📜', label: '1. 政策审批', status: 'doing', statusLabel: '进行中', highlighted: false, nodes: [
+          { id: 'A1', name: '部门领导审批', status: 'done', dot: '✓', who: '张*一', time: receiptTime(), statusLabel: '已完成', parallel: false },
+          { id: 'A2', name: '客服风险审批', status: 'doing', dot: '●', who: '张*一', time: '进行中', statusLabel: '进行中', parallel: false },
+        ] },
+        { ...stageHead('B', '⚙️', '2. 信息化配置'), nodes: [
+          pending('B0', '评估分配', '李*一'), pending('B1', '资费配置', '李*一'), pending('B2', '产品配置', '李*一'),
+          pending('B3', '短信配置', '李*一', true), pending('B4', '商品配置', '李*一', true), pending('B5', '分摊配置', '李*一', true), pending('B6', '收管配置', '李*一', true),
+          pending('B7', '信息化审核调度', '信息化发起人（王*一）'),
+        ] },
+        { ...stageHead('C', '📢', '3. 备案公示'), nodes: [pending('C1', '备案公示', '业务发起人（王*一）')] },
+        { ...stageHead('D', '🔬', '4. 验证'), nodes: [pending('D1', '验证', '业务发起人（王*一）')] },
+        { ...stageHead('E', '🔑', '5. 商用赋权'), nodes: [pending('E1', '商用赋权', '业务发起人（王*一）')] },
+        { ...stageHead('F', '✅', '6. 发起人确认'), nodes: [pending('F1', '发起人确认', '业务发起人（王*一）')] },
+      ],
+      currentId: 'A2',
+      ops: [{ label: '查看当前环节并处理 →', primary: true }, { label: '弹窗展示全流程', primary: false }],
+      source: '📎 数据来源：工单系统 · 全流程引擎｜结论为 AI 建议，需人工确认',
+    });
+  });
+
+  it('进度卡（驳回后）：徽标是不带「处理中」的原环节，阶段 A 显示「有驳回」', () => {
+    const view = toFlow(mount().demo, '退回修改');
+    const card = flowCardCopy(view.flow, view.flowCase, view.highlight);
+    expect(card.badge).toBe('部门领导审批');
+    expect(card.stat).toEqual(['✓ 已完成 0', '● 进行中 0', '○ 待处理 13', '✗ 已驳回 1']);
+    expect(card.currentId).toBe('A1');
+    expect(card.steps.map((step) => [step.dot, step.status])).toEqual([['✗', 'reject'], ['2', 'todo'], ['3', 'todo'], ['4', 'todo'], ['5', 'todo'], ['6', 'todo']]);
+    expect(card.stages[0]).toMatchObject({
+      status: 'reject', statusLabel: '有驳回',
+      nodes: [{ id: 'A1', dot: '✗', time: '进行中', statusLabel: '已驳回' }, { id: 'A2', dot: '', time: '待处理', statusLabel: '待处理' }],
+    });
+  });
+
+  it('全流程弹窗副标题：产品名 · 整体进度 · 当前环节', () => {
+    const passed = toFlow(mount().demo);
+    expect(flowPopupSub(passed.flow, passed.flowCase)).toBe('新增基础套餐（两档示例） · 整体进度 11% · 当前：客服风险审批');
+    const rejected = toFlow(mount().demo, '退回修改');
+    expect(flowPopupSub(rejected.flow, rejected.flowCase)).toBe('新增基础套餐（两档示例） · 整体进度 0% · 当前：部门领导审批');
+  });
+
+  it('流程卡上的入口：点阶段会高亮并发起该阶段首个环节，上一张进行中的问答卡先收尾', () => {
+    const { demo } = mount();
+    const receipt = toReceipt(demo);
+    demo.intent(receipt, 'leader');
+    demo.openFlowStage('A');
+    expect(demo.getState().flowStage).toBe('A');
+    expect(outline(demo).slice(-3)).toEqual(['me:处理「部门领导审批」环节', 'ai:block(intro)', 'ai:block(qstep)']);
+    expect(verdictCard(demo, 0).block).toEqual({ kind: 'qstep', nodeId: 'A1', live: false });
+    expect(verdictCard(demo, 1).block).toEqual({ kind: 'qstep', nodeId: 'A1', live: true });
+    const view = demo.flowView(receipt);
+    if (view === undefined) throw new Error('回执没有流程数据');
+    expect(flowCardCopy(view.flow, view.flowCase, view.highlight).stages[0]?.highlighted).toBe(true);
+
+    demo.startApproval('A2');
+    expect(demo.getState().qa?.nodeId).toBe('A2');
+    expect(outline(demo).at(-1)).toBe('ai:block(qstep)');
   });
 });

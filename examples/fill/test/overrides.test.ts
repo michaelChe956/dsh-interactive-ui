@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getCase } from '../data/bundles.js';
+import { getCase, getFlowCase } from '../data/bundles.js';
 import { applyCase, listExtras } from '../data/cases.js';
 import { getTemplate, TEMPLATE_KEYS, type TemplateKey } from '../data/templates.js';
 
@@ -165,5 +165,15 @@ describe('九类智能填单夹具', () => {
     expect(() => getTemplate('modify', {})).toThrow('外部参考缺少模板');
     expect(() => getCase('modify', { bundles: {}, cases: {} })).toThrow('外部参考缺少案例包');
     expect(() => getCase('modify', { bundles, cases: {} })).toThrow('外部参考缺少案例：');
+  });
+
+  it('流程卡固定引用基础套餐的案例，外部参考时产品名取原型的 FLOW_CASE', () => {
+    expect(getFlowCase()).toEqual({
+      id: 'GGX202-DEMO01', title: '关于广西融合基础套餐的示例申请', product: '新增基础套餐（两档示例）', prov: '广西', files: 5,
+    });
+    const bundles = { basic: { case: 'guangxi', note: '外部案例视角' } } as const;
+    const cases = { guangxi: { ...getCase('basic').info, id: 'REF-DEMO', title: '外部案例标题' } };
+    expect(getFlowCase({ bundles, cases })).toEqual({ id: 'REF-DEMO', title: '外部案例标题', product: '新增基础套餐（179/229 融合）', prov: '广西', files: 5 });
+    expect(() => getFlowCase({ bundles: {}, cases: {} })).toThrow('外部参考缺少案例包');
   });
 });
