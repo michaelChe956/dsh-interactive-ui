@@ -909,6 +909,15 @@ function FormView({ props, ctx, addresses }: FormViewArgs): ReactElement {
   );
 }
 
+/** 只读表单的字段标题：字段元数据的标签，其次 Schema 的 title，最后是地址最后一段。 */
+function readonlyLabel(props: Props, path: string, meta: FieldMeta | undefined): string {
+  if (meta !== undefined && isText(meta.label) && meta.label !== path) {
+    return meta.label;
+  }
+  const node = schemaNodeAt(props.schema, relativeSegments(props.bind ?? '', path));
+  return isPlainObject(node) && isText(node['title']) ? node['title'] : lastSegment(path);
+}
+
 function ReadonlyForm({ props, addresses }: FormViewArgs): ReactElement {
   const metas = new Map((props.fieldMeta ?? []).map((meta) => [meta.path, meta] as const));
   const titleId = `${props.id}-title`;
@@ -923,7 +932,7 @@ function ReadonlyForm({ props, addresses }: FormViewArgs): ReactElement {
               <ReadonlyField
                 key={address.path}
                 path={address.path}
-                label={meta !== undefined && isText(meta.label) && meta.label !== address.path ? meta.label : lastSegment(address.path)}
+                label={readonlyLabel(props, address.path, meta)}
                 text={textOf(fieldValue(address))}
                 hint={fieldHint(undefined, meta)}
                 status={declaredState(meta).status}
