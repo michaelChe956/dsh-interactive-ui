@@ -1,23 +1,36 @@
 /**
- * 原生 DSH Web 端到端：把本插件的本地包装进全新 DSH_HOME 的空白 Web profile（不启动 Studio），
- * 验证两个半侧在真实宿主里各自就位。宿主由 playwright.native.config.ts 的全局 setup 拉起。
- *
- * 这里只放不依赖模型就能验证的部分。模型驱动的场景（工具创建卡片、折叠后仍可见、改值并继续、
- * 重启恢复、工具失败不产生成功卡）需要一个可用的模型上游，本环境没有，也没有获授权的凭据。
+ * 原生 DSH Web 端到端：测试宿主是真实锁版 DSH，模型边界默认由官方 Messages/SSE 假模型替代。
+ * 代理循环、ui_present 工具执行、原生 Host/SQLite 与浏览器正文渲染均是真实实现。
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
-import {
-  NATIVE_HOST_STATE_FILE,
-  NATIVE_PORT,
-  type HostState,
-} from '../packages/dsh-plugin/e2e/native-host.ts';
+import { NATIVE_HOST_STATE_FILE, NATIVE_PORT, type HostState } from '../packages/dsh-plugin/e2e/native-host.ts';
 
 test.use({ baseURL: `http://127.0.0.1:${NATIVE_PORT}` });
 
 function host(): HostState {
   return JSON.parse(readFileSync(NATIVE_HOST_STATE_FILE, 'utf8')) as HostState;
+}
+
+async function openWorkspace(page: Page, url: string): Promise<void> {
+  await page.goto(url);
+  const notice = page.getByRole('button', { name: 'Continue' });
+  if (await notice.count()) await notice.click();
+  const choose = page.getByRole('button', { name: /Choose workspace/ });
+  if (await choose.count()) {
+    await choose.click();
+    const picker = page.getByRole('dialog');
+    await picker.getByRole('button', { name: 'workspace', exact: true }).click();
+    await picker.getByRole('button', { name: 'Open', exact: true }).click();
+  }
+  await expect(page.getByRole('textbox', { name: /Describe what you want/ })).toBeVisible();
+}
+
+async function sendPrompt(page: Page, prompt: string): Promise<void> {
+  const composer = page.getByRole('textbox', { name: /Describe what you want/ });
+  await composer.fill(prompt);
+  await composer.press('Enter');
 }
 
 /** 收集页面里的脚本错误与控制台错误；断言为空即「没有因为本插件报错」。 */
@@ -71,5 +84,16 @@ test.describe('原生 DSH Web', () => {
     expect(await theme.textContent()).toContain('.iui-surface');
     await page.waitForTimeout(2000);
     expect(errors).toEqual([]);
+  });
+
+  test('消息驱动真实 DSH 代理发现并调用 ui_present，正文出现选择卡', async ({ page }) => {
+    const state = host();
+    await openWorkspace(page, state.url);
+    await sendPrompt(page, '请创建一张报销周期选择卡，提供近七天和近三十天两个选项。');
+    const card = page.locator('[data-iui-anchor]');
+    await expect(card).toHaveCount(1, { timeout: 45_000 });
+    await expect(card.getByRole('radio', { name: '近七天' })).toBeVisible({ timeout: 20_000 });
+    await expect(card.getByRole('radio', { name: '近三十天' })).toBeVisible();
+    expect(readFileSync(state.mockLog, 'utf8')).toContain('"scriptBehavior":"tool_call_success"');
   });
 });
