@@ -1,11 +1,12 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { COMPONENT_TYPES } from '../packages/protocol/src/index.js';
 import type {} from '../examples/gallery/shell-demo.js';
 
 const artifacts = new URL('./artifacts/gallery/', import.meta.url);
 const CONTRAST_INK = '#392455';
-const DEMO_PARTS = '.iui-surface, .iui-node, input, button, select, textarea, [data-testid]';
+const FOCUSABLE = 'a[href], button, input, textarea, summary, [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
+const EDITABLE = 'input:not([type="hidden"]), textarea, [contenteditable="true"]';
 
 /** 收集页面自己产生的错误；任何一条都让用例失败。 */
 function collectErrors(page: Page): string[] {
@@ -17,14 +18,25 @@ function collectErrors(page: Page): string[] {
   return errors;
 }
 
-test('图鉴列出 22 个组件、显示占位、切换主题并留存各节截图', async ({ page }) => {
-  test.setTimeout(30_000);
+/** 一节里会横向溢出的盒子：节本身、示例与卡片。 */
+function overflowOf(region: Locator): Promise<string[]> {
+  return region.evaluate((element) =>
+    [element, ...element.querySelectorAll('.gallery-demo, .iui-surface')]
+      .filter((node) => node.scrollWidth - node.clientWidth > 1)
+      .map((node) => node.className),
+  );
+}
+
+test('图鉴列出 22 个组件：每节都已渲染、没有占位、没有横向溢出，并留存截图', async ({ page }) => {
+  test.setTimeout(120_000);
   const errors = collectErrors(page);
 
   const response = await page.goto('/examples/gallery/');
   expect(response?.ok()).toBe(true);
   const directory = page.getByRole('navigation', { name: '组件目录' });
-  await expect(directory.getByRole('link')).toHaveCount(22, { timeout: 2_000 });
+  await expect(directory.getByRole('link')).toHaveCount(22, { timeout: 5_000 });
+  // 每张卡的控制器都建立在合法快照上：登记时不合法会在页面上直接报错。
+  await expect(page.getByTestId('status-Stack-vertical')).toHaveAttribute('data-surface-state', 'saved', { timeout: 5_000 });
   for (const type of COMPONENT_TYPES) {
     const link = directory.getByRole('link', { name: type, exact: true });
     // 目录链接的目标就是以该类型为 ID 的那一节。
@@ -41,7 +53,7 @@ test('图鉴列出 22 个组件、显示占位、切换主题并留存各节截�
   }
 
   // 对比主题确实换色：变量取对比主题的值，可见文字颜色随之改变。
-  const surface = page.locator('.iui-surface--inline');
+  const surface = page.locator('.gallery > .iui-surface');
   const ink = () => surface.evaluate((element) => getComputedStyle(element).getPropertyValue('--ink').trim());
   const textColor = () => surface.evaluate((element) => getComputedStyle(element).color);
   const toggle = page.getByRole('button', { name: '切换对比主题' });
@@ -51,7 +63,10 @@ test('图鉴列出 22 个组件、显示占位、切换主题并留存各节截�
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
   await expect.poll(ink).toBe(CONTRAST_INK);
   await expect.poll(textColor).toBe('rgb(57, 36, 85)');
-  await page.screenshot({ path: fileURLToPath(new URL('contrast.png', artifacts)), animations: 'disabled' });
+  // 对比主题同样作用到渲染器：文本组件的文字颜色跟着换。
+  const text = demo(page, 'Text-plain').locator('.iui-text');
+  await expect(text).toHaveCSS('color', 'rgb(57, 36, 85)');
+  await page.screenshot({ path: shot('contrast.png'), animations: 'disabled' });
   await toggle.click();
   await expect(toggle).toHaveAttribute('aria-pressed', 'false');
   await expect.poll(ink).toBe('#1f2430');
@@ -94,7 +109,7 @@ for (const event of ['readonly', 'revoke'] as const) {
         return document.activeElement?.id ?? '';
       });
     expect(await focusedId()).not.toBe('gallery-background');
-    await page.screenshot({ path: fileURLToPath(new URL(`shell-${event}.png`, artifacts)), animations: 'disabled' });
+    await page.screenshot({ path: shot(`shell-${event}.png`), animations: 'disabled' });
 
     await page.keyboard.press('Escape');
     await expect(dialog).toHaveCount(0);
