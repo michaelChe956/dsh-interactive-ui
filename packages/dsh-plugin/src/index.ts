@@ -9,11 +9,12 @@ import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
-import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent';
+import type { ProfileContext } from '@deepseek-ai/dsh-app-boot';
 import type { DeliveryTarget } from './host/service.js';
 import { mountWeb, type WebHost } from './host/web.js';
 import { openHostStore } from './host/sqlite.js';
-import { registerTools } from './tools.js';
+import { SURFACE_TOOLS, registerTools } from './tools.js';
 
 export * from './bridge.js';
 export * from './tools.js';
@@ -28,6 +29,7 @@ export * from './host/sqlite.js';
 export * from './host/web.js';
 
 export const name = 'interactive-ui';
+/** 只把工具登记处声明为必需：这一版 Cordis 的 inject 没有「可选」一说，声明了就必须等到。 */
 export const inject = ['tools'];
 
 export interface PluginConfig {
@@ -81,7 +83,8 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
   }, '启动原生交互宿主');
 
   async function start(): Promise<void> {
-    const profile = ctx.profileContext;
+    // profile 上下文与活 Agent 的登记处都是可选服务：经 get 读取，缺席时不提供对应能力
+    const profile = ctx.get('profileContext') as ProfileContext | undefined;
     if (profile === undefined && config.storeFile === undefined) {
       console.warn('[interactive-ui] 没有私有 profile 也没有配置存储文件，交互卡片未启用');
       return;
@@ -93,12 +96,14 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
       await store.close();
       return;
     }
-    const agents = ctx.agents;
     let created: WebHost | undefined;
     const unmount = mountWeb(ctx, {
       store,
-      // 没有活 Agent 登记处时不提供投递目标：普通对话动作会被受理门禁拒绝，而不是静默丢失
-      ...(agents === undefined ? {} : { deliveryTarget: (sessionId: string) => deliveryTargetOf(agents.get(sessionId)) }),
+      // 每次投递时再取活 Agent 的登记处：它可能晚于本插件就绪，也可能整个 profile 都没有
+      deliveryTarget: (sessionId: string) => {
+        const agents = ctx.get('agents') as AgentRegistry | undefined;
+        return agents === undefined ? undefined : deliveryTargetOf(agents.get(sessionId));
+      },
       onReady: (host) => {
         created = host;
       },
@@ -111,6 +116,10 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
     const host = created;
     const stopMaintenance = scheduleMaintenance(host);
     const unregister = registerTools(ctx, host.sink);
+    // 一行 JSON 作为「已激活」的证据：只有工具数与存储路径，没有任何凭据
+    console.info(
+      JSON.stringify({ plugin: 'interactive-ui', event: 'native_started', tools: SURFACE_TOOLS.length, store: file }),
+    );
     // 重启恢复：先核对上次进程留下的待核对操作，再执行到期的 outbox
     void host.lifecycle
       .reconcile()

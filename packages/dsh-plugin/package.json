@@ -36,7 +36,8 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-client.mjs && node scripts/build-studio.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/build-host.mjs && node scripts/build-client.mjs && node scripts/build-studio.mjs",
+    "pack:plugin": "node scripts/pack-plugin.mjs",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.client.json"
   },

@@ -7,7 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { apply, deliveryTargetOf, type PluginConfig } from '../src/index.js';
 
@@ -26,9 +26,14 @@ function harness(options: { profileDir?: string } = {}): Harness {
   const disposers: (() => unknown)[] = [];
   const tools: ToolDefinition[] = [];
   let disposed = 0;
-  const ctx = {
+  const services: Record<string, unknown> = {
     agents: undefined,
     profileContext: options.profileDir === undefined ? undefined : { name: 'test', dir: options.profileDir },
+  };
+  const ctx = {
+    get(name: string): unknown {
+      return services[name];
+    },
     effect(execute: () => (() => unknown) | void): void {
       const dispose = execute();
       if (typeof dispose === 'function') disposers.push(dispose);
@@ -75,6 +80,11 @@ async function tempDir(): Promise<{ dir: string; cleanup(): Promise<void> }> {
 }
 
 describe('插件入口', () => {
+  beforeEach(() => {
+    // 启动成功时入口会向标准输出记一行 JSON；测试里不打印
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
