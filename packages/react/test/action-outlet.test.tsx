@@ -238,3 +238,62 @@ describe('ActionOutlet', () => {
     expect(screen.getByText(/发送摘要：成功/)).toBeTruthy();
   });
 });
+
+/** 出口在宿主里要成形的界面：按钮、状态标记与逐条警告都由消费者可见的结构承担。 */
+describe('动作出口的界面结构', () => {
+  it('确认面板带状态标记，主次按钮用仓库按钮类，警告逐条成行且勾选框与文字同排', async () => {
+    const fake = new FakeSurfaceController(snapshot());
+    const warning = { severity: 'warning' as const, path: '/name', message: '请核对收件人' };
+    const harness = fakeClient({ prepare: confirmation({ warnings: [warning], confirmationExpiresAt: '2030-01-01T00:00:00.000Z' }) });
+    const { container } = render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    fireEvent.click(screen.getByRole('button', { name: '发送摘要' }));
+    await waitFor(() => expect(harness.prepare).toHaveBeenCalledTimes(1));
+
+    const panel = container.querySelector('.iui-action-outlet__confirm');
+    expect(panel).not.toBeNull();
+    expect(panel?.getAttribute('data-status')).toBe('awaiting-confirmation');
+
+    const confirm = screen.getByRole('button', { name: '确认并执行' }) as HTMLButtonElement;
+    expect(confirm.classList.contains('iui-button')).toBe(true);
+    expect(confirm.classList.contains('iui-button--primary')).toBe(true);
+    expect(confirm.disabled).toBe(true);
+    const cancel = screen.getByRole('button', { name: '取消' });
+    expect(cancel.classList.contains('iui-button')).toBe(true);
+    expect(cancel.classList.contains('iui-button--primary')).toBe(false);
+
+    const rows = container.querySelectorAll('.iui-action-outlet__warning');
+    expect(rows.length).toBe(1);
+    const checkbox = screen.getByRole('checkbox');
+    expect(checkbox.closest('.iui-action-outlet__warning')).toBe(rows[0]);
+    expect(rows[0]?.querySelector('.iui-action-outlet__warning-text')?.textContent).toContain('请核对收件人');
+    expect(screen.getByRole('timer')).toBeTruthy();
+  });
+
+  it.each([
+    ['pending', '处理中', true],
+    ['succeeded', '成功', false],
+    ['partial', '部分生效', false],
+    ['failed', '失败', false],
+    ['unknown', '结果待核对', true],
+  ] as const)('回执 %s 显示状态徽标、操作号与宿主摘要，查询入口只在未定时出现', async (status, label, hasQuery) => {
+    const fake = new FakeSurfaceController(snapshot());
+    const harness = fakeClient({ execute: receipt(status) });
+    const { container } = render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    fireEvent.click(screen.getByRole('button', { name: '发送摘要' }));
+    await waitFor(() => expect(harness.prepare).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: '确认并执行' }));
+    await waitFor(() => expect(harness.execute).toHaveBeenCalledTimes(1));
+
+    const panel = container.querySelector('.iui-action-outlet__receipt');
+    expect(panel?.getAttribute('data-status')).toBe(status);
+    const chip = panel?.querySelector('.iui-action-outlet__chip');
+    expect(chip?.getAttribute('data-status')).toBe(status);
+    expect(chip?.textContent).toBe(`发送摘要：${label}`);
+    expect(panel?.querySelector('.iui-action-outlet__operation')?.textContent).toBe(`操作号：${OPERATION_ID}`);
+    expect(screen.getByText(`宿主已返回${label}回执`)).toBeTruthy();
+
+    const query = screen.queryByRole('button', { name: '查询状态' });
+    expect(query !== null).toBe(hasQuery);
+    if (query !== null) expect(query.classList.contains('iui-button')).toBe(true);
+  });
+});

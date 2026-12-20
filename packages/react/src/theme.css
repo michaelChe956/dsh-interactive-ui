@@ -1519,6 +1519,201 @@
   border-top: 1px dashed var(--line);
 }
 
+/* ---------- 动作出口 ---------- */
+.iui-action-outlet {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 100%;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.iui-action-outlet__confirm,
+.iui-action-outlet__receipt,
+.iui-action-outlet__status {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: var(--shadow);
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.iui-action-outlet__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.iui-action-outlet__title {
+  min-width: 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.iui-action-outlet__icon {
+  flex-shrink: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+/* 状态徽标：处理中、成功、部分生效、失败、结果待核对各用一种语义色。 */
+.iui-action-outlet__chip {
+  padding: 2px 10px;
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--ink2);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.iui-action-outlet__chip[data-status="pending"] { background: var(--blue-soft); color: var(--blue); }
+.iui-action-outlet__chip[data-status="succeeded"] { background: var(--green-soft); color: var(--green); }
+.iui-action-outlet__chip[data-status="partial"] { background: var(--orange-soft); color: var(--orange); }
+.iui-action-outlet__chip[data-status="failed"] { background: var(--red-soft); color: var(--red); }
+.iui-action-outlet__chip[data-status="unknown"] { background: var(--orange-soft); color: var(--orange); }
+
+.iui-action-outlet__receipt[data-status="pending"] .iui-action-outlet__icon { color: var(--blue); }
+.iui-action-outlet__receipt[data-status="succeeded"] .iui-action-outlet__icon { color: var(--green); }
+.iui-action-outlet__receipt[data-status="partial"] .iui-action-outlet__icon { color: var(--orange); }
+.iui-action-outlet__receipt[data-status="failed"] .iui-action-outlet__icon { color: var(--red); }
+.iui-action-outlet__receipt[data-status="unknown"] .iui-action-outlet__icon { color: var(--orange); }
+
+.iui-action-outlet__countdown {
+  flex-shrink: 0;
+  padding: 2px 9px;
+  border-radius: 11px;
+  background: var(--bg);
+  color: var(--mut);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.iui-action-outlet__countdown[data-expired="true"] {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.iui-action-outlet__summary {
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.iui-action-outlet__note {
+  color: var(--ink2);
+}
+
+.iui-action-outlet__operation {
+  color: var(--mut);
+  font-family: var(--iui-font-mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.iui-action-outlet__message {
+  color: var(--ink2);
+}
+
+.iui-action-outlet__status--failed {
+  border-color: var(--red-soft);
+}
+
+.iui-action-outlet__status--failed .iui-action-outlet__message {
+  color: var(--red);
+}
+
+/* 问题清单：只列宿主给出的问题，警告另有逐条勾选行。 */
+.iui-action-outlet__issues {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 12px;
+}
+
+.iui-action-outlet__issues-title {
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.iui-action-outlet__issues-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding-left: 16px;
+  color: var(--ink2);
+}
+
+.iui-action-outlet__issue {
+  overflow-wrap: anywhere;
+}
+
+.iui-action-outlet__issue[data-severity="error"] { color: var(--red); }
+.iui-action-outlet__issue[data-severity="warning"] { color: var(--orange); }
+.iui-action-outlet__issue[data-severity="info"] { color: var(--blue); }
+
+/* 警告：每条一行，勾选框与文字首行对齐。 */
+.iui-action-outlet__warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.iui-action-outlet__warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink2);
+  font-size: 12.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.iui-action-outlet__checkbox {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  accent-color: var(--blue);
+}
+
+.iui-action-outlet__warning-text {
+  min-width: 0;
+}
+
+.iui-action-outlet__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
 /* 被控制器拒收、仍留在控件里的输入：未保存。 */
 .iui-field.is-unsaved {
   border-color: var(--red);

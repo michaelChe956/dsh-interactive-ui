@@ -68,6 +68,15 @@ const STATUS_LABEL: Record<OperationStatus, string> = {
   unknown: '结果待核对',
 };
 
+/** 状态字形：与卡片回执组件同一套记号，只做视觉提示。 */
+const STATUS_GLYPH: Record<OperationStatus, string> = {
+  pending: '…',
+  succeeded: '✓',
+  partial: '◐',
+  failed: '×',
+  unknown: '?',
+};
+
 const FAILURE_REASONS: Readonly<Record<string, true>> = {
   ACCESS_DENIED: true,
   SURFACE_EXPIRED: true,
@@ -362,10 +371,10 @@ function IssueList({ title, issues }: { title: string; issues: readonly Confirma
   if (issues.length === 0) return null;
   return (
     <div className="iui-action-outlet__issues">
-      <strong>{title}</strong>
-      <ul>
+      <strong className="iui-action-outlet__issues-title">{title}</strong>
+      <ul className="iui-action-outlet__issues-list">
         {issues.map((issue, index) => (
-          <li key={`${issue.severity}:${issue.path ?? ''}:${index}`}>
+          <li key={`${issue.severity}:${issue.path ?? ''}:${index}`} className="iui-action-outlet__issue" data-severity={issue.severity}>
             {issue.severity}{issue.path === undefined ? '' : ` ${issue.path}`}：{issue.message}
           </li>
         ))}
@@ -393,56 +402,83 @@ export function ActionOutletView({ records, hub, controller }: { records: Readon
           const blocked = confirmation.issues.some((issue) => issue.severity === 'error') || warningIds.some((id) => !selected.has(id));
           const remaining = confirmation.confirmationExpiresAt === null ? '' : (expired ? '确认已过期' : `确认剩余 ${Math.max(0, Math.ceil((Date.parse(confirmation.confirmationExpiresAt) - Date.now()) / 1000))} 秒`);
           return (
-            <section key={actionId} className="iui-action-outlet__confirm" aria-label={`${label}确认`}>
-              <strong>{label}：请确认</strong>
-              <p>{confirmation.summary}</p>
+            <section key={actionId} className="iui-action-outlet__confirm" data-status="awaiting-confirmation" aria-label={`${label}确认`}>
+              <div className="iui-action-outlet__head">
+                <strong className="iui-action-outlet__title">{label}：请确认</strong>
+                {remaining === '' ? null : (
+                  <span className="iui-action-outlet__countdown" role="timer" data-expired={expired ? 'true' : 'false'}>{remaining}</span>
+                )}
+              </div>
+              <p className="iui-action-outlet__summary">{confirmation.summary}</p>
               <IssueList title="问题" issues={confirmation.issues} />
-              <IssueList title="警告" issues={confirmation.warnings} />
-              {confirmation.warnings.map((warning, index) => {
-                const id = warningIds[index] as string;
-                return (
-                  <label key={id} className="iui-action-outlet__warning">
-                    <input type="checkbox" checked={selected.has(id)} onChange={(event) => hub.acknowledge(actionId, id, event.currentTarget.checked)} />
-                    {warning.path === undefined ? warning.message : `${warning.path}：${warning.message}`}
-                  </label>
-                );
-              })}
-              {remaining === '' ? null : <span role="timer">{remaining}</span>}
-              {expired ? (
-                <button type="button" onClick={() => hub.confirm(actionId)}>重新准备</button>
-              ) : (
-                <button type="button" disabled={blocked} onClick={() => hub.confirm(actionId)}>确认并执行</button>
+              {confirmation.warnings.length === 0 ? null : (
+                <div className="iui-action-outlet__warnings">
+                  {confirmation.warnings.map((warning, index) => {
+                    const id = warningIds[index] as string;
+                    return (
+                      <label key={id} className="iui-action-outlet__warning" data-severity={warning.severity}>
+                        <input
+                          className="iui-action-outlet__checkbox"
+                          type="checkbox"
+                          checked={selected.has(id)}
+                          onChange={(event) => hub.acknowledge(actionId, id, event.currentTarget.checked)}
+                        />
+                        <span className="iui-action-outlet__warning-text">
+                          {warning.path === undefined ? warning.message : `${warning.path}：${warning.message}`}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
               )}
-              <button type="button" onClick={() => hub.cancel(actionId)}>取消</button>
+              <div className="iui-action-outlet__actions">
+                {expired ? (
+                  <button type="button" className="iui-button iui-button--primary" onClick={() => hub.confirm(actionId)}>重新准备</button>
+                ) : (
+                  <button type="button" className="iui-button iui-button--primary" disabled={blocked} onClick={() => hub.confirm(actionId)}>确认并执行</button>
+                )}
+                <button type="button" className="iui-button iui-button--ghost" onClick={() => hub.cancel(actionId)}>取消</button>
+              </div>
             </section>
           );
         }
         if (record.phase === 'preparing') {
-          return <div key={actionId} className="iui-action-outlet__status" role="status">{label}：正在准备</div>;
+          return <div key={actionId} className="iui-action-outlet__status" role="status" data-status="preparing">{label}：正在准备</div>;
         }
         if (record.phase === 'executing') {
-          return <div key={actionId} className="iui-action-outlet__status" role="status">{label}：正在执行（{record.operationId}）</div>;
+          return <div key={actionId} className="iui-action-outlet__status" role="status" data-status="executing">{label}：正在执行（{record.operationId}）</div>;
         }
         if (record.phase === 'failed') {
           return (
-            <div key={actionId} className="iui-action-outlet__status" role="status">
-              {label}：{record.message ?? '执行失败'}（{record.operationId}）
-              {record.retryable ? <button type="button" onClick={() => hub.retry(actionId)}>重试</button> : null}
-              <button type="button" onClick={() => hub.query(actionId)}>查询状态</button>
+            <div key={actionId} className="iui-action-outlet__status iui-action-outlet__status--failed" role="status" data-status="failed">
+              <span className="iui-action-outlet__message">{label}：{record.message ?? '执行失败'}（{record.operationId}）</span>
+              <div className="iui-action-outlet__actions">
+                {record.retryable ? (
+                  <button type="button" className="iui-button iui-button--primary" onClick={() => hub.retry(actionId)}>重试</button>
+                ) : null}
+                <button type="button" className="iui-button iui-button--ghost" onClick={() => hub.query(actionId)}>查询状态</button>
+              </div>
             </div>
           );
         }
         if (record.phase === 'unavailable') {
-          return <div key={actionId} className="iui-action-outlet__status" role="status">{label}：{reasonText(record)}{record.code === undefined ? '' : `（${record.code}）`}</div>;
+          return <div key={actionId} className="iui-action-outlet__status" role="status" data-status="unavailable">{label}：{reasonText(record)}{record.code === undefined ? '' : `（${record.code}）`}</div>;
         }
         if (record.phase === 'receipt' && record.receipt !== undefined) {
           const receipt = record.receipt;
           return (
-            <div key={actionId} className="iui-action-outlet__receipt" role="status">
-              <strong>{label}：{STATUS_LABEL[receipt.status]}</strong>
-              <span>操作号：{receipt.operationId}</span>
-              <span>{safeOperationSummary(receipt.status)}</span>
-              {receipt.status === 'pending' || receipt.status === 'unknown' ? <button type="button" onClick={() => hub.query(actionId)}>查询状态</button> : null}
+            <div key={actionId} className="iui-action-outlet__receipt" role="status" data-status={receipt.status}>
+              <div className="iui-action-outlet__head">
+                <span className="iui-action-outlet__icon" aria-hidden="true">{STATUS_GLYPH[receipt.status]}</span>
+                <strong className="iui-action-outlet__title iui-action-outlet__chip" data-status={receipt.status}>{label}：{STATUS_LABEL[receipt.status]}</strong>
+              </div>
+              <code className="iui-action-outlet__operation">操作号：{receipt.operationId}</code>
+              <span className="iui-action-outlet__note">{safeOperationSummary(receipt.status)}</span>
+              {receipt.status === 'pending' || receipt.status === 'unknown' ? (
+                <div className="iui-action-outlet__actions">
+                  <button type="button" className="iui-button iui-button--ghost" onClick={() => hub.query(actionId)}>查询状态</button>
+                </div>
+              ) : null}
             </div>
           );
         }
