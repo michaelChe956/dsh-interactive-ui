@@ -59,7 +59,7 @@ export const ID = {
   rb: 'rb', rbIntro: 'rb-intro', rbCase: 'rb-case', rbGap: 'rb-gap', rbUpload: 'rb-upload',
   rc: 'rc', rcIntro: 'rc-intro', rcCase: 'rc-case', rcCaseTitle: 'rc-case-title', rcCaseMeta: 'rc-case-meta',
   rcCaseView: 'rc-case-view', rcCaseFiles: 'rc-case-files', rcFile: (index: number) => `rc-file-${index}`,
-  rcForm: 'rc-form', rcOpen: 'rc-open', rcCheckTitle: 'rc-check-title', rcChecks: 'rc-checks',
+  rcForm: 'rc-form', rcOpen: 'rc-open', rcCheckGap: 'rc-check-gap', rcCheckTitle: 'rc-check-title', rcChecks: 'rc-checks',
   rcConclusion: 'rc-conclusion', rcConfirm: 'rc-confirm', rcSubmit: 'rc-submit', rcEdit: 'rc-edit', rcSource: 'rc-source',
   fsHead: 'fs-head', fsIcon: 'fs-icon', fsTitle: 'fs-title', fsTitleMain: 'fs-title-main', fsTitleSub: 'fs-title-sub',
   fsSpacer: 'fs-spacer', fsPillEdit: 'fs-pill-edit', fsPillCount: 'fs-pill-count', fsPillScore: 'fs-pill-score',
@@ -184,7 +184,7 @@ export function draftView(input: DraftViewInput): View {
   const components: Component[] = [
     // 内嵌部分
     stack(ID.rc, [
-      ID.rcIntro, ID.rcCase, ID.rcForm, ID.rcOpen, ID.rcCheckTitle, ID.rcChecks, ID.rcConclusion, ID.rcConfirm, ID.rcSource,
+      ID.rcIntro, ID.rcCase, ID.rcForm, ID.rcOpen, ID.rcCheckGap, ID.rcCheckTitle, ID.rcChecks, ID.rcConclusion, ID.rcConfirm, ID.rcSource,
       ID.fsHead, ID.fsLegend, ID.fsSide, ID.fsFooter,
     ]),
     text(ID.rcIntro, toSegments(COPY.rc.intro(type))),
@@ -195,9 +195,10 @@ export function draftView(input: DraftViewInput): View {
     stack(ID.rcCaseFiles, info.files.map((_, index) => ID.rcFile(index))),
     ...info.files.map((file, index) => text(ID.rcFile(index), [COPY.rc.file(file)])),
     button(ID.rcOpen, ACTION.openFullscreen, COPY.rc.openFullscreen(fieldCount)),
-    text(ID.rcCheckTitle, [` ${COPY.rc.preflightTitle(type.name).text}`]),
+    text(ID.rcCheckGap, [' ']),
+    text(ID.rcCheckTitle, [COPY.rc.preflightTitle(type.name).text]),
     issues(ID.rcChecks, input.checks),
-    text(ID.rcConclusion, toSegments(COPY.rc.conclusion(input.score, input.verdict))),
+    text(ID.rcConclusion, [...toSegments(COPY.rc.conclusion(input.score, input.verdict)), ' ']),
     actionBar(ID.rcConfirm, [ID.rcSubmit, ID.rcEdit]),
     button(ID.rcSubmit, ACTION.submit, COPY.rc.confirm),
     button(ID.rcEdit, ACTION.openFullscreen, COPY.rc.continueEditing),

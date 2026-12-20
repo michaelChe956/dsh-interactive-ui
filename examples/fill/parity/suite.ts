@@ -179,6 +179,8 @@ async function collectStyles(pair: Pair, label: string, cards: readonly CardKey[
 const evidenceDirectory = new URL('../../../e2e/artifacts/parity/', import.meta.url);
 
 async function compareShot(pair: Pair, slug: string, label: string, position: string, referenceClip?: Clip, actualClip?: Clip): Promise<PixelEntry | string> {
+  // 每次截图前两侧都整体重画，见 settleRendering。
+  await Promise.all([settleRendering(pair.example.page), settleRendering(pair.reference.page)]);
   const [actual, reference] = await Promise.all([
     pair.example.page.screenshot({ caret: 'hide', ...(actualClip === undefined ? {} : { clip: actualClip }) }),
     pair.reference.page.screenshot({ caret: 'hide', ...(referenceClip === undefined ? {} : { clip: referenceClip }) }),

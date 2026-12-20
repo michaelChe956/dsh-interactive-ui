@@ -214,6 +214,12 @@ describe('填单演示提供方：两条路径与九类', () => {
     expect(outline(demo).at(-1)).toBe('ai:rich( 正在分析…)');
   });
 
+  it('空字段的草稿数据保留原型可见占位符', () => {
+    const { demo } = mount();
+    const { draft } = toDraft(demo);
+    const data = demo.snapshotOf(draft.surfaceId).data;
+    expect(data).toMatchObject({ fields: { basic_04_05: '—' } });
+  });
   it('重复选择另一类型会新增一张 R-B，已出现的卡片原样保留', () => {
     const { demo } = mount();
     demo.setSkillMounted(true);

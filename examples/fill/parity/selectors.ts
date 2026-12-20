@@ -48,7 +48,7 @@ export const BOX_PAIRS: Readonly<Record<CardKey, readonly BoxPair[]>> = {
     { name: 'rc.fv-f .k', reference: '.fv-f .k', actual: '.iui-field__label', nth: 0 },
     { name: 'rc.fv-f .v', reference: '.fv-f .v', actual: '.iui-field__value', nth: 0 },
     { name: 'rc.fv-open', reference: '.fv-open', actual: '[data-iui-id="rc-open"] button' },
-    { name: 'rc.precheck-title', reference: `${CHAT} .msg.wide > b`, actual: '[data-iui-id="rc-check-title"] .iui-text' },
+    { name: 'rc.precheck-title', reference: `${CHAT} .msg:has(.fill-card) > b:nth-of-type(3)`, actual: '[data-iui-id="rc-check-title"] .iui-text' },
     { name: 'rc.pc-mini', reference: '.pc-mini', actual: '[data-iui-id="rc-checks"]' },
     { name: 'rc.pc-mini .err', reference: '.pc-mini .err', actual: '[data-iui-id="rc-checks"] .iui-issue--error', nth: 0 },
     { name: 'rc.pc-mini .warn', reference: '.pc-mini .warn', actual: '[data-iui-id="rc-checks"] .iui-issue--warning', nth: 0 },

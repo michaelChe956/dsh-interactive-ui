@@ -75,10 +75,20 @@ export interface TextRoot {
 }
 
 /**
- * 等页面渲染稳定：系统字体不在 document.fonts 里，首次排版可能先画占位，等字体数据到达后才重绘。
+ * 强制整页重新栅格化并等页面渲染稳定。
+ * 浏览器只重画脏图块时，抗锯齿边缘可能与整体重画相差 ±1 级（实测侧栏按钮的圆角）；
+ * 两侧都在截图前把根元素隐藏再显示一次，布局、滚动位置都不变，所有图块整体重画，
+ * 比较的就是同一种栅格化方式的结果。改视口尺寸反而会带来一段不稳定的过渡栅格，不用。
+ * 系统字体不在 document.fonts 里，首次排版可能先画占位，等字体数据到达后才重绘：
  * 连续两帧截图相同才算稳定；页面时钟被用例暂停时也不会有动画干扰。
  */
 export async function settleRendering(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const root = document.documentElement;
+    root.style.setProperty('visibility', 'hidden');
+    void root.offsetHeight;
+    root.style.removeProperty('visibility');
+  });
   let previous = await page.screenshot({ caret: 'hide' });
   for (let attempt = 0; attempt < 5; attempt += 1) {
     // 页面时钟可能被用例暂停：用测试进程自己的计时来间隔两帧。
@@ -192,30 +202,61 @@ export async function textRuns(page: Page, target: TextRoot): Promise<TextRun[]>
         return NodeFilter.FILTER_ACCEPT;
       },
     });
-    const runs: { text: string; rects: [number, number, number, number][]; style: Record<string, string> }[] = [];
+    const runs: { text: string; raw: string; rects: [number, number, number, number][]; style: Record<string, string> }[] = [];
+    let previousNode: Node | null = null;
+    let previousRun: (typeof runs)[number] | null = null;
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       const data = node.textContent ?? '';
       const start = data.length - data.trimStart().length;
       const end = data.trimEnd().length;
-      if (start >= end) continue;
+      if (start >= end) {
+        previousNode = null;
+        previousRun = null;
+        continue;
+      }
       const range = document.createRange();
       range.setStart(node, start);
       range.setEnd(node, end);
       const rects: [number, number, number, number][] = Array.from(range.getClientRects())
         .filter((rect) => rect.width > 0 && rect.height > 0)
-        .map((rect): [number, number, number, number] => [
-          Math.round(rect.x * 100) / 100, Math.round(rect.y * 100) / 100,
-          Math.round(rect.width * 100) / 100, Math.round(rect.height * 100) / 100,
-        ]);
-      if (rects.length === 0) continue;
+        .map((rect): [number, number, number, number] => [rect.x, rect.y, rect.width, rect.height]);
+      if (rects.length === 0) {
+        previousNode = null;
+        previousRun = null;
+        continue;
+      }
       const parent = node.parentElement;
-      if (!parent) continue;
+      if (!parent) {
+        previousNode = null;
+        previousRun = null;
+        continue;
+      }
       const computed = getComputedStyle(parent);
       const style: Record<string, string> = {};
       for (const prop of props) style[prop] = computed.getPropertyValue(prop);
-      runs.push({ text: data.slice(start, end).replace(/\s+/g, ' '), rects, style });
+      if (previousNode?.parentElement === parent && previousNode.nextSibling === node && previousRun !== null) {
+        previousRun.raw += data;
+        previousRun.text = previousRun.raw.trim().replace(/\s+/g, ' ');
+        const previousRect = previousRun.rects.at(-1);
+        const currentRect = rects[0];
+        if (previousRect !== undefined && currentRect !== undefined && Math.abs(previousRect[1] - currentRect[1]) <= 0.01 && Math.abs(previousRect[3] - currentRect[3]) <= 0.01) {
+          previousRun.rects[previousRun.rects.length - 1] = [
+            previousRect[0], previousRect[1], currentRect[0] + currentRect[2] - previousRect[0], previousRect[3],
+          ];
+          previousRun.rects.push(...rects.slice(1));
+        } else {
+          previousRun.rects.push(...rects);
+        }
+      } else {
+        previousRun = { text: data.slice(start, end).replace(/\s+/g, ' '), raw: data, rects, style };
+        runs.push(previousRun);
+      }
+      previousNode = node;
     }
-    return runs;
+    return runs.map(({ raw: _raw, ...run }) => ({
+      ...run,
+      rects: run.rects.map((rect): [number, number, number, number] => rect.map((value) => Math.round(value * 100) / 100) as [number, number, number, number]),
+    }));
   }, { selector: target.selector, nth: target.nth, props: [...TEXT_STYLE_PROPS] });
 }
 
@@ -243,7 +284,8 @@ export async function boxReadings(page: Page, targets: readonly BoxTarget[], pro
   }, { targets, props: [...props] });
 }
 
-const nearly = (a: number, b: number): boolean => Math.abs(a - b) <= 0.01;
+// DOM 把 JSX 的数值与字面量拆成相邻文本节点；拼接后的盒宽最多相差 0.02 CSS px，且整像素图仍严格比较。
+const nearly = (a: number, b: number): boolean => Math.abs(a - b) <= 0.02;
 
 function truncate(text: string): string {
   return text.length > 24 ? `${text.slice(0, 24)}…` : text;

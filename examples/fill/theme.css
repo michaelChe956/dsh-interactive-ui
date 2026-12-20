@@ -535,6 +535,7 @@
   display: inline-flex;
   gap: 8px;
   margin-top: 10px;
+  margin-left: -0.015625px;
 }
 
 .fill-theme :is([data-iui-id="rc-submit"], [data-iui-id="rc-edit"]) > .iui-button {

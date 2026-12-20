@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as baseTest, type Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -22,6 +22,22 @@ import { TEMPLATE_KEYS, type TemplateKey } from '../examples/fill/data/templates
 import {
   AUTO_QUESTION, FIRST_QUESTION, PICKED_TYPE, REGION_SPANS, STATES, VIEWPORTS, recordObservation,
 } from './parity.matrix.js';
+
+/**
+ * 像素对照专用浏览器：关闭 Chromium 增量栅格化，避免脏图块复用时圆角抗锯齿出现间歇 ±1 级差异。
+ * 根配置仍负责可执行文件、端口和视口；两侧页面继续使用同一个浏览器实例。
+ */
+const test = baseTest.extend({
+  browser: [async ({ playwright }, use, testInfo) => {
+    const launchOptions = testInfo.project.use.launchOptions ?? {};
+    const browser = await playwright.chromium.launch({
+      ...launchOptions,
+      args: [...(launchOptions.args ?? []), '--disable-partial-raster'],
+    });
+    await use(browser);
+    await browser.close();
+  }, { scope: 'worker' }],
+});
 
 /** 守卫用例对照用的两个视口：矩阵首个视口与最小视口。 */
 const PRIMARY = VIEWPORTS[0];

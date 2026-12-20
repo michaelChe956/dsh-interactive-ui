@@ -395,8 +395,11 @@ export async function openReference(page: Page, env: ReferenceEnvironment, optio
     region,
     async readData() {
       assertHealthy();
-      // 三个常量是原型脚本的顶层 const，只能按名字从页面全局词法环境读取；函数以源码形式传入。
-      return page.evaluate('() => JSON.stringify({ templates: DOC_TPL, bundles: CASE_BUNDLE, cases: CASES })') as Promise<string>;
+      // 三个常量是原型脚本的顶层 const，不是 window 的属性；间接 eval 在全局作用域求值，能按名字读到它们。
+      return page.evaluate(() => {
+        const read = (name: string) => (0, eval)(name);
+        return JSON.stringify({ templates: read('DOC_TPL'), bundles: read('CASE_BUNDLE'), cases: read('CASES') });
+      });
     },
     async capture(key) {
       const { pixelClip } = await region(key);

@@ -815,8 +815,8 @@ export class FillDemo {
         index += 1;
       }
     }
-    const initial: Record<string, string | null> = {};
-    for (const { row } of rows) initial[fieldKey(row.key)] = row.value === '' ? null : row.value;
+    const initial: Record<string, string> = {};
+    for (const { row } of rows) initial[fieldKey(row.key)] = row.value === '' ? '—' : row.value;
     const record: DraftRecord = {
       surfaceId: this.nextId('sf'), template, info, note: bundle.note, rows,
       groupLabels: template.groups.map((group) => group.label), initial,
