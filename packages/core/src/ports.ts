@@ -145,6 +145,14 @@ export function escapeSegment(key: string): string {
   return key.replace(/~/g, '~0').replace(/\//g, '~1');
 }
 
+/**
+ * 诊断文案里安全地引用一个可能是任意类型的标识：字符串取它的合法 Unicode 形式，
+ * 其他类型给出固定说明，不让错误组装本身抛异常而盖住原有的逻辑错误。
+ */
+export function describeToken(value: unknown, label = '标识'): string {
+  return typeof value === 'string' ? value.toWellFormed() : `<${label}不是字符串>`;
+}
+
 /** 键里孤立代理项的码元，按 U+XXXX 列出；合法的一对不算。 */
 function loneSurrogateUnits(text: string): string[] {
   const units: string[] = [];
@@ -237,7 +245,7 @@ export function statusProblem(snapshot: SurfaceSnapshot): IUIError | null {
   if (snapshot.status === 'open') {
     return null;
   }
-  const detail = `当前状态 ${snapshot.status.toWellFormed()}`;
+  const detail = `当前状态 ${describeToken(snapshot.status, '状态')}`;
   return snapshot.status === 'closed' || snapshot.status === 'expired'
     ? logicalError('SURFACE_EXPIRED', '卡片已关闭或到期', { detail })
     : logicalError('ACTION_UNAVAILABLE', '卡片当前不受理操作', { detail });
@@ -253,7 +261,7 @@ export function descriptorProblem(
   snapshot: SurfaceSnapshot,
   claimed?: ActionDescriptor,
 ): IUIError | null {
-  const actionId = binding.actionId.toWellFormed();
+  const actionId = describeToken(binding.actionId, '动作 ID');
   const index = snapshot.actions.findIndex((action) => action.id === binding.actionId);
   const descriptor = snapshot.actions[index];
   if (index < 0 || descriptor === undefined || (claimed !== undefined && claimed.id !== binding.actionId)) {
@@ -264,7 +272,7 @@ export function descriptorProblem(
     return unavailable(`动作当前不可执行：${actionId}`, path);
   }
   if (descriptor.kind === 'local' && !LOCAL_ACTION_WHITELIST.includes(descriptor.id)) {
-    return unavailable(`本地动作不在白名单内：${descriptor.id.toWellFormed()}`, path);
+    return unavailable(`本地动作不在白名单内：${describeToken(descriptor.id, '动作 ID')}`, path);
   }
   if (descriptor.kind !== binding.kind) {
     return unavailable('动作类别与绑定不一致', path);
@@ -289,6 +297,15 @@ export function effectivePrepare(binding: ActionBinding, snapshot: SurfaceSnapsh
 
 function notJson(path: string, reason: string): IUIError {
   return logicalError('INVALID_FIELD', `${reason}：${path}`, { path });
+}
+
+/**
+ * JSON 边界的单项校验（不复制所在的整份结构）：值必须可规范化，否则给出带路径的 INVALID_FIELD。
+ * 供只需核对少数几个标量的调用方使用，避免为校验而创建并丢弃整份副本。
+ */
+export function scalarBoundaryProblem(value: unknown, path: string): IUIError | null {
+  const checked = copyJsonValue(value, path);
+  return checked.ok ? null : checked.error;
 }
 
 /** 进入下一层时要继续脱敏的相对路径：去掉已经匹配的第一段，只留下多于一段的。 */
@@ -533,7 +550,7 @@ export function createProviderRegistry(): ProviderRegistry {
       }
       const registration = registrations.get(actionId);
       if (registration === undefined) {
-        return { ok: false, error: unavailable(`未登记的动作：${actionId.toWellFormed()}`, '/actionId') };
+        return { ok: false, error: unavailable(`未登记的动作：${describeToken(actionId, '动作 ID')}`, '/actionId') };
       }
       const problem =
         descriptorProblem(registration.binding, snapshot) ?? inputError(registration.binding, input);
@@ -542,7 +559,7 @@ export function createProviderRegistry(): ProviderRegistry {
       }
       const descriptor = snapshot.actions.find((action) => action.id === actionId);
       return descriptor === undefined
-        ? { ok: false, error: unavailable(`卡片未声明该动作：${actionId.toWellFormed()}`, '/actionId') }
+        ? { ok: false, error: unavailable(`卡片未声明该动作：${describeToken(actionId, '动作 ID')}`, '/actionId') }
         : { ok: true, value: { binding: registration.binding, descriptor } };
     },
   };

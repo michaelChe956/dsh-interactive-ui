@@ -11,6 +11,7 @@ import {
   type ActionDescriptor,
   type DispatchIntent,
   type Issue,
+  type IUIError,
   type OperationStatus,
   type Result,
   type Scope,
@@ -26,12 +27,14 @@ import {
   copyJsonObject,
   copyJsonValue,
   deepFreeze,
+  describeToken,
   descriptorProblem,
   effectivePrepare,
   escapeSegment,
   inputError,
   isNonEmptyString,
   logicalError,
+  scalarBoundaryProblem,
   scopeComplete,
   statusProblem,
 } from './ports.js';
@@ -202,9 +205,24 @@ function validationProblem(
   validation: ValidationState,
   now: number,
 ): Result<never> | null {
-  const checked = copyJsonValue(validation, '/validation');
-  if (!checked.ok) {
-    return { ok: false, error: checked.error };
+  // 只核对会被消费的材料：版本、期限与问题列表的已知字段逐项过边界，不复制整份预检，也不读取附加字段。
+  for (const [value, path] of [
+    [validation.templateFingerprint, '/validation/templateFingerprint'],
+    [validation.sourceVersion, '/validation/sourceVersion'],
+    [validation.ruleVersion, '/validation/ruleVersion'],
+    [validation.dataRevision, '/validation/dataRevision'],
+    [validation.expiresAt, '/validation/expiresAt'],
+  ] as Array<[unknown, string]>) {
+    // 缺省的字段由后面的判定报告（例如没有期限），不在这里当成非法值
+    if (value === undefined) continue;
+    const problem = scalarBoundaryProblem(value, path);
+    if (problem !== null) {
+      return { ok: false, error: problem };
+    }
+  }
+  const issueProblem = validationIssuesProblem(validation.issues);
+  if (issueProblem !== null) {
+    return { ok: false, error: issueProblem };
   }
   const origin = snapshot.origin;
   const versionsMatch =
@@ -228,6 +246,42 @@ function validationProblem(
   }
   if (validation.issues.some((item) => item.severity === 'error')) {
     return blocked('预检存在阻断项', validation.issues);
+  }
+  return null;
+}
+
+const ISSUE_SEVERITIES: Readonly<Record<Issue['severity'], true>> = { error: true, warning: true, info: true };
+const ISSUE_SOURCES: Readonly<Record<NonNullable<Issue['source']>, true>> = { schema: true, provider: true };
+
+/**
+ * 问题列表里会被消费的字段：级别决定阻断与警告，文案、路径、规则版本与来源进入警告摘要。
+ * 逐项过边界并核对取值，不复制条目，也不读取条目上的附加字段。
+ */
+function validationIssuesProblem(issues: readonly Issue[]): IUIError | null {
+  if (!Array.isArray(issues)) {
+    return logicalError('INVALID_FIELD', '值不是 JSON 可表示的类型：/validation/issues', { path: '/validation/issues' });
+  }
+  for (const [index, issue] of issues.entries()) {
+    const base = `/validation/issues/${index}`;
+    if (!isPlainObject(issue)) {
+      return logicalError('INVALID_FIELD', `值不是普通对象：${base}`, { path: base });
+    }
+    if (typeof issue.severity !== 'string' || !Object.hasOwn(ISSUE_SEVERITIES, issue.severity)) {
+      return logicalError('INVALID_FIELD', `值不是 JSON 可表示的类型：${base}/severity`, { path: `${base}/severity` });
+    }
+    if (issue.source !== undefined && !Object.hasOwn(ISSUE_SOURCES, String(issue.source))) {
+      return logicalError('INVALID_FIELD', `值不是 JSON 可表示的类型：${base}/source`, { path: `${base}/source` });
+    }
+    const consumed: Array<[unknown, string]> = [
+      [issue.message, `${base}/message`],
+      [issue.path, `${base}/path`],
+      [issue.ruleVersion, `${base}/ruleVersion`],
+    ];
+    for (const [value, path] of consumed) {
+      if (value === undefined) continue;
+      const problem = scalarBoundaryProblem(value, path);
+      if (problem !== null) return problem;
+    }
   }
   return null;
 }
@@ -258,15 +312,17 @@ function buildParams(
   if (!copiedInput.ok) {
     return copiedInput;
   }
-  const value: OperationParams = {
-    fields: fields.value,
-    input: copiedInput.value,
-    bindingVersion: binding.bindingVersion,
-    sourceVersion,
-  };
-  // 绑定版本与来源版本也要进规范化与摘要：整份材料再过一次边界。
-  const checked = copyJsonValue(value, '/params');
-  return checked.ok ? { ok: true, value } : checked;
+  // 字段与输入已在拼装时逐项复制并校验；这里只让新增的两个版本字符串过边界，不复制整份参数。
+  for (const [version, path] of [
+    [binding.bindingVersion, '/params/bindingVersion'],
+    [sourceVersion, '/params/sourceVersion'],
+  ] as Array<[unknown, string]>) {
+    const problem = scalarBoundaryProblem(version, path);
+    if (problem !== null) {
+      return { ok: false, error: problem };
+    }
+  }
+  return { ok: true, value: { fields: fields.value, input: copiedInput.value, bindingVersion: binding.bindingVersion, sourceVersion } };
 }
 
 /**
@@ -343,10 +399,34 @@ export function prepareOperation(args: PrepareOperationArgs): Result<PreparedOpe
     prepared.confirmationRef = injectedRef ?? `confirm_${randomHex(12)}`;
     prepared.confirmationExpiresAt = new Date(expiresAtMs).toISOString();
   }
-  // 记录里的其余字符串（范围、卡片、动作、规则版本、确认引用）也过同一条边界，保证整份记录可以规范化。
-  const checked = copyJsonValue(prepared, '');
-  if (!checked.ok) {
-    return checked;
+  // 记录里的其余标量（范围、卡片、动作、规则版本、确认引用）逐项过同一条边界，保证整份记录可以规范化；
+  // 参数已在拼装时校验，这里不再为校验而复制整份记录。
+  const scalars: Array<[unknown, string]> = [
+    [prepared.scope.tenantId, '/scope/tenantId'],
+    [prepared.scope.actorId, '/scope/actorId'],
+    [prepared.scope.sessionId, '/scope/sessionId'],
+    [prepared.surfaceId, '/surfaceId'],
+    [prepared.actionId, '/actionId'],
+    [prepared.revision, '/revision'],
+    [prepared.paramsDigest, '/paramsDigest'],
+    [prepared.warningsDigest, '/warningsDigest'],
+    [prepared.ruleVersion, '/ruleVersion'],
+    [prepared.confirmationRef, '/confirmationRef'],
+    [prepared.confirmationExpiresAt, '/confirmationExpiresAt'],
+    [prepared.bindingVersion, '/bindingVersion'],
+    [prepared.sourceVersion, '/sourceVersion'],
+  ];
+  for (const [value, path] of scalars) {
+    const problem = scalarBoundaryProblem(value, path);
+    if (problem !== null) {
+      return { ok: false, error: problem };
+    }
+  }
+  for (const [index, id] of prepared.requiredWarningIds.entries()) {
+    const problem = scalarBoundaryProblem(id, `/requiredWarningIds/${index}`);
+    if (problem !== null) {
+      return { ok: false, error: problem };
+    }
   }
   return { ok: true, value: deepFreeze(prepared) };
 }
@@ -369,7 +449,7 @@ export function validateExecute(args: ValidateExecuteArgs): Result<ExecutionAppr
     return {
       ok: false,
       error: logicalError('REVISION_CONFLICT', '请求与卡片的动作或版本不一致，需刷新后重试', {
-        detail: `请求 ${request.actionId.toWellFormed()}@${String(request.baseRevision)}，卡片 ${snapshot.revision}，准备记录 ${prepared.actionId.toWellFormed()}@${prepared.revision}`,
+        detail: `请求 ${describeToken(request.actionId, '动作 ID')}@${String(request.baseRevision)}，卡片 ${snapshot.revision}，准备记录 ${describeToken(prepared.actionId, '动作 ID')}@${prepared.revision}`,
       }),
     };
   }

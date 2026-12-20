@@ -1940,3 +1940,36 @@ describe('幂等键', () => {
     );
   });
 });
+
+describe('复审遗留的反例', () => {
+  it('非字符串的动作 ID 落到受理门禁原有的 REVISION_CONFLICT 而不是异常', () => {
+    expectRejected({ request: executeRequest({ actionId: 42 as unknown as string }) }, 'REVISION_CONFLICT');
+    const record = recordOf(prepare(), { actionId: null as unknown as string });
+    expectRejected({ record }, 'REVISION_CONFLICT');
+  });
+
+  it('非字符串的动作 ID 在意图构造、授权与投影里返回 ACTION_UNAVAILABLE 而不是异常', () => {
+    const current = snapshot();
+    const unavailable = { ok: false, error: { code: 'ACTION_UNAVAILABLE' as IUIErrorCode, path: '/actionId' } };
+    expect(buildDispatchIntent('prepare', current, 7 as unknown as string, {})).toMatchObject(unavailable);
+    expect(buildDispatchIntent('execute', current, ['commit'] as unknown as string, {})).toMatchObject(unavailable);
+    const registry = createProviderRegistry();
+    registry.register(commitBinding(), toolProvider());
+    expect(registry.authorize(SCOPE, current, true as unknown as string, {})).toMatchObject(unavailable);
+    expect(
+      agentProjection(current, commitBinding({ actionId: undefined as unknown as string })),
+    ).toMatchObject(unavailable);
+  });
+
+  it('预检里不被消费的附加字段不被读取，也不影响准备', () => {
+    const validation = validationFor();
+    Object.defineProperty(validation, 'extra', {
+      enumerable: true,
+      get(): unknown {
+        throw new Error('不应读取预检里不被消费的字段');
+      },
+    });
+    const result = prepare({ snapshot: snapshot({ validation }) });
+    expect(result.ok).toBe(true);
+  });
+});

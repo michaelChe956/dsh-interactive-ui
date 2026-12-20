@@ -11,6 +11,7 @@ import {
   LOCAL_ACTION_WHITELIST,
   copyJsonValue,
   deepFreeze,
+  describeToken,
   isRestrictedPointer,
   logicalError,
 } from './ports.js';
@@ -41,10 +42,10 @@ export function buildDispatchIntent(
 ): Result<DispatchIntent> {
   const descriptor = snapshot.actions.find((action) => action.id === actionId);
   if (descriptor === undefined) {
-    return { ok: false, error: notDispatchable(`卡片未声明该动作：${actionId.toWellFormed()}`) };
+    return { ok: false, error: notDispatchable(`卡片未声明该动作：${describeToken(actionId, '动作 ID')}`) };
   }
   if (descriptor.kind === 'local' && !isLocalActionAllowed(actionId)) {
-    return { ok: false, error: notDispatchable(`本地动作不在白名单内：${actionId.toWellFormed()}`) };
+    return { ok: false, error: notDispatchable(`本地动作不在白名单内：${describeToken(actionId, '动作 ID')}`) };
   }
   const intent: DispatchIntent = { phase, actionId, baseRevision: snapshot.revision, input };
   if (extra.operationId !== undefined) {
@@ -107,7 +108,7 @@ export function agentProjection(
   binding: ActionBinding,
 ): Result<Record<string, unknown>> {
   if (binding.kind === 'tool') {
-    return { ok: false, error: notDispatchable(`工具动作不提供模型投影：${binding.actionId.toWellFormed()}`) };
+    return { ok: false, error: notDispatchable(`工具动作不提供模型投影：${describeToken(binding.actionId, '动作 ID')}`) };
   }
   return projectFields(snapshot.data, binding, (pointer) => `/data${pointer}`);
 }

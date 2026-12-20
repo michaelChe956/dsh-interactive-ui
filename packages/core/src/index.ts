@@ -16,6 +16,15 @@ export {
 } from './controller.js';
 
 export {
+  ActionClient,
+  identifyHostError,
+  type ActionAvailability,
+  type ActionClientOptions,
+  type ExecuteOptions,
+  type UnavailableReason,
+} from './action-client.js';
+
+export {
   createProviderRegistry,
   type ActionBinding,
   type ProviderContext,
