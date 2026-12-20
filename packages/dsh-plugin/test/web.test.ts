@@ -9,10 +9,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { HostEvent, IUIError, Mutation, SurfaceSnapshot } from '@iui/protocol';
+import type { ActionBinding } from '@iui/core';
+import { COMPONENT_TYPES, type Capabilities, type HostEvent, type IUIError, type Mutation, type SurfaceSnapshot, type TemplateDefinition } from '@iui/protocol';
 import { openHostStore, type HostStore } from '../src/host/sqlite.js';
-import { createProviderHost } from '../src/host/provider.js';
-import { deliveryMessageId, type DeliveryMessage, type DeliveryTarget } from '../src/host/service.js';
+import { createProviderHost, type ProviderDefinition } from '../src/host/provider.js';
+import { deliveryMessageId, scopeOf, type DeliveryMessage, type DeliveryTarget } from '../src/host/service.js';
 import { PRESENT_TOOL, isRootCall, registerTools, type CommandContext, type ToolDefinition, type ToolRunContext } from '../src/tools.js';
 import { createWebHost, type WebHost, type WebHostOptions } from '../src/host/web.js';
 
@@ -792,5 +793,130 @@ describe('事件通知', () => {
     );
     expect(stream.frames().length).toBe(afterClose);
     await handle;
+  });
+});
+
+//#region 模板来源标记
+
+const REVIEW_TEMPLATE: TemplateDefinition = {
+  id: 'review',
+  version: 3,
+  components: [
+    { id: 'main', type: 'Stack', children: ['note', 'commit'] },
+    { id: 'note', type: 'TextInput', bind: '/note', label: '备注', writable: 'user' },
+    { id: 'commit', type: 'Button', label: '提交', actionId: 'commit' },
+  ],
+  actions: [{ id: 'commit', kind: 'tool', read: ['/note'], prepare: 'required', executable: true, terminal: true }],
+  schema: { type: 'object', properties: { note: { type: 'string' } } },
+  uiSchema: {},
+};
+
+const COMMIT_BINDING: ActionBinding = {
+  actionId: 'commit',
+  kind: 'tool',
+  providerId: 'erp',
+  operation: 'commitOrder',
+  readPaths: ['/note'],
+  sideEffect: 'write',
+  terminal: true,
+  prepare: 'required',
+  idempotent: true,
+  reconcilable: true,
+  bindingVersion: 'commit-b1',
+};
+
+/** 接入方声明的能力：业务动作要在这里列出，宿主才会放行带该动作的模板卡。 */
+function reviewCapabilities(): Capabilities {
+  return {
+    protocolMajors: ['1'],
+    catalogVersions: ['base/1'],
+    components: [...COMPONENT_TYPES],
+    layouts: ['inline', 'fullscreen'],
+    actions: ['commit'],
+  };
+}
+
+function reviewProvider(): ProviderDefinition {
+  return {
+    providerId: 'erp',
+    templates: [REVIEW_TEMPLATE],
+    bindings: [COMMIT_BINDING],
+    port: {
+      async execute() {
+        return { status: 'succeeded', receipt: {} };
+      },
+      async reconcile() {
+        return { status: 'unknown' };
+      },
+    },
+  };
+}
+
+/** 登记带业务动作的模板并签发来源引用；给出可直接用于 ui_present 的模板视图参数。 */
+async function templateArgs(host: WebHost): Promise<Record<string, unknown>> {
+  const descriptor = REVIEW_TEMPLATE.actions[0];
+  if (descriptor === undefined) throw new Error('模板应当声明动作');
+  const issued = host.providers.issueSource(
+    scopeOf(SESSION),
+    {
+      template: 'review@3',
+      sourceVersion: 'sv-1',
+      schema: REVIEW_TEMPLATE.schema,
+      uiSchema: REVIEW_TEMPLATE.uiSchema,
+      initial: { note: '请核对' },
+      fieldMeta: [{ path: '/note', label: '备注', writable: 'user' }],
+      issues: [],
+      actions: [{ id: descriptor.id, kind: descriptor.kind, read: [...(descriptor.read ?? [])] }],
+      actionDescriptors: [descriptor],
+    },
+    Date.now(),
+  );
+  if (!issued.ok) throw new Error(issued.error.message);
+  return { title: '复核', summary: '核对备注后提交。', view: { modes: ['inline'], template: 'review@3' }, sourceRef: issued.value.ref };
+}
+
+describe('模板来源标记', () => {
+  it('模板卡带业务动作时，present 落库的快照标明来源是模板', async () => {
+    const providers = createProviderHost();
+    providers.registerProvider(reviewProvider());
+    const { host } = await setup({ providers, capabilities: reviewCapabilities() });
+    // 走工具命令与发布对账的完整路径：成功结果作为证据后才对外可见
+    const surfaceId = await publishedCard(host, await templateArgs(host));
+    const envelope = await host.service.load(SESSION, surfaceId);
+    expect(envelope.snapshot.actions.map((action) => action.id)).toEqual(['commit']);
+    expect(envelope.snapshot.origin?.actionSource).toBe('template');
+  });
+
+  it('升级前落库的模板卡没有标记：读取时按模板引用补写，之后仍可保存', async () => {
+    const providers = createProviderHost();
+    providers.registerProvider(reviewProvider());
+    const { host } = await setup({ providers, capabilities: reviewCapabilities() });
+    const hostStore = store;
+    if (hostStore === null) throw new Error('存储未打开');
+    const surfaceId = await publishedCard(host, await templateArgs(host));
+    const scope = scopeOf(SESSION);
+    const stored = await hostStore.transaction((tx) => Promise.resolve(tx.getSurface(scope, surfaceId)));
+    if (stored === null) throw new Error('卡片应当已落库');
+    // 模拟升级前的记录：模板引用还在，快照里没有来源标记
+    const legacyOrigin: NonNullable<SurfaceSnapshot['origin']> = {};
+    if (stored.snapshot.origin?.templateFingerprint !== undefined) legacyOrigin.templateFingerprint = stored.snapshot.origin.templateFingerprint;
+    if (stored.snapshot.origin?.sourceVersion !== undefined) legacyOrigin.sourceVersion = stored.snapshot.origin.sourceVersion;
+    await hostStore.transaction(async (tx) => {
+      tx.updateSurface(scope, stored.surfaceId, stored.revision, {
+        ...stored,
+        snapshot: { ...stored.snapshot, origin: legacyOrigin },
+      });
+    });
+
+    const envelope = await host.service.load(SESSION, surfaceId);
+    expect(envelope.snapshot.origin?.actionSource).toBe('template');
+    const saved = await host.service.save(SESSION, surfaceId, {
+      baseRevision: envelope.snapshot.revision,
+      mutationId: 'mut_legacy_1',
+      changes: [{ op: 'set', path: '/note', value: '已核对' }],
+    });
+    expect(saved.snapshot.revision).toBe(envelope.snapshot.revision + 1);
+    expect(saved.snapshot.data).toEqual({ note: '已核对' });
+    expect(saved.snapshot.origin?.actionSource).toBe('template');
   });
 });

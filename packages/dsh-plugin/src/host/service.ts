@@ -386,7 +386,8 @@ export class SurfaceService {
           ? { ...descriptor, executable: false }
           : descriptor,
       ),
-      versions: { templateFingerprint: card.templateFingerprint, sourceVersion: card.sourceVersion },
+      // 模板卡里的业务动作来自获准的模板：快照必须标明来源，协议才会放行 tool 动作
+      versions: { templateFingerprint: card.templateFingerprint, sourceVersion: card.sourceVersion, actionSource: 'template' },
       issues: [...card.issues],
       templateRef: intent.view.template as string | null,
     };
@@ -807,6 +808,10 @@ export class SurfaceService {
       status: record.status,
       protected: [...record.protectedPaths],
     };
+    // 升级前落库的模板卡没有来源标记：按模板引用在读取结果里补上，下次写入随快照落库；这里不做迁移
+    if (record.templateRef !== null && snapshot.origin?.actionSource === undefined) {
+      snapshot.origin = { ...snapshot.origin, actionSource: 'template' };
+    }
     if (validation !== null) snapshot.validation = validationStateOf(validation);
     if (operations.length > 0) snapshot.receipts = operations.map(receiptOf);
     return snapshot;
