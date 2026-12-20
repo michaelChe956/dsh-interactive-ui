@@ -12,6 +12,8 @@ import { canonicalize } from '@iui/protocol';
 import type { IUIErrorCode } from '@iui/protocol';
 import type { ContentBlock, JsonValue, JsonSchemaNode, ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 
+export type { ContentBlock, JsonValue, ToolDefinition, ToolRunContext };
+
 /** 本插件在 tool/result 的 meta 里留下的协议标记；客户端只认带这个标记的结果。 */
 export const IUI_META_MARK = 'iui/1.0';
 
@@ -79,10 +81,16 @@ export interface CommandSink {
   accept(command: ToolCommand, context: CommandContext): Promise<CommandReceipt>;
 }
 
+/** 根调用门禁的入参：根调用号可以缺省（宿主总会给出，测试与桥接侧可不给）。 */
+export interface RootCallView {
+  readonly callId: string;
+  readonly rootCallId?: string | undefined;
+  readonly agent?: ToolRunContext['agent'] | undefined;
+  readonly parent?: unknown;
+}
+
 /** 根调用门禁：有 Agent、没有父调用、根调用号为空或等于本次调用号。 */
-export function isRootCall(
-  exec: Pick<ToolRunContext, 'callId' | 'rootCallId' | 'agent' | 'parent'>,
-): boolean {
+export function isRootCall(exec: RootCallView): boolean {
   return (
     exec.agent !== undefined &&
     exec.parent === undefined &&

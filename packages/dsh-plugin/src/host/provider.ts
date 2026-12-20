@@ -105,6 +105,17 @@ export class ProviderHost {
     if (this.entries.has(providerId)) {
       throw new Error(`提供方重复登记：${providerId}`);
     }
+    // 先把会冲突的模板与动作全部查一遍，任何冲突都在改动登记之前抛出
+    for (const template of definition.templates ?? []) {
+      if (this.templates.get(`${template.id}@${String(template.version)}`).ok) {
+        throw new Error(`模板 ${template.id}@${String(template.version)} 已被登记`);
+      }
+    }
+    for (const binding of definition.bindings) {
+      if (this.registry.get(binding.actionId) !== undefined) {
+        throw new Error(`动作 ${binding.actionId} 已被其他提供方登记`);
+      }
+    }
     const entry: ProviderEntry = {
       port: definition.port,
       prechecks: definition.prechecks ?? {},
@@ -244,6 +255,11 @@ export class ProviderHost {
       return { status: 'unknown', receipt: { reason } };
     }
   }
+}
+
+/** 创建一个没有登记任何提供方的宿主：此时只开放基础交互。 */
+export function createProviderHost(): ProviderHost {
+  return new ProviderHost();
 }
 
 /** 来源引用的有效期上限：宿主只能收紧，不能放宽。 */

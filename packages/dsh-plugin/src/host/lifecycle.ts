@@ -32,8 +32,8 @@ const SURFACE_EVENT_BY_STATUS: Readonly<Record<OperationStatus, SurfaceEvent>> =
   pending: 'submit',
 };
 
-/** 对账结果对应的操作事件；unknown 只接受这三条对账边。 */
-const RECONCILE_EVENT_BY_STATUS: Partial<Record<OperationStatus, OperationEvent>> = {
+/** 对账结果对应的事件：操作与卡片在 unknown / 待核对上都只接受这三条对账边。 */
+const RECONCILE_EVENT_BY_STATUS: Partial<Record<OperationStatus, OperationEvent & SurfaceEvent>> = {
   succeeded: 'reconcile_ok',
   partial: 'reconcile_partial',
   failed: 'reconcile_none',
@@ -95,10 +95,15 @@ export class OperationLifecycle {
       (anchor) => anchor.scope.sessionId === session.id,
     );
     if (pending.length === 0) return;
+    const events = session.events();
     for (const anchor of pending) {
-      const hit = session
-        .events()
-        .find((event) => event.type === 'tool/result' && toolCallIdOf(event.data) === anchor.createCallId);
+      // 证据必须同时匹配会话、工具名与调用号：先找到同调用号的 tool/call 且工具名一致，再找它的结果
+      const called = events.some(
+        (event) =>
+          event.type === 'tool/call' && toolCallIdOf(event.data) === anchor.createCallId && toolNameOf(event.data) === anchor.createToolName,
+      );
+      if (!called) continue;
+      const hit = events.find((event) => event.type === 'tool/result' && toolCallIdOf(event.data) === anchor.createCallId);
       if (hit === undefined) continue;
       await this.publishResult({
         sessionId: session.id,
@@ -219,7 +224,9 @@ export class OperationLifecycle {
     let surfaceEvent: SurfaceEvent | undefined;
     if (surface !== null && operation.kind === 'tool' && this.context.providers.bindingFor(operation.actionId)?.terminal === true) {
       // 终结型写操作：提交中等结果，待核对等对账；其余状态不接受操作结果驱动
-      if (surface.status === 'submitting' || surface.status === 'uncertain') surfaceEvent = SURFACE_EVENT_BY_STATUS[transition.value];
+      // 提交中的卡片由执行结果驱动；待核对的卡片只接受三条对账边
+      if (surface.status === 'submitting') surfaceEvent = SURFACE_EVENT_BY_STATUS[transition.value];
+      if (surface.status === 'uncertain') surfaceEvent = RECONCILE_EVENT_BY_STATUS[status];
     }
     const moved = surface !== null && surfaceEvent !== undefined ? nextSurfaceStatus(surface.status, surfaceEvent) : null;
     if (moved !== null && !moved.ok) throw new HostTransitionError(moved.error.code, moved.error.message);
@@ -281,9 +288,17 @@ export class OperationLifecycle {
   }
 }
 
+/** 调用号：tool/call 的 callId，或 tool/result 里 message.toolCallId。 */
 function toolCallIdOf(data: unknown): string | undefined {
-  if (!isPlainObject(data) || !isPlainObject(data.message)) return undefined;
-  return typeof data.message.toolCallId === 'string' ? data.message.toolCallId : undefined;
+  if (!isPlainObject(data)) return undefined;
+  if (isPlainObject(data.message)) {
+    return typeof data.message.toolCallId === 'string' ? data.message.toolCallId : undefined;
+  }
+  return typeof data.callId === 'string' ? data.callId : undefined;
+}
+
+function toolNameOf(data: unknown): string | undefined {
+  return isPlainObject(data) && typeof data.name === 'string' ? data.name : undefined;
 }
 
 function toolResultFailed(data: unknown): boolean {

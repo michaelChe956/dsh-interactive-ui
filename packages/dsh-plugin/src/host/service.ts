@@ -27,8 +27,9 @@ import {
   type SurfaceSnapshot,
   type ValidationState,
   validateChanges,
+  COMPONENT_TYPES,
+  DEFAULT_LIMITS,
   validateIntent,
-  validateIntentText,
   validateSnapshot,
 } from '@iui/protocol';
 import {
@@ -194,10 +195,11 @@ export class SurfaceService {
       store: options.store,
       providers: options.providers,
       now: options.now ?? Date.now,
+      // 宿主声明目录里的全部组件；与渲染端实际登记的渲染器取交集由客户端完成
       capabilities: options.capabilities ?? {
         protocolMajors: ['1'],
         catalogVersions: ['base/1'],
-        components: [],
+        components: [...COMPONENT_TYPES],
         layouts: ['inline', 'fullscreen'],
         actions: [],
       },
@@ -259,7 +261,13 @@ export class SurfaceService {
     const replayed = await this.replayedPresent(scope, context.callId, requestDigest);
     if (replayed !== null) return replayed;
 
-    const intent = unwrap(validateIntentText(text, this.context.capabilities, this.context.limits));
+    // 模型给的参数不带类别；内联描述先按 UTF-8 字节数过上限，再按展示意图校验
+    if (Buffer.byteLength(text, 'utf8') > (this.context.limits?.inlineBytes ?? DEFAULT_LIMITS.inlineBytes)) {
+      throw hostError('LIMIT_EXCEEDED', '内联描述超过上限', { data: { limit: 'inlineBytes' } });
+    }
+    const intent = unwrap(
+      validateIntent({ ...args, kind: 'present' }, this.context.capabilities, this.context.limits),
+    );
     if (intent.kind !== 'present') throw hostError('INVALID_FIELD', '意图类别不对', { path: '/kind' });
     const material = this.materialOf(scope, intent);
     const now = this.now();
@@ -327,17 +335,18 @@ export class SurfaceService {
     return { surfaceId, revision: 1, anchorCallId: context.callId };
   }
 
-  /** 已有同一创建调用的锚点时返回原回执；内容不同按冲突拒绝，尚未发布按结果未知处理。 */
+  /**
+   * 已有同一创建调用的锚点时返回第一次保存的回执；内容不同按冲突拒绝。
+   * 重放不新建第二张卡：待核对的创建照旧返回原回执，发布与否只取决于原调用的结果。
+   */
   private async replayedPresent(scope: Scope, callId: string, requestDigest: string): Promise<CommandReceipt | null> {
     const anchor = await this.store.getAnchorByCall(scope, callId);
     if (anchor === null) return null;
     if (anchor.requestDigest !== requestDigest) {
       throw hostError('DUPLICATE_CONFLICT', '同一创建调用号带了不同的内容', { detail: 'create_call_mismatch' });
     }
-    if (anchor.publication !== 'published') {
-      throw hostError('OUTCOME_UNKNOWN', '这次创建已受理但尚未确认发布，请等待结果', {
-        detail: 'publication_pending',
-      });
+    if (anchor.publication === 'failed') {
+      throw hostError('OUTCOME_UNKNOWN', '这次创建没有成功发布，请重新发起', { detail: 'publication_failed' });
     }
     const record = await this.store.getSurface(scope, anchor.surfaceId);
     if (record === null) return null;
