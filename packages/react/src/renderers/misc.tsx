@@ -5,8 +5,9 @@
  * 再把新的文件引用经数据或视图送回来。动作类组件每个只能发出自己声明的那个 actionId；整卡提交、
  * 全量还原与重新校验由外壳独占，不是组件意图。
  */
-import { useId, useSyncExternalStore, type ReactElement } from 'react';
+import { useContext, useId, useSyncExternalStore, type ReactElement } from 'react';
 import { Unknown, isPlainObject, refusedCount, subscribeRefusedInputs, type RendererContext, type RendererDefinition } from '../catalog.js';
+import { ActionOutletContext, actionReasonLabels, type ActionState } from '../ActionOutlet.js';
 import {
   EMPTY,
   PushButton,
@@ -25,12 +26,55 @@ import {
   type Props,
 } from './shared.js';
 
-/** 发出组件自己声明的本地动作；没有声明 actionId 时什么都不发。 */
-function emitAction(props: Props, ctx: RendererContext, payload: unknown): unknown {
-  if (props.actionId === undefined) {
-    return undefined;
-  }
-  return ctx.emit({ type: 'local-action', actionId: props.actionId, payload });
+/** 发出组件自己声明的动作；动作类别由外壳根据当前描述符判定。 */
+interface ActionRef {
+  readonly actionId?: string | undefined;
+}
+function emitAction(props: ActionRef, ctx: RendererContext, payload: unknown): unknown {
+  if (props.actionId === undefined) return undefined;
+  const safePayload = isPlainObject(payload) ? (payload as Record<string, unknown>) : undefined;
+  return ctx.emit({ type: 'action', actionId: props.actionId, ...(safePayload === undefined ? {} : { payload: safePayload }) });
+}
+
+interface ActionButtonProps {
+  readonly ctx: RendererContext;
+  readonly actionId: string | undefined;
+  readonly payload?: unknown | undefined;
+  readonly className?: string | undefined;
+  readonly label: string;
+  readonly icon?: string | undefined;
+  readonly description?: string | undefined;
+  readonly variant?: ButtonVariant | undefined;
+  readonly disabled?: boolean | undefined;
+  readonly loading?: boolean | undefined;
+  readonly title?: string | undefined;
+  readonly describedBy?: string | undefined;
+  readonly onAccepted?: (() => void) | undefined;
+}
+
+function ActionButton({ ctx, actionId, payload, description, disabled, loading, title, onAccepted, ...props }: ActionButtonProps): ReactElement {
+  const outlet = useContext(ActionOutletContext);
+  const state: ActionState = actionId === undefined || outlet === null ? { phase: 'idle' } : outlet.stateOf(actionId);
+  const unavailable = state.phase === 'unavailable';
+  const busy = state.phase === 'preparing' || state.phase === 'executing';
+  const awaiting = state.phase === 'awaiting-confirmation';
+  const reason = unavailable ? (state.reason === undefined ? state.message : actionReasonLabels[state.reason]) : undefined;
+  return (
+    <>
+      <PushButton
+        {...props}
+        description={description}
+        disabled={disabled || unavailable || awaiting}
+        loading={loading || busy}
+        title={reason ?? title}
+        onClick={() => {
+          const accepted = emitAction({ actionId }, ctx, payload);
+          if (accepted !== undefined) onAccepted?.();
+        }}
+      />
+      {reason === undefined ? null : <span className="iui-action-button__reason" role="status">{reason}</span>}
+    </>
+  );
 }
 
 // ---------- 附件 ----------
@@ -171,14 +215,16 @@ export const FILE_UPLOAD: RendererDefinition = {
           </span>
         )}
         {props.actionId === undefined ? null : (
-          <PushButton
+          <ActionButton
+            ctx={ctx}
+            actionId={isText(props.actionId) ? props.actionId : undefined}
+            payload={{ accept, multiple: props.multiple === true }}
             className="iui-file-upload__trigger"
             label={isText(props.buttonText) && props.buttonText !== '' ? props.buttonText : '选择文件'}
             icon="↑"
             disabled={!canPick}
             loading={busy}
             describedBy={hint === '' ? undefined : hintId}
-            onClick={() => emitAction(props, ctx, { accept, multiple: props.multiple === true })}
           />
         )}
         {hint === '' ? null : (
@@ -277,13 +323,14 @@ export const ACTION_BAR: RendererDefinition = {
           </span>
         )}
         {props.actionId === undefined ? null : (
-          <PushButton
+          <ActionButton
+            ctx={ctx}
+            actionId={isText(props.actionId) ? props.actionId : undefined}
             className="iui-action-bar__primary"
             variant="primary"
             label={isText(props.actionLabel) && props.actionLabel !== '' ? props.actionLabel : '继续'}
             disabled={!submittable}
             describedBy={notes.length === 0 ? undefined : statusId}
-            onClick={() => emitAction(props, ctx, undefined)}
           />
         )}
       </div>
@@ -308,19 +355,17 @@ export const BUTTON: RendererDefinition = {
     optionalFlag(props.loading) &&
     (props.payload === undefined || isPlainObject(props.payload)),
   render: (props, ctx) => (
-    <PushButton
+    <ActionButton
+      ctx={ctx}
+      actionId={isText(props.actionId) ? props.actionId : undefined}
+      payload={props.payload}
       label={props.label ?? ''}
       icon={isText(props.icon) ? props.icon : undefined}
       description={isText(props.description) ? props.description : undefined}
       variant={pick(props.variant, BUTTON_VARIANTS, 'secondary')}
       disabled={props.disabled === true}
       loading={props.loading === true}
-      onClick={() => {
-        const accepted = emitAction(props, ctx, props.payload);
-        if (accepted !== undefined) {
-          ctx.announce(`已受理：${String(props.label)}`);
-        }
-      }}
+      onAccepted={() => ctx.announce(`已受理：${String(props.label)}`)}
     />
   ),
 };
@@ -395,11 +440,13 @@ export const RECEIPT: RendererDefinition = {
           {isText(props.meta) ? <p className="iui-receipt__meta">{props.meta}</p> : null}
           {props.actionId === undefined ? null : (
             <div className="iui-receipt__footer">
-              <PushButton
+              <ActionButton
+                ctx={ctx}
+                actionId={isText(props.actionId) ? props.actionId : undefined}
                 variant="ghost"
                 label={isText(props.actionLabel) && props.actionLabel !== '' ? props.actionLabel : '查看详情'}
                 icon="→"
-                onClick={() => emitAction(props, ctx, undefined)}
+                onAccepted={() => undefined}
               />
             </div>
           )}

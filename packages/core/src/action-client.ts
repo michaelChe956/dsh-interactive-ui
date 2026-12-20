@@ -281,6 +281,30 @@ export class ActionClient {
     return { ok: true, value: reply };
   }
 
+  /** 通过同一操作号回源查询回执；只并入状态，不重新派发 execute。 */
+  async getOperation(operationId: string): Promise<Result<Receipt>> {
+    if (typeof operationId !== 'string' || !OPERATION_ID_PATTERN.test(operationId)) {
+      return {
+        ok: false,
+        error: logicalError('INVALID_FIELD', '操作号必须是 op_ 加 24 位小写十六进制', { path: '/operationId' }),
+      };
+    }
+    let reply: unknown;
+    try {
+      reply = await this.port.getOperation(this.controller.snapshot.surfaceId, operationId);
+    } catch (cause) {
+      return this.land(cause);
+    }
+    if (!isReceipt(reply) || reply.operationId !== operationId) {
+      return {
+        ok: false,
+        error: logicalError('INVALID_FIELD', '宿主没有返回指定操作的回执', { path: '/operationId' }),
+      };
+    }
+    this.controller.applyReceipt(reply);
+    return { ok: true, value: reply };
+  }
+
   /** 新的操作编号：op_ 加 24 位小写十六进制随机。 */
   newOperationId(): string {
     return `op_${randomHex(12)}`;

@@ -6,8 +6,8 @@
  */
 import { useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { COMPONENT_TYPES, type Component, type ComponentType, type FieldMeta, type SurfaceSnapshot, type ValidationState } from '@iui/protocol';
-import type { SurfaceController } from '@iui/core';
+import { COMPONENT_TYPES, type ActionDescriptor, type Component, type ComponentType, type FieldMeta, type SurfaceSnapshot, type ValidationState } from '@iui/protocol';
+import { ActionClient, type SurfaceController } from '@iui/core';
 import { defaultTheme, SurfaceView, type Theme } from '@iui/react';
 import { GALLERY_RULE, MemoryPort } from './memory-port.js';
 import '@iui/react/theme.css';
@@ -46,6 +46,8 @@ const validationFor = (revision: number): ValidationState => ({
 interface CardExtra {
   /** 声明一个可执行的本地动作，组件用 actionId 引用它。 */
   readonly action?: string;
+  /** 声明 agent/tool 动作，交给共享外壳的 ActionOutlet。 */
+  readonly actionDescriptors?: readonly ActionDescriptor[];
   /** 带来源与预检：排空保存后仍然可提交。 */
   readonly checked?: boolean;
 }
@@ -55,6 +57,8 @@ let serial = 0;
 function card(components: Component[], data: Record<string, unknown> = {}, extra: CardExtra = {}): SurfaceSnapshot {
   serial += 1;
   const action = extra.action;
+  const descriptors: readonly ActionDescriptor[] = extra.actionDescriptors ?? (action === undefined ? [] : [{ id: action, kind: 'local', prepare: 'none', executable: true, terminal: false }]);
+  const requests = descriptors.map(({ id, kind, read, write }) => ({ id, kind, ...(read === undefined ? {} : { read }), ...(write === undefined ? {} : { write }) }));
   return {
     protocol: 'iui/1.0',
     catalog: 'base/1',
@@ -67,10 +71,10 @@ function card(components: Component[], data: Record<string, unknown> = {}, extra
       modes: ['inline', 'fullscreen'],
       root: components[0]?.id ?? '',
       components,
-      actions: action === undefined ? [] : [{ id: action, kind: 'local' }],
+      actions: requests,
     },
     data,
-    actions: action === undefined ? [] : [{ id: action, kind: 'local', prepare: 'none', executable: true, terminal: false }],
+    actions: descriptors,
     ...(extra.checked ? { origin: ORIGIN, validation: validationFor(1) } : {}),
   };
 }
@@ -131,6 +135,7 @@ function DemoCard({ snapshot, stateId, log, fullscreen = false, debounceMs, them
     () => `${controller.snapshot.revision}:${controller.unsaved ? 'unsaved' : 'saved'}`,
   );
   const [revision, state] = status.split(':') as [string, string];
+  const actionClient = useMemo(() => (snapshot.actions.some((action) => action.kind !== 'local') ? new ActionClient({ port, controller }) : undefined), [controller, snapshot.actions]);
   const onLocalIntent = (actionId: string, payload?: unknown): string => {
     const reply = onAction?.(actionId, snapshot.surfaceId) ?? '已受理';
     log(`已受理本地动作 ${actionId}${payload === undefined ? '' : `，负载 ${JSON.stringify(payload)}`}`);
@@ -152,9 +157,9 @@ function DemoCard({ snapshot, stateId, log, fullscreen = false, debounceMs, them
         </button>
       ) : null}
       {fullscreen && open ? (
-        <SurfaceView controller={shown} mode="fullscreen" theme={theme} onLocalIntent={onLocalIntent} />
+        <SurfaceView controller={shown} mode="fullscreen" theme={theme} onLocalIntent={onLocalIntent} actionClient={actionClient} />
       ) : (
-        <SurfaceView controller={shown} mode="inline" theme={theme} onLocalIntent={onLocalIntent} />
+        <SurfaceView controller={shown} mode="inline" theme={theme} onLocalIntent={onLocalIntent} actionClient={actionClient} />
       )}
       <p className="gallery-demo__status" data-testid={`status-${stateId}`} data-surface-state={state} data-revision={revision}>
         {state === 'unsaved' ? '未保存' : '已保存'} · 版本 {revision}
@@ -799,6 +804,23 @@ const SECTIONS: readonly Section[] = [
         'primary',
         '主按钮：可提交才可点；有未保存修改时禁用',
         card(stack([input('name', '收件人'), { id: 'bar', type: 'ActionBar', actionId: 'go', actionLabel: '提交报销' }]), { name: '张三' }, { action: 'go', checked: true }),
+      ),
+      demo(
+        'outlet',
+        'agent 与 tool 动作：先预览再确认',
+        card(
+          stack([
+            { id: 'agent', type: 'Button', label: '发送摘要', actionId: 'gallery-agent', variant: 'primary' },
+            { id: 'tool', type: 'Button', label: '执行工具', actionId: 'gallery-tool', variant: 'secondary' },
+          ]),
+          { name: '张三' },
+          {
+            actionDescriptors: [
+              { id: 'gallery-agent', kind: 'agent', read: ['/name'], prepare: 'required', executable: true, terminal: false, label: '发送摘要' },
+              { id: 'gallery-tool', kind: 'tool', prepare: 'required', executable: true, terminal: false, label: '执行工具' },
+            ],
+          },
+        ),
       ),
     ],
   },

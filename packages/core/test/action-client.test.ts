@@ -37,6 +37,7 @@ class RecordingPort implements HostPort {
   readonly saveCalls: Mutation[] = [];
   readonly loadCalls: string[] = [];
   readonly operationCalls: string[] = [];
+  nextOperation: Receipt | null = null;
   /** 首次 save 被调用时兑现，用例据此等到保存在途。 */
   readonly saveStarted = Promise.withResolvers<void>();
   /** 非 null 时 save 以它失败。 */
@@ -105,7 +106,7 @@ class RecordingPort implements HostPort {
 
   getOperation(surfaceId: string, operationId: string): Promise<Receipt> {
     this.operationCalls.push(operationId);
-    return Promise.resolve({
+    return Promise.resolve(this.nextOperation ?? {
       operationId,
       actionId: 'analyze',
       status: 'succeeded',
@@ -643,5 +644,28 @@ describe('编号与订阅', () => {
     unsubscribe();
     harness.controller.reset('/note');
     expect(notified).toBe(1);
+  });
+
+  it('按同一操作号向宿主查询回执并并入卡片，不执行第二次 dispatch', async () => {
+    const harness = setup();
+    harness.port.nextOperation = receipt(OPERATION_ID, 'pending', 1);
+
+    const result = await harness.client.getOperation(OPERATION_ID);
+
+    expect(result).toEqual({ ok: true, value: receipt(OPERATION_ID, 'pending', 1) });
+    expect(harness.port.operationCalls).toEqual([OPERATION_ID]);
+    expect(harness.controller.snapshot.receipts).toContainEqual(receipt(OPERATION_ID, 'pending', 1));
+    expect(harness.port.dispatchCalls).toEqual([]);
+    expect(harness.port.saveCalls).toEqual([]);
+  });
+
+  it('拒绝不合法操作号且不查询宿主', async () => {
+    const harness = setup();
+
+    await expect(harness.client.getOperation('bad-id')).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_FIELD', path: '/operationId' },
+    });
+    expect(harness.port.operationCalls).toEqual([]);
   });
 });

@@ -13,7 +13,7 @@ export const GALLERY_CAPABILITIES: Capabilities = {
   catalogVersions: ['base/1'],
   components: [...COMPONENT_TYPES],
   layouts: ['inline', 'fullscreen'],
-  actions: [],
+  actions: ['gallery-agent', 'gallery-tool'],
 };
 
 export const GALLERY_RULE = 'gallery-r1';
@@ -130,6 +130,17 @@ export class MemoryPort implements HostPort {
       throw new Error(`找不到卡片 ${id}`);
     }
     this.operations += 1;
+    if (intent.phase === 'prepare') {
+      return {
+        actionId: intent.actionId,
+        revision: card.snapshot.revision,
+        summary: '将发送已脱敏的摘要字段',
+        issues: [],
+        warnings: intent.actionId === 'gallery-tool' ? [{ severity: 'warning', path: '/name', message: '请核对工具参数' }] : [],
+        confirmationRef: 'gallery-confirmation',
+        confirmationExpiresAt: null,
+      };
+    }
     return {
       operationId: intent.operationId ?? `gallery-op-${this.operations}`,
       actionId: intent.actionId,

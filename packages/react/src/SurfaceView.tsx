@@ -16,7 +16,7 @@ import {
   type CSSProperties,
   type ReactElement,
 } from 'react';
-import type { SurfaceController } from '@iui/core';
+import type { ActionClient, SurfaceController } from '@iui/core';
 import type { Component, SurfaceSnapshot, SurfaceStatus, View, ViewMode } from '@iui/protocol';
 import {
   Unknown,
@@ -37,6 +37,7 @@ import {
   type SurfaceIntent,
 } from './catalog.js';
 import { Overlay } from './Overlay.js';
+import { ActionOutletContext, ActionOutletView, useActionOutlet } from './ActionOutlet.js';
 import { defaultTheme, type Theme } from './theme.js';
 
 export interface SurfaceViewProps {
@@ -45,6 +46,8 @@ export interface SurfaceViewProps {
   theme?: Theme;
   /** 本地动作意图的出口；宿主未提供时意图无处可去，直接丢弃。 */
   onLocalIntent?: (actionId: string, payload?: unknown) => unknown;
+  /** agent/tool 动作的统一出口；未注入时动作显示为不可用。 */
+  actionClient?: ActionClient;
 }
 
 interface ResolvedTheme extends Theme {
@@ -273,6 +276,7 @@ interface Senders {
   /** 复核代次、发送者与意图后，才把意图交给控制器或宿主。 */
   send(epoch: Epoch, intent: SurfaceIntent): unknown;
   setLocal(handler: SurfaceViewProps['onLocalIntent']): void;
+  setAction(handler: ((actionId: string, payload?: Record<string, unknown>) => void) | undefined): void;
   /** 挂载效应建立后才开始接受意图；换控制器或卸载后作废，此前交出去的回调一律拒绝。 */
   open(): void;
   close(): void;
@@ -302,6 +306,7 @@ function deliverField(controller: SurfaceController, intent: FieldIntent): unkno
 /** 一个控制器对应一组发送者：每次挂载单独绑定，交出去的每个 emit 都回到这里复核。 */
 function createSenders(controller: SurfaceController, epochs: EpochLedger): Senders {
   let onLocalIntent: SurfaceViewProps['onLocalIntent'];
+  let onAction: ((actionId: string, payload?: Record<string, unknown>) => void) | undefined;
   let open = true;
   return {
     send(epoch, intent) {
@@ -318,6 +323,17 @@ function createSenders(controller: SurfaceController, epochs: EpochLedger): Send
       // 外壳拦下 composition-end 会让字段在冲突消失之后仍被当作组字中，之后的编辑全被吞掉；
       // 是否接受这次写入由控制器自己的门禁决定。
       const composing = intent.type === 'composition-start' || intent.type === 'composition-update' || intent.type === 'composition-end';
+      if (intent.type === 'action') {
+        const effective = snapshot.actions.find((action) => action.id === intent.actionId);
+        const requested = Array.isArray(snapshot.view.actions) && snapshot.view.actions.some((action) => action.id === intent.actionId && action.kind === effective?.kind);
+        if (node.actionId !== intent.actionId || !requested || effective === undefined || !effective.executable) return refusedIntent(intent);
+        if (effective.kind === 'local') {
+          if (controller.revoked || snapshot.status !== 'open' || controller.conflict !== null) return refusedIntent(intent);
+          return onLocalIntent?.(intent.actionId, intent.payload);
+        }
+        onAction?.(intent.actionId, intent.payload);
+        return undefined;
+      }
       if (!composing && (controller.revoked || snapshot.status !== 'open' || controller.conflict !== null)) {
         return refusedIntent(intent);
       }
@@ -341,6 +357,9 @@ function createSenders(controller: SurfaceController, epochs: EpochLedger): Send
     },
     setLocal(handler) {
       onLocalIntent = handler;
+    },
+    setAction(handler) {
+      onAction = handler;
     },
     open() {
       open = true;
@@ -464,11 +483,12 @@ function Summary({ title, summary, status, titled }: { title: string; summary: s
   );
 }
 
-export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalIntent }: SurfaceViewProps): ReactElement {
+export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalIntent, actionClient }: SurfaceViewProps): ReactElement {
   const [, refresh] = useReducer((count: number) => count + 1, 0);
   // 授权代次按真实挂载记账；意图发送者再按控制器绑定：换控制器得到新的一组，旧的随之作废。
   const epochs = useMemo(createEpochs, []);
   const senders = useMemo(() => createSenders(controller, epochs), [controller, epochs]);
+  const actionOutlet = useActionOutlet(controller, actionClient);
   const seenMode = useRef(mode);
   if (seenMode.current !== mode) {
     // 模式切换等于一次全屏收起或展开：切换前交出的回调作废。
@@ -488,6 +508,7 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
     return unsubscribe;
   }, [controller, epochs]);
   useLayoutEffect(() => senders.setLocal(onLocalIntent), [senders, onLocalIntent]);
+  useLayoutEffect(() => senders.setAction(actionOutlet.hub.trigger), [senders, actionOutlet.hub.trigger]);
   useLayoutEffect(() => {
     senders.open();
     return () => senders.close();
@@ -539,23 +560,26 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
   const readonly = flags.revoked || flags.status !== 'open';
   const frame: Frame = { mode, theme: resolved, idPrefix: `iui-${idToken(instanceId)}`, surfaceId, announce, card, composition, slicer, senders, epochs };
   const body = (
-    <>
-      <div className="iui-surface__body">
-        {readonly ? (
-          <Summary
-            title={title}
-            summary={textOf(snapshot.summary)}
-            status={flags.revoked ? REVOKED_LABEL : (STATUS_LABEL[flags.status] ?? '')}
-            titled={!fullscreen}
-          />
-        ) : (
-          <Tree view={snapshot.view} frame={frame} />
-        )}
-      </div>
-      <div className="iui-surface__live" aria-live="polite">
-        <span key={announcement.seq}>{announcement.text}</span>
-      </div>
-    </>
+    <ActionOutletContext.Provider value={actionOutlet.hub}>
+      <>
+        <div className="iui-surface__body">
+          {readonly ? (
+            <Summary
+              title={title}
+              summary={textOf(snapshot.summary)}
+              status={flags.revoked ? REVOKED_LABEL : (STATUS_LABEL[flags.status] ?? '')}
+              titled={!fullscreen}
+            />
+          ) : (
+            <Tree view={snapshot.view} frame={frame} />
+          )}
+        </div>
+        <ActionOutletView records={actionOutlet.records} hub={actionOutlet.hub} controller={controller} />
+        <div className="iui-surface__live" aria-live="polite">
+          <span key={announcement.seq}>{announcement.text}</span>
+        </div>
+      </>
+    </ActionOutletContext.Provider>
   );
 
   if (fullscreen) {

@@ -83,7 +83,7 @@ export interface RendererState {
 }
 
 /**
- * 渲染器可以发出的意图：只涉及自己获准的地址，或自己声明的本地动作。
+ * 渲染器可以发出的意图：只涉及自己获准的地址，或自己声明的动作。
  * 整卡保存、全量还原与关闭由外壳独占，不作为组件意图。
  */
 export type SurfaceIntent =
@@ -93,10 +93,11 @@ export type SurfaceIntent =
   | { type: 'composition-update'; path: string; text: string }
   | { type: 'composition-end'; path: string; text: string }
   | { type: 'blur'; path: string }
-  | { type: 'local-action'; actionId: string; payload?: unknown | undefined };
+  | { type: 'local-action'; actionId: string; payload?: unknown | undefined }
+  | { type: 'action'; actionId: string; payload?: Record<string, unknown> | undefined };
 
 /** 涉及某个地址的意图。 */
-export type FieldIntent = Exclude<SurfaceIntent, { type: 'local-action' }>;
+export type FieldIntent = Exclude<SurfaceIntent, { type: 'local-action' | 'action' }>;
 
 export interface RendererContext {
   /** 本节点的获准状态：卡片级标量与自己的数据切片，深只读。 */
