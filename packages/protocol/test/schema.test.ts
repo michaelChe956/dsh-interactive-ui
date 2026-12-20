@@ -7,7 +7,7 @@
  * 变更的类型与稳定键、发布 Schema 约束实例、公共导出、包入口同构、
  * 变更向量夹具契约、Studio 映射只认 HTTP 500 自有码。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -5559,5 +5559,294 @@ describe('正则入口对拍', () => {
     for (const pattern of ACCEPTED) {
       expect(run(pattern).ok, `正则 ${pattern}`).toBe(true);
     }
+  });
+});
+
+describe('A04 能力裁剪只丢可选纯展示叶', () => {
+  /** 去掉若干组件类型的宿主能力。 */
+  function without(...types: Component['type'][]): Capabilities {
+    return { ...CAPS, components: CAPS.components.filter((type) => !types.includes(type)) };
+  }
+  const EXECUTABLE_ANALYZE: ActionDescriptor = {
+    id: 'analyze',
+    kind: 'agent',
+    read: ['/period'],
+    prepare: 'none',
+    executable: true,
+    terminal: false,
+  };
+
+  /** 根 Stack 下挂一个待裁剪的组件与一个可执行的 agent 按钮。 */
+  function cardAround(component: Record<string, unknown>): Record<string, unknown> {
+    return snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: [component.id, 'go'] },
+          component,
+          { id: 'go', type: 'Button', label: '继续分析', actionId: 'analyze' },
+        ],
+        actions: [{ id: 'analyze', kind: 'agent', read: ['/period'] }],
+      },
+      data: { period: '7d' },
+      actions: [EXECUTABLE_ANALYZE],
+    });
+  }
+
+  /** 两个校验入口共用同一份视图与数据。 */
+  const ENTRIES: { name: string; run: (raw: Record<string, unknown>, caps: Capabilities) => Result<unknown> }[] = [
+    { name: '宿主快照', run: (raw, caps) => validateSnapshot(raw, caps) },
+    {
+      name: '模型内联',
+      run: (raw, caps) =>
+        validateIntent(
+          { kind: 'present', title: raw.title, summary: raw.summary, view: raw.view, data: raw.data },
+          caps,
+        ),
+    },
+  ];
+
+  it('缺 Form 能力时不能只剩可执行按钮', () => {
+    // 不带绑定的必填表单：裁剪规则看不到绑定、动作或元数据，丢掉它之后按钮照常可执行，必填规则却没了。
+    const requiredForm = {
+      id: 'form',
+      type: 'Form',
+      schema: { type: 'object', properties: { note: { type: 'string' } }, required: ['note'] },
+    };
+    const raw = cardAround(requiredForm);
+    expect(validateSnapshot(raw, CAPS).ok).toBe(true);
+    for (const { name, run } of ENTRIES) {
+      const error = expectCode(run(raw, without('Form')), 'INVALID_FIELD');
+      expect(error.path, name).toBe('/view/components/form/type');
+    }
+  });
+
+  it('无效 Form 同样不能被吞', () => {
+    const raw = cardAround({ id: 'form', type: 'Form', schema: { type: 'object', additionalProperties: false } });
+    // 宿主支持表单时，规则错误照常指向 schema 里那个子集外的关键字。
+    expect(expectCode(validateSnapshot(raw, CAPS), 'INVALID_FIELD').path).toBe(
+      '/view/components/form/schema/additionalProperties',
+    );
+    for (const { name, run } of ENTRIES) {
+      const error = expectCode(run(raw, without('Form')), 'INVALID_FIELD');
+      expect(error.path, name).toBe('/view/components/form/type');
+    }
+  });
+
+  it('可选对照：Metric 与目录外纯展示叶仍可回退', () => {
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['period', 'metric', 'spark'] },
+          { id: 'period', type: 'Choice', bind: '/period' },
+          { id: 'metric', type: 'Metric', label: '指标' },
+          { id: 'spark', type: 'Sparkline', label: '趋势' },
+        ],
+        actions: [],
+      },
+      actions: [],
+    });
+    const caps = without('Metric');
+    const snapshot = expectOk(validateSnapshot(raw, caps));
+    expect(snapshot.dropped).toEqual(['metric', 'spark']);
+    expect(inlineView(snapshot.view).components.map((component) => component.id)).toEqual(['main', 'period']);
+    const intent = expectOk(
+      validateIntent({ kind: 'present', title: raw.title, summary: raw.summary, view: raw.view, data: raw.data }, caps),
+    );
+    if (intent.kind !== 'present') throw new Error('应当返回 present 意图');
+    expect(inlineView(intent.view).components.map((component) => component.id)).toEqual(['main', 'period']);
+  });
+
+  it('承载动作或写权限的组件不能被裁剪', () => {
+    const cases: [Record<string, unknown>, Capabilities][] = [
+      [{ id: 'spark', type: 'Sparkline', actionId: 'analyze' }, CAPS],
+      [{ id: 'spark', type: 'Sparkline', writable: 'both' }, CAPS],
+      [{ id: 'metric', type: 'Metric', writable: 'both' }, without('Metric')],
+    ];
+    for (const [component, caps] of cases) {
+      const raw = cardAround(component);
+      for (const { name, run } of ENTRIES) {
+        const error = expectCode(run(raw, caps), 'INVALID_FIELD');
+        expect(error.path, `${String(component.id)}（${name}）`).toBe(`/view/components/${String(component.id)}/type`);
+      }
+    }
+  });
+
+  it('发布 Schema 的封闭目录只约束协商后的结果', () => {
+    const validate = new Ajv2020({ strict: false, allErrors: true }).compile(readSchema());
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['spark'] },
+          { id: 'spark', type: 'Sparkline', label: '趋势' },
+        ],
+        actions: [],
+      },
+      actions: [],
+    });
+    const intent = { kind: 'present', title: raw.title, summary: raw.summary, view: raw.view, data: raw.data };
+    // 协商前：目录外的可选叶不在封闭目录里，发布 Schema 不接受原始输入。
+    expect(validate(raw)).toBe(false);
+    expect(validate(intent)).toBe(false);
+    // 协商后：校验器丢弃该叶，输出只含目录内的类型，发布 Schema 接受。
+    const snapshot = expectOk(validateSnapshot(raw, CAPS));
+    expect(snapshot.dropped).toEqual(['spark']);
+    expect(validate(snapshot)).toBe(true);
+    const presented = expectOk(validateIntent(intent, CAPS));
+    expect(validate(presented)).toBe(true);
+  });
+});
+
+describe('A05 归一化后的快照仍满足原预算', () => {
+  const ITEMS_SCHEMA = {
+    type: 'array',
+    items: { type: 'object', properties: { amount: { type: 'string' } } },
+  };
+  const bytes = (value: unknown): number => Buffer.byteLength(canonicalize(value), 'utf8');
+
+  /** 绑定两行数组的表单：归一化为每个没有来源条目的行叶子补一条物化元数据。 */
+  function materializing(fieldMeta?: FieldMeta[]): Record<string, unknown> {
+    return snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          { id: 'form', type: 'Form', bind: '/items', schema: ITEMS_SCHEMA, ...(fieldMeta ? { fieldMeta } : {}) },
+        ],
+        actions: [],
+      },
+      data: { items: [{ amount: '1' }, { amount: '2' }], pad: '' },
+      actions: [],
+    });
+  }
+
+  /** 调整填充，让校验器输出的规范文本恰为 target 字节。 */
+  function padOutputTo(raw: Record<string, unknown>, target: number, caps: Capabilities = CAPS): void {
+    const outputBytes = bytes(expectOk(validateSnapshot(raw, caps)));
+    (raw.data as Record<string, unknown>).pad = 'x'.repeat(target - outputBytes);
+  }
+
+  /** 保存后按原限额重读通过，再读一次结果不再变化。 */
+  function expectRereadable(snapshot: SurfaceSnapshot, limits: { expandedBytes: number }): void {
+    const first = expectOk(
+      validateSnapshot(expectOk(parseStrictJSON(canonicalize(snapshot))) as Record<string, unknown>, CAPS, limits),
+    );
+    const second = expectOk(
+      validateSnapshot(expectOk(parseStrictJSON(canonicalize(first))) as Record<string, unknown>, CAPS, limits),
+    );
+    expect(second).toEqual(first);
+  }
+
+  it('物化元数据让输出超过入参：恰限成功且可重读，多 1 字节拒绝', () => {
+    const LIMIT = 800;
+    const exact = materializing();
+    padOutputTo(exact, LIMIT);
+    // 入参在预算之内，超出的只来自归一化补上的物化条目。
+    expect(bytes(exact)).toBeLessThan(LIMIT);
+    const snapshot = expectOk(validateSnapshot(exact, CAPS, { expandedBytes: LIMIT }));
+    expect(bytes(snapshot)).toBe(LIMIT);
+    expect(inlineView(snapshot.view).components[1]?.fieldMeta).toHaveLength(2);
+    expectRereadable(snapshot, { expandedBytes: LIMIT });
+
+    const over = materializing();
+    padOutputTo(over, LIMIT + 1);
+    expect(validateSnapshot(over, CAPS).ok).toBe(true);
+    const error = expectCode(validateSnapshot(over, CAPS, { expandedBytes: LIMIT }), 'LIMIT_EXCEEDED');
+    expect(error.data?.limit).toBe('expandedBytes');
+    expect(error.path).toBeUndefined();
+  });
+
+  it('被裁剪的组件与物化同时出现时同样受原预算约束', () => {
+    const caps: Capabilities = { ...CAPS, components: CAPS.components.filter((type) => type !== 'Metric') };
+    // 物化补两行元数据，被裁剪的 Metric 少一截组件和子项引用：净增量仍为正，输出可以超过入参。
+    const dropping = (): Record<string, unknown> =>
+      snapshotWith({
+        view: {
+          modes: ['inline'],
+          root: 'main',
+          components: [
+            { id: 'main', type: 'Stack', children: ['form', 'metric'] },
+            { id: 'form', type: 'Form', bind: '/items', schema: ITEMS_SCHEMA },
+            { id: 'metric', type: 'Metric', label: '指标' },
+          ],
+          actions: [],
+        },
+        data: { items: [{ amount: '1' }, { amount: '2' }], pad: '' },
+        actions: [],
+      });
+    const LIMIT = 800;
+    const exact = dropping();
+    padOutputTo(exact, LIMIT, caps);
+    // 入参在预算之内，超出的只来自归一化。
+    expect(bytes(exact)).toBeLessThan(LIMIT);
+    const snapshot = expectOk(validateSnapshot(exact, caps, { expandedBytes: LIMIT }));
+    expect(snapshot.dropped).toEqual(['metric']);
+    expect(bytes(snapshot)).toBe(LIMIT);
+    expectRereadable(snapshot, { expandedBytes: LIMIT });
+
+    const over = dropping();
+    padOutputTo(over, LIMIT + 1, caps);
+    expect(validateSnapshot(over, caps).ok).toBe(true);
+    const error = expectCode(validateSnapshot(over, caps, { expandedBytes: LIMIT }), 'LIMIT_EXCEEDED');
+    expect(error.data?.limit).toBe('expandedBytes');
+  });
+
+  it('只有裁剪时输出比入参短：入参恰限仍通过', () => {
+    const caps: Capabilities = { ...CAPS, components: CAPS.components.filter((type) => type !== 'Metric') };
+    const raw = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['metric'] },
+          { id: 'metric', type: 'Metric', label: '指标' },
+        ],
+        actions: [],
+      },
+      data: { pad: '' },
+      actions: [],
+    });
+    const LIMIT = 700;
+    (raw.data as Record<string, unknown>).pad = 'x'.repeat(LIMIT - bytes(raw));
+    expect(bytes(raw)).toBe(LIMIT);
+    const snapshot = expectOk(validateSnapshot(raw, caps, { expandedBytes: LIMIT }));
+    expect(snapshot.dropped).toEqual(['metric']);
+    expect(bytes(snapshot)).toBeLessThan(LIMIT);
+    expectRereadable(snapshot, { expandedBytes: LIMIT });
+  });
+
+  it('只删除的归一化不超出已通过的入参字节，也不重复序列化', () => {
+    const materialized = (path: string): FieldMeta => ({ path, label: path, writable: 'user', materialized: true });
+    // 两行的叶子都已有权限一致的来源条目，归一化原样保留；过期行的条目被移除。输出只比入参短。
+    const kept = [materialized('/items/0/amount'), materialized('/items/1/amount')];
+    const raw = materializing([...kept, materialized('/items/5/amount')]);
+    const LIMIT = bytes(raw);
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+    let snapshot: SurfaceSnapshot;
+    try {
+      snapshot = expectOk(validateSnapshot(raw, CAPS, { expandedBytes: LIMIT }));
+      expect(encode).toHaveBeenCalledTimes(1);
+    } finally {
+      encode.mockRestore();
+    }
+    expect(bytes(snapshot)).toBeLessThan(LIMIT);
+    expect(inlineView(snapshot.view).components[1]?.fieldMeta).toEqual(kept);
+    expectRereadable(snapshot, { expandedBytes: LIMIT });
+  });
+
+  it('入口字节超限仍先于版本回退', () => {
+    const raw = snapshotWith({ protocol: 'iui/9.0', data: { period: '7d', pad: 'x'.repeat(300) } });
+    const error = expectCode(
+      validateSnapshot(raw, CAPS, { expandedBytes: bytes(raw) - 1 }),
+      'LIMIT_EXCEEDED',
+    );
+    expect(error.data?.limit).toBe('expandedBytes');
+    expect(error.safeSummary).toBeUndefined();
   });
 });

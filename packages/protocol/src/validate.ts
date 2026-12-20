@@ -1155,8 +1155,8 @@ export function validateComponentTree(
 }
 
 /**
- * 未知类型节点只在是无绑定的叶子时才可丢弃；
- * 根节点、带子项的容器与承载绑定或动作的节点一律拒绝。
+ * 能力裁剪只丢可选的纯展示叶：宿主不支持、不是根、没有子项，也不带绑定、动作、写权限或字段元数据。
+ * 表单一律拒绝：它的必填与校验规则没有可靠的只读降级结果，丢掉之后剩下的动作照常可执行，却不再受规则约束。
  */
 function applyComponentTypes(
   components: Component[],
@@ -1186,10 +1186,23 @@ function applyComponentTypes(
         }),
       };
     }
-    if (component.bind !== undefined || component.actionId !== undefined || component.fieldMeta !== undefined) {
+    if (component.type === 'Form') {
       return {
         ok: false,
-        error: fail('INVALID_FIELD', `宿主不支持的组件类型承载绑定或动作，不能丢弃：${component.type}`, {
+        error: fail('INVALID_FIELD', `宿主不支持的表单组件不能丢弃：${component.id}`, {
+          path: `${path}/${component.id}/type`,
+        }),
+      };
+    }
+    if (
+      component.bind !== undefined ||
+      component.actionId !== undefined ||
+      component.fieldMeta !== undefined ||
+      component.writable !== undefined
+    ) {
+      return {
+        ok: false,
+        error: fail('INVALID_FIELD', `宿主不支持的组件类型承载绑定、动作、写权限或字段元数据，不能丢弃：${component.type}`, {
           path: `${path}/${component.id}/type`,
         }),
       };
@@ -1832,6 +1845,8 @@ interface ViewValidation {
   view: InlineView;
   dropped: string[];
   declarations: DeclarationIndex;
+  /** 归一化为输出新增了内容（重建的物化条目或被裁剪组件的记录）；只删除或原样保留时为 false。 */
+  augmented: boolean;
 }
 
 /** 原始组件的字段扫描结果：全卡记录数与逐表单记录。 */
@@ -2081,9 +2096,15 @@ function validateInlineView(
       error: fail('INVALID_FIELD', `同一路径的写权限声明冲突：${conflict}`, { path: conflict }),
     };
   }
+  const normalized = normalizeFieldMeta(view, formRecords, declarations);
   return {
     ok: true,
-    value: { view: normalizeFieldMeta(view, formRecords, declarations), dropped: typed.value.dropped, declarations },
+    value: {
+      view: normalized.view,
+      dropped: typed.value.dropped,
+      declarations,
+      augmented: normalized.materialized || typed.value.dropped.length > 0,
+    },
   };
 }
 
@@ -2091,17 +2112,21 @@ function validateInlineView(
  * 校验后的视图按当前数据归一字段元数据。来源显式声明的条目原样保留；过期地址的条目移除；
  * 已有的物化条目按当前最终权限重建；没有来源条目的行叶子记录（没有数据时看不到）补上带
  * 最终权限的物化条目，单参数清单才列得出当前行。只改写副本，调用方传入的视图原样不动。
+ * materialized 表示本次重建过物化条目：移除条目只会让输出更短，只有重建才可能让输出超过入参。
  */
 function normalizeFieldMeta(
   view: InlineView,
   formRecords: Map<string, FormFieldRecord[]>,
   declarations: DeclarationIndex,
-): InlineView {
+): { view: InlineView; materialized: boolean } {
   const writableAt = new Map(declarations.fields.map((field) => [field.path, field.writable]));
-  const components = view.components.map((component) => {
+  const components: Component[] = [];
+  let materialized = false;
+  for (const component of view.components) {
     const records = formRecords.get(component.id);
     if (records === undefined) {
-      return component;
+      components.push(component);
+      continue;
     }
     // 记录为空也要走归一化：表单的字段全部过期时，输出视图不能带着旧的元数据。
     const current = component.fieldMeta ?? [];
@@ -2126,17 +2151,23 @@ function normalizeFieldMeta(
         if (entry !== undefined && entry.writable === writable) {
           next.push(entry);
         } else {
+          materialized = true;
           next.push({ path: record.path, label: record.path, writable, materialized: true });
         }
       }
     }
-    return next.length === current.length && next.every((meta, index) => meta === current[index])
-      ? component
-      : { ...component, fieldMeta: next };
-  });
-  return components.every((component, index) => component === view.components[index])
-    ? view
-    : { ...view, components };
+    components.push(
+      next.length === current.length && next.every((meta, index) => meta === current[index])
+        ? component
+        : { ...component, fieldMeta: next },
+    );
+  }
+  return {
+    view: components.every((component, index) => component === view.components[index])
+      ? view
+      : { ...view, components },
+    materialized,
+  };
 }
 
 function validateModes(
@@ -2729,6 +2760,16 @@ export function validateSnapshot(
       origin[key] = value;
     }
     snapshot.origin = origin;
+  }
+  // 入口只量了入参：归一化补上物化条目或 dropped 会让公开值比入参长。有增量时按同一预算复验最终输出，
+  // 保证保存的结果在原限额下能重读；只删除的归一化不会超出已经通过的入参字节，不必再序列化一次。
+  if (viewResult.value.augmented && byteLength(canonicalize(snapshot)) > effective.expandedBytes) {
+    return {
+      ok: false,
+      error: fail('LIMIT_EXCEEDED', `归一化后的快照超过 ${effective.expandedBytes} 字节`, {
+        data: { limit: 'expandedBytes' },
+      }),
+    };
   }
   return { ok: true, value: snapshot };
 }
