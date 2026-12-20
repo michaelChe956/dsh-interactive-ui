@@ -254,9 +254,9 @@ const severityOf = (status: CheckLine['status']): Issue['severity'] => (status =
 /* ---------- 提供方 ---------- */
 
 export interface FillDemoOptions {
-  readonly reference?: ReferenceInput;
-  readonly presentation?: Presentation;
-  readonly schedule?: Scheduler;
+  readonly reference?: ReferenceInput | undefined;
+  readonly presentation?: Presentation | undefined;
+  readonly schedule?: Scheduler | undefined;
 }
 
 export class FillDemo {
@@ -604,6 +604,16 @@ export class FillDemo {
     void this.confirmResetAll(record.surfaceId);
   }
 
+  /** 待确认的全量还原所属卡片；没有待确认请求时为 null。 */
+  resetAllTarget(): string | null {
+    return this.stateValue.confirmResetAll?.surfaceId ?? null;
+  }
+
+  /** 取消待确认的全量还原：什么都不改。 */
+  cancelResetAll(): void {
+    this.update({ confirmResetAll: null });
+  }
+
   /** 生产策略下界面确认后的入口；演示策略直接走到这里。只发一笔 resetAll。 */
   async confirmResetAll(surfaceId: string): Promise<void> {
     const controller = this.controllers.get(surfaceId);
@@ -743,7 +753,8 @@ export class FillDemo {
     this.refreshReceipts();
   }
 
-  private latestReceiptId(): string {
+  /** 最近一张回执的 surfaceId；流程卡与进度弹窗都挂在它上面。 */
+  latestReceiptId(): string {
     return this.receipts.at(-1)?.surfaceId ?? '';
   }
 

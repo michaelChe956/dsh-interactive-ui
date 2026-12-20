@@ -145,7 +145,16 @@ export const QA_COPY = {
   resubmitToast: '已重新提交 · 待部门领导审批',
   queryLoadingLead: ' 正在查询工单 ',
   queryLoadingTail: ' 的全流程进度…',
-  queryTitle: '产品/资费全流程跟踪',
+  /** 对话内进度卡的标题。 */
+  queryTitle: '全流程进度',
+  /** 全流程弹窗的标题与副标题。 */
+  flowPopupTitle: '产品/资费全流程跟踪',
+  flowPopupSub: ' · 端到端闭环',
+  flowCurrent: ' · 处理中',
+  flowStat: (done: number, doing: number, todo: number, rejected: number) => [
+    `✓ 已完成 ${done}`, `● 进行中 ${doing}`, `○ 待处理 ${todo}`, `✗ 已驳回 ${rejected}`,
+  ],
+  progressCardSource: '📎 数据来源：工单系统 · 全流程引擎｜结论为 AI 建议，需人工确认',
   flowSource: '📎 工单系统 · 全流程引擎｜结论为 AI 建议，需人工确认，操作已留痕',
 } as const;
 

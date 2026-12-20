@@ -1,6 +1,14 @@
-/* 宿主根与 React 主题端口（Theme.className）共用此可信类名。
- * SurfaceView 的默认变量是行内样式，限定在示例主题内覆盖它们。
+/*
+ * 填单示例的卡片主题：把内置渲染器的默认样式整体改写成原型各区域的最终值（分册 §7）。
+ *
+ * 结构约定：
+ * - 卡片根就是消息内容盒；.iui-node 包裹层一律 display:contents，不参与布局。
+ * - 纯容器（Stack、ActionBar、Issues）的根元素是空壳，真正的盒子是按组件 ID 选中的 .iui-node 包裹层。
+ * - 每个渲染器元素先 all:revert 回到浏览器默认，再叠加原型的规则，所以不受默认主题取值影响。
+ * - 颜色一律取主题变量；字面量色值只出现在原型同样写字面量的地方（分册 §7）。
  */
+
+/* ---------- 主题变量：宿主根与 React 主题端口共用此可信类名 ---------- */
 .fill-theme {
   --ink: #1f2430 !important;
   --ink2: #4a5265 !important;
@@ -24,4 +32,1100 @@
   --iui-font-size: 14px !important;
   font-family: var(--iui-font);
   font-size: var(--iui-font-size);
+}
+
+/* ---------- 结构：包裹层不参与布局 ----------
+ * 默认主题把 Stack、Grid、ActionBar 的 .iui-node 包裹层当容器；这里一律拆开，
+ * 盒子改由按组件 ID 选中的包裹层承担（见下）。根元素 .iui-grid 只是标记，保持不显示。 */
+.fill-theme .iui-surface__body,
+.fill-theme .iui-node {
+  display: contents;
+}
+
+.fill-theme .iui-stack,
+.fill-theme .iui-grid,
+.fill-theme .iui-action-bar,
+.fill-theme .iui-issues {
+  display: contents;
+}
+
+.fill-theme .iui-grid {
+  display: none;
+}
+
+/* 内嵌：卡片根就是 .msg 的内容盒，字号、行高与颜色都继承消息气泡。 */
+.fill-theme.iui-surface--inline {
+  position: static;
+  min-width: 0;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+  background: none;
+}
+
+.fill-theme .iui-surface__live {
+  display: none;
+}
+
+/* ---------- 基线：回到浏览器默认，再套原型的全局重置 ---------- */
+.fill-theme :is(
+  .iui-text, .iui-text__strong, .iui-text__code, .iui-button, .iui-button__icon, .iui-button__body,
+  .iui-button__label, .iui-button__description, .iui-action-bar__note, .iui-issue, .iui-issue__locate,
+  .iui-form, .iui-form__header, .iui-form__title, .iui-form__badge, .iui-form__hint,
+  .iui-form__body, .iui-form__group, .iui-form__group-header, .iui-form__group-title,
+  .iui-form__group-count, .iui-form__fields, .iui-field, .iui-field__reset, .iui-field__label,
+  .iui-field__value, .iui-field__hint, .iui-field__issue, .iui-surface__close
+) {
+  all: revert;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+.fill-theme .iui-text {
+  display: inline;
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+  word-spacing: inherit;
+  text-transform: inherit;
+  text-decoration: inherit;
+  white-space: inherit;
+}
+
+.fill-theme .iui-text__strong {
+  font-weight: bolder;
+  color: inherit;
+}
+
+/* 消息气泡里的加粗与原型 .bub .msg b 同色。 */
+.fill-theme.iui-surface--inline .iui-text__strong {
+  color: var(--ink);
+}
+
+.fill-theme .iui-button {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+/* 键盘焦点环回到浏览器默认：原型没有自定义焦点环。 */
+.fill-theme :is(.iui-button, .iui-field__reset, .iui-surface__close):focus-visible {
+  outline: revert;
+  outline-offset: revert;
+}
+
+/* 按行排布的容器统一压掉默认主题留下的纵向弹性方向。 */
+.fill-theme :is([data-iui-id="fs-head"], [data-iui-id="fs-legend"], [data-iui-id="fs-footer"], [data-iui-id="rd-hd"], [data-iui-id="rd-ops"], [data-iui-id="rd-approve-ops"], [data-iui-id="rc-confirm"]) {
+  flex-direction: row;
+}
+
+/* 由包裹层承担的盒子不留默认主题的间距：块级容器上 gap 本就不生效，这里让计算值也与原件一致。 */
+.fill-theme :is(
+  [data-iui-id="rb-case"], [data-iui-id="rc-case"], [data-iui-id="rc-case-title"], [data-iui-id="rc-case-meta"],
+  [data-iui-id="rc-case-view"], [data-iui-id="rc-case-files"], [data-iui-id="rc-checks"], [data-iui-id="rc-source"],
+  [data-iui-id="rd"], [data-iui-id="rd-hd"], [data-iui-id="rd-body"], [data-iui-id="rd-title"], [data-iui-id="rd-meta"],
+  [data-iui-id="rd-bar"], [data-iui-id="rd-bar-in"], [data-iui-id="rd-pct"], [data-iui-id="rd-approve"],
+  [data-iui-id="rd-apt"], [data-iui-id="rd-ops"], [data-iui-id="rd-approve-ops"], [data-iui-id="rd-source"]
+) {
+  gap: normal;
+}
+
+/* ---------- R-A 选择类型卡 ---------- */
+.fill-theme [data-iui-id="ra-options"] {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 7px;
+  margin: 9px 0;
+}
+
+.fill-theme [data-iui-id^="ra-opt-"] > .iui-button {
+  /* 原型的选项是 div：去掉按钮的原生外观，圆角与边框按普通盒子绘制。 */
+  appearance: none;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  text-align: left;
+  transition: .15s;
+}
+
+.fill-theme [data-iui-id^="ra-opt-"] > .iui-button:hover {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+}
+
+.fill-theme [data-iui-id^="ra-opt-"] .iui-button__icon {
+  font-size: 19px;
+  line-height: 1.2;
+}
+
+.fill-theme [data-iui-id^="ra-opt-"] .iui-button__body {
+  display: block;
+}
+
+.fill-theme [data-iui-id^="ra-opt-"] .iui-button__label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.fill-theme [data-iui-id^="ra-opt-"] .iui-button__description {
+  font-size: 10.5px;
+  color: var(--mut);
+  margin-top: 2px;
+}
+
+.fill-theme [data-iui-id="ra-hint"] > .iui-text {
+  display: block;
+  font-size: 11px;
+  color: var(--mut);
+  margin: 6px 0 2px;
+}
+
+/* .upbtn：R-B 的模拟上传与 R-A 的自动识别共用同一套取值。 */
+.fill-theme :is([data-iui-id="ra-auto"], [data-iui-id="rb-upload"]) > .iui-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 14px;
+  border: 1px dashed var(--blue);
+  border-radius: 8px;
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: normal;
+  margin-top: 6px;
+}
+
+/* ---------- R-B 案例上传卡 ---------- */
+.fill-theme [data-iui-id="rb-case"] {
+  display: block;
+  padding: 7px 10px;
+  border: 1px solid #d9e2ff;
+  border-radius: 7px;
+  background: #f5f8ff;
+  color: #41506b;
+  font-size: 11.5px;
+  line-height: 1.7;
+}
+
+.fill-theme .iui-text__code {
+  font-family: var(--iui-font-mono);
+  font-size: 11.5px;
+  color: var(--blue);
+}
+
+/* ---------- R-C 草稿核对卡（内嵌） ---------- */
+.fill-theme [data-iui-id="rc-case"] {
+  display: block;
+  padding: 9px 12px;
+  margin: 8px 0;
+  border: 1px solid #d9e2ff;
+  border-radius: 9px;
+  background: linear-gradient(135deg,#f5f8ff,#fbfcff);
+}
+
+.fill-theme [data-iui-id="rc-case-title"] > .iui-text {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--blue);
+}
+
+.fill-theme [data-iui-id="rc-case-meta"] > .iui-text {
+  display: block;
+  font-size: 11px;
+  color: var(--mut);
+  margin: 4px 0 6px;
+}
+
+.fill-theme [data-iui-id="rc-case-view"] > .iui-text {
+  display: inline-block;
+  font-size: 11px;
+  color: var(--blue);
+  background: #eef3ff;
+  border-radius: 5px;
+  padding: 3px 8px;
+  margin: 2px 0 6px;
+}
+
+.fill-theme [data-iui-id="rc-case-files"] {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.fill-theme :is([data-iui-id^="rc-file-"]) > .iui-text {
+  display: block;
+  font-size: 11px;
+  color: #41506b;
+  background: #fff;
+  border: 1px solid #e6ebf5;
+  border-radius: 5px;
+  padding: 3px 8px;
+}
+
+/* 草稿卡：两个右浮子元素在窄宽度下溢出卡头并挤窄滚动区，必须保留浮动与 BFC（分册陷阱 1）。 */
+.fill-theme.iui-surface--inline .iui-form {
+  display: block;
+  overflow: hidden;
+  margin: 8px 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+}
+
+.fill-theme .iui-form__header {
+  display: block;
+  padding: 8px 12px;
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.fill-theme .iui-form__title {
+  font: inherit;
+  color: inherit;
+}
+
+.fill-theme .iui-form__badge {
+  float: right;
+  font-size: 10.5px;
+  font-weight: 400;
+  background: #eef5ff;
+  color: var(--blue);
+  border-radius: 11px;
+  padding: 2px 9px;
+}
+
+.fill-theme .iui-form__hint {
+  float: right;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--mut);
+  margin-right: 8px;
+}
+
+.fill-theme.iui-surface--inline .iui-form__body {
+  display: block;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.fill-theme .iui-form__group {
+  display: block;
+}
+
+.fill-theme.iui-surface--inline .iui-form__group {
+  margin-bottom: 9px;
+}
+
+.fill-theme .iui-form__group-header {
+  display: block;
+  padding: 5px 10px;
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 5px 5px 0 0;
+}
+
+.fill-theme .iui-form__group-title {
+  font: inherit;
+  color: inherit;
+}
+
+.fill-theme .iui-form__group-count {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--mut);
+  margin-left: 7px;
+}
+
+.fill-theme .iui-form__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill,minmax(158px,1fr));
+  gap: 6px;
+  padding: 8px;
+  background: #fbfcfe;
+  border: 1px solid #eef0f5;
+  border-top: none;
+  border-radius: 0 0 6px 6px;
+}
+
+/* 字段：标签与值都保持两行截断，不提供原件没有的提示（E7）。 */
+.fill-theme .iui-field {
+  display: block;
+  position: relative;
+  padding: 7px 9px;
+  min-width: 0;
+  background: #fafbfe;
+  border: 1px solid #eef0f5;
+  border-radius: 6px;
+}
+
+.fill-theme .iui-field__label {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--mut);
+  min-height: 28px;
+  user-select: none;
+}
+
+.fill-theme .iui-field--warn {
+  background: #fff8ef;
+  border-color: #f4dcba;
+}
+
+.fill-theme .iui-field--warn .iui-field__value {
+  color: #9c540d;
+}
+
+.fill-theme .iui-field--err {
+  background: #fff1f1;
+  border-color: #f0c9c9;
+}
+
+.fill-theme .iui-field--err .iui-field__value {
+  color: #a12b2b;
+}
+
+.fill-theme .iui-field__value {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  font-weight: 600;
+  color: var(--ink2);
+}
+
+.fill-theme .iui-field__value--edit {
+  cursor: text;
+  min-height: 16px;
+  border-bottom: 1px dashed transparent;
+  border-radius: 3px;
+  transition: .12s;
+}
+
+.fill-theme .iui-field__value--edit:hover {
+  border-bottom-color: var(--blue);
+  background: #f0f4ff;
+}
+
+.fill-theme .iui-field__value--edit:focus {
+  margin: 0;
+  padding: 0;
+  outline: none;
+  border-radius: 3px;
+  border-bottom-color: var(--blue);
+  background: #fff8e8;
+  box-shadow: 0 0 0 1px var(--blue);
+}
+
+/* 空值占位「—」与字段值同色：原型的占位就是值文字本身。 */
+.fill-theme .iui-field__value--edit:empty::before {
+  content: attr(data-placeholder);
+  color: inherit;
+}
+
+.fill-theme .iui-field.is-edited {
+  border-color: #7fa9ff;
+  background: #eef5ff;
+}
+
+.fill-theme .iui-field.is-edited .iui-field__label::after {
+  content: " ✎ 已改";
+  color: var(--blue);
+  font-size: 9px;
+}
+
+.fill-theme .iui-field__reset {
+  position: absolute;
+  right: 3px;
+  top: 2px;
+  display: none;
+  padding: 1px 3px;
+  border: none;
+  background: transparent;
+  color: var(--blue);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.fill-theme .iui-field.is-edited .iui-field__reset {
+  display: block;
+}
+
+.fill-theme [data-iui-id="rc-open"] > .iui-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 15px;
+  margin: 8px 0 4px;
+  border: 1px solid var(--blue);
+  border-radius: 8px;
+  background: var(--blue);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: normal;
+  box-shadow: 0 3px 10px rgba(74,108,247,.25);
+}
+
+.fill-theme [data-iui-id="rc-open"] > .iui-button:hover {
+  filter: brightness(1.06);
+}
+
+/* 实时预检标题：原件是 <b>，前面留一个可与上传按钮同行的空格。 */
+.fill-theme [data-iui-id="rc-check-title"] > .iui-text {
+  font-weight: bolder;
+  color: var(--ink);
+}
+
+/* 内嵌预检：.pc-mini；全屏预检：.fv-check。文案自带 ✓ ! ✗ 前缀。 */
+.fill-theme [data-iui-id="rc-checks"] {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 8px 0;
+}
+
+.fill-theme .iui-issue {
+  display: block;
+  font-size: 11.5px;
+  line-height: 1.7;
+  border-radius: 5px;
+  padding: 5px 9px;
+}
+
+.fill-theme .iui-issue--info {
+  background: var(--green-soft);
+  color: #0c6e4d;
+}
+
+.fill-theme .iui-issue--warning {
+  background: var(--orange-soft);
+  color: #9c540d;
+}
+
+.fill-theme .iui-issue--error {
+  background: var(--red-soft);
+  color: #a12b2b;
+}
+
+.fill-theme [data-iui-id="rc-confirm"] {
+  display: inline-flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.fill-theme :is([data-iui-id="rc-submit"], [data-iui-id="rc-edit"]) > .iui-button {
+  padding: 5px 13px;
+  border: 1px solid var(--blue);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--blue);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: normal;
+}
+
+.fill-theme [data-iui-id="rc-submit"] > .iui-button {
+  background: var(--blue);
+  color: #fff;
+}
+
+.fill-theme :is([data-iui-id="rc-source"], [data-iui-id="rd-source"]) > .iui-text {
+  display: block;
+  font-size: 11px;
+  color: var(--mut);
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+/* ---------- R-D 提交回执卡 ---------- */
+.fill-theme [data-iui-id="rd"] {
+  display: block;
+  overflow: hidden;
+  margin: 6px 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.fill-theme [data-iui-id="rd-hd"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 13px;
+  background: linear-gradient(100deg,#2f6fd0,#5f96f2);
+  color: #fff;
+}
+
+.fill-theme [data-iui-id="rd-icon"] > .iui-text {
+  font-size: 17px;
+}
+
+.fill-theme [data-iui-id="rd-heading"] > .iui-text {
+  flex: 1;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.fill-theme [data-iui-id="rd-badge"] > .iui-text {
+  padding: 2px 9px;
+  border-radius: 20px;
+  background: rgba(255,255,255,.22);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.fill-theme [data-iui-id="rd-body"] {
+  display: block;
+  padding: 11px 13px;
+}
+
+.fill-theme [data-iui-id="rd-title"] > .iui-text {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.fill-theme [data-iui-id="rd-meta"] > .iui-text {
+  display: block;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--mut);
+  margin-top: 4px;
+}
+
+.fill-theme [data-iui-id="rd-cells"] {
+  display: grid;
+  grid-template-columns: repeat(auto-fill,minmax(120px,1fr));
+  gap: 7px;
+  margin: 10px 0 4px;
+}
+
+/* 七格摘要：格子是「标签 + 值」；单号、下一步审批人、当前进度三格的值为高亮色。 */
+.fill-theme [data-iui-id^="rd-cell-"]:not([data-iui-id$="-label"]):not([data-iui-id$="-value"]) {
+  display: block;
+  min-width: 0;
+  padding: 7px 9px;
+  background: #fafbfe;
+  border: 1px solid #eef0f5;
+  border-radius: 7px;
+}
+
+.fill-theme [data-iui-id^="rd-cell-"][data-iui-id$="-label"] > .iui-text {
+  display: block;
+  font-size: 10px;
+  color: var(--mut);
+}
+
+.fill-theme [data-iui-id^="rd-cell-"][data-iui-id$="-value"] > .iui-text {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  font-weight: 700;
+  color: var(--ink2);
+}
+
+.fill-theme :is([data-iui-id="rd-cell-0-value"], [data-iui-id="rd-cell-3-value"], [data-iui-id="rd-cell-4-value"]) > .iui-text {
+  color: var(--blue);
+}
+
+.fill-theme [data-iui-id="rd-bar"] {
+  display: block;
+  height: 7px;
+  margin: 10px 0 5px;
+  border-radius: 4px;
+  background: #eef1f6;
+  overflow: hidden;
+}
+
+.fill-theme [data-iui-id="rd-bar-in"] {
+  display: block;
+  height: 100%;
+  width: var(--fill-progress, 0%);
+  border-radius: 4px;
+  background: linear-gradient(90deg,#3b82f6,#22c55e);
+}
+
+.fill-theme [data-iui-id="rd-pct"] > .iui-text {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink2);
+}
+
+.fill-theme [data-iui-id="rd-approve"] {
+  display: block;
+  margin: 10px 12px 0;
+  padding: 9px 10px;
+  border: 1px solid #f4dcba;
+  border-radius: 8px;
+  background: #fff9f0;
+}
+
+.fill-theme [data-fill-receipt="reject"] [data-iui-id="rd-approve"] {
+  border-color: #f0c9c9;
+  background: #fff1f1;
+}
+
+.fill-theme [data-iui-id="rd-apt"] > .iui-text {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.55;
+  color: #9c540d;
+  margin-bottom: 7px;
+}
+
+.fill-theme [data-fill-receipt="reject"] [data-iui-id="rd-apt"] > .iui-text {
+  color: #a12b2b;
+}
+
+.fill-theme :is([data-iui-id="rd-approve-ops"], [data-iui-id="rd-ops"]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.fill-theme [data-iui-id="rd-ops"] {
+  margin-top: 11px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+
+.fill-theme [data-iui-id^="rd-"] > .iui-button {
+  padding: 6px 11px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--ink2);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: normal;
+}
+
+.fill-theme [data-iui-id^="rd-"] > .iui-button:hover {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+
+.fill-theme [data-iui-id^="rd-"] > .iui-button--primary {
+  border-color: var(--blue);
+  background: var(--blue);
+  color: #fff;
+}
+
+/* 驳回态的「重新提交审批」：原型用的是绿色主按钮样式。 */
+.fill-theme [data-fill-receipt="reject"] [data-iui-id="rd-approve-btn-0"] > .iui-button--primary {
+  border-color: var(--green);
+  background: var(--green);
+  color: #fff;
+}
+
+/* ---------- 全屏核对：面板本身是网格，四行依次是卡头、图例、主体、底栏 ---------- */
+.fill-theme.iui-surface--fullscreen .iui-surface__panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-surface__header {
+  display: contents;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-surface__title {
+  display: none;
+}
+
+/* 关闭按钮叠放在卡头右侧：文字换成原型的 ✕（外壳自带的是 ×）。 */
+.fill-theme.iui-surface--fullscreen .iui-surface__close {
+  grid-row: 1;
+  grid-column: 2;
+  justify-self: end;
+  align-self: center;
+  z-index: 1;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  margin-right: 20px;
+  border: none;
+  border-radius: 8px;
+  background: #eef1f6;
+  color: var(--ink2);
+  font-size: 0;
+  line-height: normal;
+  cursor: pointer;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-surface__close::before {
+  content: "✕";
+  font-size: 16px;
+}
+
+/* 内嵌专属部分在全屏下不显示；全屏专属部分在内嵌下不显示。 */
+.fill-theme.iui-surface--fullscreen :is(
+  [data-iui-id="rc-intro"], [data-iui-id="rc-case"], [data-iui-id="rc-open"], [data-iui-id="rc-check-title"],
+  [data-iui-id="rc-checks"], [data-iui-id="rc-conclusion"], [data-iui-id="rc-confirm"], [data-iui-id="rc-source"]
+) {
+  display: none;
+}
+
+.fill-theme.iui-surface--inline :is(
+  [data-iui-id="fs-head"], [data-iui-id="fs-legend"], [data-iui-id="fs-side"], [data-iui-id="fs-footer"]
+) {
+  display: none;
+}
+
+/* 卡头：图标、标题块、占位、三枚胶囊；关闭按钮由外壳叠放在右侧。 */
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-head"] {
+  grid-row: 1;
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 64px 13px 20px;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(135deg,#f5f8ff,#eef3ff);
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-icon"] > .iui-text {
+  font-size: 22px;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-title"] {
+  display: block;
+  min-width: 0;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-title-main"] > .iui-text {
+  display: block;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-title-sub"] > .iui-text {
+  display: block;
+  margin-top: 2px;
+  max-width: 720px;
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--mut);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-spacer"] {
+  display: block;
+  flex: 1;
+}
+
+.fill-theme.iui-surface--fullscreen :is([data-iui-id="fs-pill-edit"], [data-iui-id="fs-pill-count"], [data-iui-id="fs-pill-score"]) > .iui-text {
+  padding: 5px 12px;
+  border: 1px solid #d9e2ff;
+  border-radius: 14px;
+  background: #fff;
+  color: var(--blue);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-pill-score"] > .iui-text {
+  border-color: var(--blue);
+  background: var(--blue);
+  color: #fff;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-legend"] {
+  grid-row: 2;
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--line);
+  background: #fbfcfe;
+  font-size: 11.5px;
+  color: var(--mut);
+}
+
+.fill-theme.iui-surface--fullscreen :is([data-iui-id="fs-legend-ok"], [data-iui-id="fs-legend-warn"], [data-iui-id="fs-legend-err"]) > .iui-text::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 5px;
+  border-radius: 3px;
+  vertical-align: middle;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-legend-ok"] > .iui-text::before {
+  background: #16a06a;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-legend-warn"] > .iui-text::before {
+  background: #e08b20;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-legend-err"] > .iui-text::before {
+  background: #d94b4b;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-legend-hint"] > .iui-text {
+  margin-left: auto;
+}
+
+/* 左列字段区滚动；表单本身不再有卡头与滚动，分组变成卡片。 */
+.fill-theme.iui-surface--fullscreen [data-iui-id="rc-form"] {
+  grid-row: 3;
+  grid-column: 1;
+  display: block;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px;
+  background: #fbfcfe;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-form {
+  display: contents;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-form__header {
+  display: none;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-form__body {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 11px;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-form__group {
+  display: block;
+  overflow: hidden;
+  align-self: start;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+}
+
+/* 全屏分组头带两位序号：与原型 h4 同为 700 字重、弹性布局。 */
+.fill-theme.iui-surface--fullscreen .iui-form__group {
+  counter-increment: fill-group;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-form__body {
+  counter-reset: fill-group;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-form__group-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-form__group-title::before {
+  content: counter(fill-group, decimal-leading-zero) " ";
+}
+
+.fill-theme.iui-surface--fullscreen .iui-form__group-count {
+  margin-left: auto;
+  font-size: 10.5px;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-form__fields {
+  grid-template-columns: repeat(auto-fill,minmax(168px,1fr));
+  gap: 7px;
+  padding: 10px 12px;
+  background: none;
+  border: none;
+  border-radius: 0;
+}
+
+/* 右列侧栏：案例与预检两个分块，整体可滚动。 */
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-side"] {
+  grid-row: 3;
+  grid-column: 2;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  border-left: 1px solid var(--line);
+  background: #fff;
+}
+
+.fill-theme.iui-surface--fullscreen :is([data-iui-id="fs-case"], [data-iui-id="fs-check"]) {
+  display: block;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-case-title"] > .iui-text,
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-check-title"] > .iui-text {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-case-title"] {
+  display: block;
+  margin-bottom: 9px;
+  font-weight: 700;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-case-name"] > .iui-text {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.55;
+  color: var(--blue);
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-case-meta"] > .iui-text {
+  display: block;
+  font-size: 11px;
+  color: var(--mut);
+  margin: 6px 0;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-case-view"] > .iui-text {
+  display: block;
+  font-size: 11px;
+  color: var(--blue);
+  margin: 6px 0;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id^="fs-file-"] > .iui-text {
+  display: block;
+  margin-top: 4px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: #f7f9fc;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: #41506b;
+  word-break: break-word;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-extras"] {
+  display: block;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  font-size: 11px;
+  color: var(--mut);
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-extras-text"] > .iui-text {
+  font-size: 11px;
+  color: var(--mut);
+}
+
+/* 预检标题行：文字在前，「重新预检」右浮，不撑高标题行。 */
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-check-head"] {
+  display: block;
+  margin-bottom: 9px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-recheck"] > .iui-button {
+  float: right;
+  padding: 2px 9px;
+  border: 1px solid var(--blue);
+  border-radius: 12px;
+  background: #fff;
+  color: var(--blue);
+  font-size: 10.5px;
+  font-weight: 400;
+  line-height: normal;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-recheck"] > .iui-button:hover {
+  background: var(--blue-soft);
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-checks"] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fill-theme.iui-surface--fullscreen .iui-issue {
+  border-radius: 6px;
+  padding: 6px 9px;
+  line-height: 1.5;
+}
+
+/* 底栏：说明占满剩余宽度，三个按钮靠右。 */
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-footer"] {
+  grid-row: 4;
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: #fff;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-footer"] > .iui-action-bar__note {
+  flex: 1;
+  font-size: 11px;
+  color: var(--mut);
+}
+
+.fill-theme.iui-surface--fullscreen :is([data-iui-id="fs-reset-all"], [data-iui-id="fs-close"], [data-iui-id="fs-submit"]) > .iui-button {
+  padding: 8px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink2);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: normal;
+}
+
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-submit"] > .iui-button {
+  border-color: var(--blue);
+  background: var(--blue);
+  color: #fff;
+  font-weight: 600;
+}
+
+@media (max-width: 1150px) {
+  .fill-theme.iui-surface--fullscreen .iui-surface__panel {
+    grid-template-columns: minmax(0, 1fr) 250px;
+  }
 }

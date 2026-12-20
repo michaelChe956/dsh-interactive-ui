@@ -195,7 +195,7 @@ export function draftView(input: DraftViewInput): View {
     stack(ID.rcCaseFiles, info.files.map((_, index) => ID.rcFile(index))),
     ...info.files.map((file, index) => text(ID.rcFile(index), [COPY.rc.file(file)])),
     button(ID.rcOpen, ACTION.openFullscreen, COPY.rc.openFullscreen(fieldCount)),
-    text(ID.rcCheckTitle, [` ${COPY.rc.preflightTitle(type.name).text}`], { tone: 'strong' }),
+    text(ID.rcCheckTitle, [` ${COPY.rc.preflightTitle(type.name).text}`]),
     issues(ID.rcChecks, input.checks),
     text(ID.rcConclusion, toSegments(COPY.rc.conclusion(input.score, input.verdict))),
     actionBar(ID.rcConfirm, [ID.rcSubmit, ID.rcEdit]),
@@ -316,7 +316,7 @@ export function receiptView(input: ReceiptViewInput): View {
     ...cells.map((cell, index) => stack(ID.rdCell(index), [ID.rdCellLabel(index), ID.rdCellValue(index)])),
     ...cells.flatMap((cell, index) => [
       text(ID.rdCellLabel(index), [cell.label]),
-      text(ID.rdCellValue(index), [cell.value], cell.highlight ? { tone: 'strong' } : {}),
+      text(ID.rdCellValue(index), [cell.value]),
     ]),
     stack(ID.rdBar, [ID.rdBarIn]),
     stack(ID.rdBarIn, []),
