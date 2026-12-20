@@ -8,7 +8,7 @@
  * 未登记、协议固定属性不合法、渲染器自己的属性校验不通过、本人不可写、渲染抛错，都落成安全文本：
  * 不执行、不向外抛。
  */
-import { Component as ReactComponent, type ReactElement, type ReactNode } from 'react';
+import { Component as ReactComponent, createContext, type ReactElement, type ReactNode } from 'react';
 import {
   COMPONENT_TYPES,
   userWritablePaths,
@@ -163,6 +163,12 @@ export function refusedIntent(intent: SurfaceIntent): unknown {
   const refused: EditResult = { ok: false, changed: false, reason: 'read-only' };
   return intent.type === 'edit' || intent.type === 'reset' || intent.type === 'composition-end' ? refused : undefined;
 }
+
+/**
+ * 卡片当前的人工保护路径：宿主保存的与本人待发的修改都算，由外壳每轮渲染发放。
+ * 字段控件据此显示已改标记与还原入口，单项还原、全量还原与远端撤掉保护因此都能即时反映。
+ */
+export const HumanTouchedContext = createContext<readonly string[] | undefined>(undefined);
 
 // ---------- 被拒收的输入 ----------
 

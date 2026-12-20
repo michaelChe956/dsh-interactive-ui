@@ -3,7 +3,7 @@
  *
  * 真实控制器带私有字段，测试替身无法直接实现它，只能经 unknown 断言；断言之后外壳只应读取
  * snapshot、data、revoked、unsaved、inFlight、validationFresh、conflict、canSubmit、composing、
- * composingText，并调用 closeView、subscribe。其余成员按真实接口的签名占位，访问即抛错：外壳只在
+ * composingText、humanTouched，并调用 closeView、subscribe。其余成员按真实接口的签名占位，访问即抛错：外壳只在
  * 渲染器发出对应意图时才调到它们，越过这份清单的访问在用例里立刻暴露。
  * 图鉴经 Vite 别名引入同一份文件；这里只做类型引用，运行时不加载 @iui/core。
  */
@@ -24,6 +24,7 @@ type Used =
   | 'canSubmit'
   | 'composing'
   | 'composingText'
+  | 'humanTouched'
   | 'closeView'
   | 'subscribe'
   | 'dispose';
@@ -43,6 +44,8 @@ export interface FakeFlags {
   /** 正在输入法组合的路径与半段文字；没有组合时为 null。 */
   composing: string | null;
   composingText: string | null;
+  /** 人工保护路径：宿主保存的与本人待发的修改都算。 */
+  protected: readonly string[];
 }
 
 function unused(member: Rest): never {
@@ -67,6 +70,7 @@ export class FakeSurfaceController {
       conflict: null,
       composing: null,
       composingText: null,
+      protected: [],
       ...flags,
     };
   }
@@ -125,6 +129,10 @@ export class FakeSurfaceController {
     return this.flags.composingText;
   }
 
+  get humanTouched(): Real['humanTouched'] {
+    return this.flags.protected;
+  }
+
   closeView(): void {
     this.closeViewCalls += 1;
   }
@@ -171,10 +179,6 @@ export class FakeSurfaceController {
 
   get editedCount(): ValueOf<'editedCount'> {
     return unused('editedCount');
-  }
-
-  get humanTouched(): ValueOf<'humanTouched'> {
-    return unused('humanTouched');
   }
 
   edit(...args: Parameters<Real['edit']>): ValueOf<'edit'> {

@@ -98,7 +98,7 @@ interface SimpleFieldProps {
 
 /** 简单输入的外框：本人可写时给出控件，否则按只读展示。 */
 function SimpleField({ props, ctx, className, address, grouped, readonlyText, control }: SimpleFieldProps): ReactElement {
-  const field = useFieldBridge(ctx.surfaceId, address.path, ctx.emit, ctx.announce);
+  const field = useFieldBridge(ctx.surfaceId, address.path, ctx.emit, ctx.announce, fieldValue(address));
   const id = `${ctx.idPrefix}-input`;
   const label = labelOf(props);
   const status = readStatus(props.status);

@@ -19,6 +19,7 @@ import {
 import type { ActionClient, SurfaceController } from '@iui/core';
 import type { Component, SurfaceSnapshot, SurfaceStatus, View, ViewMode } from '@iui/protocol';
 import {
+  HumanTouchedContext,
   Unknown,
   createSlicer,
   declarationOf,
@@ -542,6 +543,8 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
   const slicer = useMemo(() => createSlicer(snapshot.view, data), [snapshot.view, data]);
   const composingPath = controller.composing;
   const canSubmit = controller.canSubmit;
+  // 人工保护路径每轮读取一次：字段控件据此显示已改标记与还原入口。
+  const humanTouched = controller.humanTouched;
   const composition: Composition =
     composingPath === null ? null : Object.freeze({ path: composingPath, text: controller.composingText ?? '' });
   const card = useMemo<CardScalars>(
@@ -559,7 +562,7 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
   // 已撤权或状态非 open：只留安全摘要，不渲染组件树，也就没有任何可编辑控件。
   const readonly = flags.revoked || flags.status !== 'open';
   const frame: Frame = { mode, theme: resolved, idPrefix: `iui-${idToken(instanceId)}`, surfaceId, announce, card, composition, slicer, senders, epochs };
-  const body = (
+  const content = (
     <ActionOutletContext.Provider value={actionOutlet.hub}>
       <>
         <div className="iui-surface__body">
@@ -581,6 +584,7 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
       </>
     </ActionOutletContext.Provider>
   );
+  const body = <HumanTouchedContext.Provider value={humanTouched}>{content}</HumanTouchedContext.Provider>;
 
   if (fullscreen) {
     return (

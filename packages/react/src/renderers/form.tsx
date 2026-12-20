@@ -514,8 +514,8 @@ function fieldHint(description: string | undefined, meta: FieldMeta | undefined)
 function FieldShell({ control: field, grouped, readonlyText, children }: FieldShellProps): ReactElement | null {
   const form = useForm();
   const abs = toAbsolute(form.bind, field.path);
-  const state = useFieldBridge(form.surfaceId, abs, (intent) => form.emit(intent, field.handleChange), form.announce);
   const address = form.addresses.get(abs);
+  const state = useFieldBridge(form.surfaceId, abs, (intent) => form.emit(intent, field.handleChange), form.announce, address === undefined ? undefined : fieldValue(address));
   const options = optionsOf(field.uischema);
   if (field.visible === false || options['hidden'] === true || address === undefined) {
     return null;

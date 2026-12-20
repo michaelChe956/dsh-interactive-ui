@@ -9,7 +9,8 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { COMPONENT_TYPES, type Component, type FieldMeta, type SurfaceSnapshot } from '@iui/protocol';
+import { COMPONENT_TYPES, type Component, type FieldMeta, type HostPort, type SurfaceSnapshot } from '@iui/protocol';
+import { SurfaceController } from '@iui/core';
 import { SurfaceView, hasRenderer } from '../src/index.js';
 import { forgetRefusedInputs, refusedCount } from '../src/catalog.js';
 import { FakeSurfaceController, asController, type FakeFlags } from './fake-controller.js';
@@ -94,12 +95,13 @@ const readPointer = (data: Record<string, unknown>, pointer: string): unknown =>
 /** 让假控制器像真实控制器一样受理编辑与还原：改快照里的数据并通知订阅者。 */
 function editable(fake: FakeSurfaceController): void {
   const initial = JSON.parse(JSON.stringify(fake.snapshot.data)) as Record<string, unknown>;
+  // 与真实控制器同一口径：受理的编辑进入人工保护，受理的还原移出保护。
   vi.spyOn(fake, 'edit').mockImplementation((path, value) => {
-    fake.update({ snapshot: { ...fake.snapshot, data: setPointer(fake.data, path, value) }, unsaved: true });
+    fake.update({ snapshot: { ...fake.snapshot, data: setPointer(fake.data, path, value) }, unsaved: true, protected: [...new Set([...fake.humanTouched, path])] });
     return { ok: true, changed: true };
   });
   vi.spyOn(fake, 'reset').mockImplementation((path) => {
-    fake.update({ snapshot: { ...fake.snapshot, data: setPointer(fake.data, path, readPointer(initial, path)) }, unsaved: true });
+    fake.update({ snapshot: { ...fake.snapshot, data: setPointer(fake.data, path, readPointer(initial, path)) }, unsaved: true, protected: fake.humanTouched.filter((item) => item !== path) });
     return { ok: true, changed: true };
   });
   vi.spyOn(fake, 'beginComposition').mockImplementation(() => undefined);
@@ -1344,5 +1346,191 @@ describe('Receipt', () => {
     expect(onLocalIntent).toHaveBeenCalledWith('go', undefined);
     cleanup();
     expect(unknownText(mount([{ id: 'r', type: 'Receipt', status: 'done' } as Component]).container)).toBe('无法显示的内容');
+  });
+});
+
+// ---------- 已改标记跟随控制器 ----------
+
+describe('已改标记', () => {
+  const nameField = (): HTMLElement => document.querySelector('[data-iui-path="/name"]') as HTMLElement;
+  const marked = (): boolean => nameField().classList.contains('is-edited');
+  const resetEntry = (): HTMLElement | null => screen.queryByRole('button', { name: '还原姓名' });
+  /** 简单文本输入：输入即提交。 */
+  const typeName = (value: string): void => {
+    fireEvent.input(screen.getByLabelText('姓名'), { target: { value } });
+  };
+  const mountName = (): FakeSurfaceController => {
+    const fake = new FakeSurfaceController(snapshot([input('name', '姓名')], { name: '张三' }));
+    editable(fake);
+    render(<SurfaceView controller={asController(fake)} mode="inline" />);
+    return fake;
+  };
+
+  it('外壳发起全量还原后不再显示已改与还原入口；再次编辑重新标记', () => {
+    const fake = mountName();
+    typeName('李四');
+    expect(marked()).toBe(true);
+    expect(resetEntry()).not.toBeNull();
+
+    // 底栏的全量还原：控制器清空人工保护，值回到初值。
+    act(() => fake.update({ snapshot: { ...fake.snapshot, data: { name: '张三' } }, protected: [], unsaved: false }));
+
+    expect(marked()).toBe(false);
+    expect(resetEntry()).toBeNull();
+    typeName('王五');
+    expect(marked()).toBe(true);
+  });
+
+  it('手工输入回原值时保留标记，全量还原后才清除', () => {
+    const fake = mountName();
+    typeName('李四');
+    // 手工输回原值：保护标志还在，标记保留到明确还原。
+    typeName('张三');
+    expect(fake.humanTouched).toEqual(['/name']);
+    expect(marked()).toBe(true);
+    act(() => fake.update({ protected: [], unsaved: false }));
+    expect(marked()).toBe(false);
+    expect(resetEntry()).toBeNull();
+  });
+
+  it('单项还原后不再显示已改与还原入口；再次编辑重新标记', () => {
+    mountName();
+    typeName('李四');
+    expect(marked()).toBe(true);
+    fireEvent.click(resetEntry() as HTMLElement);
+    expect(marked()).toBe(false);
+    expect(resetEntry()).toBeNull();
+    typeName('王五');
+    expect(marked()).toBe(true);
+  });
+
+  it('远端把值改回初值但保护标志仍在时保留标记，明确还原后才清除', () => {
+    const fake = mountName();
+    typeName('李四');
+    // 远端把值改回初值，宿主仍保留这个字段的人工保护标志。
+    act(() => fake.update({ snapshot: { ...fake.snapshot, data: { name: '张三' } }, protected: ['/name'] }));
+    expect(marked()).toBe(true);
+    expect(resetEntry()).not.toBeNull();
+    fireEvent.click(resetEntry() as HTMLElement);
+    expect(marked()).toBe(false);
+    expect(resetEntry()).toBeNull();
+  });
+
+  it('宿主保存后没有带回保护标志时，字段上还是本人写的值就保留标记；值被换成别的就清除', () => {
+    const fake = mountName();
+    typeName('李四');
+    act(() => fake.update({ protected: [] }));
+    expect(marked()).toBe(true);
+    act(() => fake.update({ snapshot: { ...fake.snapshot, data: { name: '王五' } } }));
+    expect(marked()).toBe(false);
+    expect(resetEntry()).toBeNull();
+  });
+
+  it('真实控制器：全量还原与单项还原即时清除已改，保存后保留，冲突重新应用后不变，舍弃后以远端为准', async () => {
+    const initial: Record<string, unknown> = { name: '张三' };
+    let current: SurfaceSnapshot = { ...snapshot([input('name', '姓名')], initial), protected: [] };
+    /** 像真实宿主一样保存并维护人工保护：set 加入、reset 移除、resetAll 清空。 */
+    const port: HostPort = {
+      load: async () => current,
+      save: async (_id, mutation) => {
+        let data: Record<string, unknown> = { ...current.data };
+        const protectedPaths = new Set(current.protected ?? []);
+        for (const change of mutation.changes) {
+          if (change.op === 'resetAll') {
+            data = { ...initial };
+            protectedPaths.clear();
+          } else if (change.op === 'reset') {
+            data[change.path.slice(1)] = initial[change.path.slice(1)];
+            protectedPaths.delete(change.path);
+          } else {
+            data[change.path.slice(1)] = change.value;
+            protectedPaths.add(change.path);
+          }
+        }
+        current = { ...current, revision: current.revision + 1, data, protected: [...protectedPaths] };
+        return current;
+      },
+      dispatch: async () => {
+        throw new Error('用例不派发动作');
+      },
+      getOperation: async () => {
+        throw new Error('用例不查询操作');
+      },
+      subscribe: () => () => {},
+      pickFile: async () => [],
+      openFile: async () => {},
+    };
+    // 不自动保存：由用例显式排空。
+    const controller = new SurfaceController(port, current, { initialData: current.data, schedule: () => () => {} });
+    render(<SurfaceView controller={controller} mode="inline" />);
+
+    typeName('李四');
+    expect(marked()).toBe(true);
+    expect(controller.humanTouched).toEqual(['/name']);
+    await act(async () => {
+      expect(await controller.flush()).toMatchObject({ ok: true });
+    });
+    // 保存后宿主带回保护标志：标记保留。
+    expect(marked()).toBe(true);
+    // 手工输回原值并保存：保护标志还在，标记保留到明确还原。
+    typeName('张三');
+    await act(async () => {
+      await controller.flush();
+    });
+    expect(controller.snapshot.data['name']).toBe('张三');
+    expect(controller.snapshot.protected).toEqual(['/name']);
+    expect(marked()).toBe(true);
+
+    await act(async () => {
+      expect(await controller.confirmResetAll(controller.requestResetAll())).toMatchObject({ ok: true });
+    });
+    expect(controller.data['name']).toBe('张三');
+    expect(controller.humanTouched).toEqual([]);
+    expect(marked()).toBe(false);
+    expect(resetEntry()).toBeNull();
+
+    typeName('王五');
+    expect(marked()).toBe(true);
+    await act(async () => {
+      await controller.flush();
+    });
+    fireEvent.click(resetEntry() as HTMLElement);
+    expect(marked()).toBe(false);
+    await act(async () => {
+      await controller.flush();
+    });
+    expect(controller.snapshot.protected).toEqual([]);
+    expect(marked()).toBe(false);
+
+    // 未保存的修改遇到远端更新：进入冲突，标记保留；重新应用后并入新版本，标记不变。
+    typeName('赵六');
+    const stale: SurfaceSnapshot = { ...controller.snapshot, revision: controller.snapshot.revision + 1, data: { name: '张三', city: '北京' } };
+    act(() => {
+      controller.applyRemote(stale);
+    });
+    current = stale;
+    expect(controller.conflict).not.toBeNull();
+    expect(marked()).toBe(true);
+    await act(async () => {
+      expect(await controller.resolveConflict('reapply')).toMatchObject({ ok: true });
+    });
+    expect(controller.conflict).toBeNull();
+    expect(controller.snapshot.data['name']).toBe('赵六');
+    expect(controller.snapshot.protected).toEqual(['/name']);
+    expect(marked()).toBe(true);
+
+    // 舍弃本地修改：保护标志以远端为准。
+    typeName('钱七');
+    const fresh: SurfaceSnapshot = { ...controller.snapshot, revision: controller.snapshot.revision + 1, data: { name: '张三', city: '北京' }, protected: [] };
+    act(() => {
+      controller.applyRemote(fresh);
+    });
+    current = fresh;
+    expect(marked()).toBe(true);
+    await act(async () => {
+      expect(await controller.resolveConflict('discard')).toEqual({ ok: true });
+    });
+    expect(controller.snapshot.data['name']).toBe('张三');
+    expect(marked()).toBe(false);
   });
 });

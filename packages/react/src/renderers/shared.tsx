@@ -4,11 +4,13 @@
  * 控件只认两样东西：获准切片里的当前值，和交到控件手上的 emit。改动一律发编辑或还原意图，由外壳复核后
  * 交给控制器；渲染器不另判格式，值合不合法由协议决定。被拒时播报控制器透传的说明：文字控件把原文留在
  * 控件里并按卡暂存（不裁剪、不回滚，标未保存，用户改对或还原后清除），其余控件撤回输入。
- * 本人修改标记只记录本控件自己发出的改动，直到本人还原：控件读不到控制器的初值与人工保护清单。
+ * 已改标记跟随控制器的权威状态：外壳发放人工保护路径，单项还原、全量还原与远端撤掉保护都即时反映；
+ * 宿主保存后没有带回保护标志时，只要字段上还是本人写的值就保留。
  */
-import { useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
-import type { Component, FieldMeta } from '@iui/protocol';
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
+import { canonicalize, type Component, type FieldMeta } from '@iui/protocol';
 import {
+  HumanTouchedContext,
   isPlainObject,
   refusedInput,
   setRefusedInput,
@@ -209,8 +211,12 @@ export interface FieldBridge {
   readonly path: string;
   readonly emit: Emit;
   announce(message: string): void;
-  /** 本控件自己改过这个地址：显示已修改标记与还原入口，直到本人还原。 */
+  /**
+   * 本人改过这个地址：显示已修改标记与还原入口。以控制器的保护标志为准；宿主保存后没有带回保护标志时，
+   * 只要字段上还是本人写的值就保留，被还原、被舍弃或被远端替换后清除。
+   */
   readonly edited: boolean;
+  /** true：本人刚写入的值被受理；false：本人已还原。 */
   setEdited(edited: boolean): void;
   /** 最近一次被拒绝、但文字没有留在控件里的意图说明；没有时为 null。 */
   readonly transient: string | null;
@@ -220,8 +226,44 @@ export interface FieldBridge {
   setRefused(input: RefusedInput | undefined): void;
 }
 
-export function useFieldBridge(surfaceId: string, path: string, emit: Emit, announce: (message: string) => void): FieldBridge {
-  const [edited, setEdited] = useState(false);
+/** 本人动手之前字段上的值，与本人最近一次写入并被受理的值。 */
+interface Written {
+  readonly before: unknown;
+  /** 刚受理时为 FRESH：等渲染看到新值，把字段上现在的值记为本人写的值。 */
+  readonly value: unknown;
+}
+
+const FRESH = Symbol('fresh');
+
+/** 两个数据值是否相同：同一引用或标量相等；数组与对象按规范化 JSON 比较。 */
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  return canonicalize(left) === canonicalize(right);
+}
+
+/**
+ * 一个字段控件的桥：地址、意图出口与本人修改状态。value 是字段上现在的值，用来核对本人写的值是否还在。
+ */
+export function useFieldBridge(surfaceId: string, path: string, emit: Emit, announce: (message: string) => void, value: DeepReadonly): FieldBridge {
+  const touched = useContext(HumanTouchedContext);
+  const [written, setWritten] = useState<Written | null>(null);
+  // 字段上还是本人写的值、且没有回到动手之前时保留标记：宿主保存后没有带回保护标志也成立；
+  // 值回到动手前、被还原、被舍弃或被远端替换后清除。刚受理的写入等渲染看到新值再记下。
+  const own =
+    written !== null &&
+    !sameValue(value, written.before) &&
+    (written.value === FRESH || sameValue(value, written.value));
+  useEffect(() => {
+    if (written === null) return;
+    if (written.value === FRESH) {
+      if (own) setWritten({ before: written.before, value });
+    } else if (!own) {
+      setWritten(null);
+    }
+  });
+  const setEdited = (edited: boolean): void =>
+    setWritten((current) => (edited ? { before: current === null ? value : current.before, value: FRESH } : null));
   const [transient, setTransient] = useState<string | null>(null);
   // 重新挂载（例如内嵌切到全屏）时接上这张卡这个地址上被拒的原文。
   const [refused, setRefusedState] = useState<RefusedInput | undefined>(() => refusedInput(surfaceId, path));
@@ -229,7 +271,7 @@ export function useFieldBridge(surfaceId: string, path: string, emit: Emit, anno
     setRefusedInput(surfaceId, path, input);
     setRefusedState(input);
   };
-  return { surfaceId, path, emit, announce, edited, setEdited, transient, setTransient, refused, setRefused };
+  return { surfaceId, path, emit, announce, edited: own || (touched?.includes(path) ?? false), setEdited, transient, setTransient, refused, setRefused };
 }
 
 /** 被拒绝的写意图的说明文字；通过时为 null。 */
@@ -245,7 +287,7 @@ export function refusal(result: unknown): string | null {
 }
 
 /**
- * 处理一次写意图的结果。通过：记为本人修改并清掉被拒记录。
+ * 处理一次写意图的结果。通过：记为本人修改并清掉被拒记录；已改标记随后由控制器的保护标志与字段上的值决定。
  * 被拒：播报控制器透传的说明。text 是文字控件交出去的原文——给了就把它留在控件里并按卡暂存
  * （标未保存，不裁剪、不回滚），由用户改对或还原后清除；只读拒绝或没有原文可留时调用 revert 撤回。
  */
