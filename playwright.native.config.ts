@@ -2,6 +2,7 @@
  * 原生 DSH Web 端到端的独立配置：端口固定 5180，不动根配置的 5179。
  * 宿主的拉起与关停在 packages/dsh-plugin/e2e 的夹具里；这里只负责指向它们。
  */
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { defineConfig } from '@playwright/test';
 
@@ -12,8 +13,8 @@ export default defineConfig({
   testMatch: /native.*\.spec\.ts/,
   workers: 1,
   timeout: 60_000,
-  // 产物单独放：并行的其他 Playwright 运行共用仓库根的 test-results，会互相覆盖临时 trace 文件
-  outputDir: 'test-results/native',
+  // 产物放在仓库之外：根配置的 Playwright 一启动就会清空整个 test-results/，并行的其他运行会删掉这里的临时 trace 文件
+  outputDir: resolve(tmpdir(), 'iui-native-artifacts'),
   // 总预算要覆盖全局 setup 里的打包、安装与启动
   globalTimeout: 480_000,
   reporter: [['list']],

@@ -5,7 +5,13 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
-import { NATIVE_HOST_STATE_FILE, NATIVE_PORT, restartMockServer, type HostState } from '../packages/dsh-plugin/e2e/native-host.ts';
+import {
+  NATIVE_HOST_STATE_FILE,
+  NATIVE_PORT,
+  restartMockServer,
+  restartWebHost,
+  type HostState,
+} from '../packages/dsh-plugin/e2e/native-host.ts';
 
 test.use({ baseURL: `http://127.0.0.1:${NATIVE_PORT}` });
 
@@ -150,5 +156,30 @@ test.describe('原生 DSH Web', () => {
     // 模型边界上也能看到：后续请求里带着这条普通用户消息，且只投递了一次
     const delivered = readFileSync(state.mockLog, 'utf8').split('\n').filter((line) => line.startsWith('MOCK_MESSAGES') && line.includes('继续请求'));
     expect(delivered).toHaveLength(1);
+  });
+
+  test('重启真实 DSH Web 进程后，同一会话的卡片从原 profile 存储恢复并保留已保存的值', async ({ page }) => {
+    let state = host();
+    state = await restartMockServer(state, { sequence: ['tool_call_success', 'success'] });
+    await openWorkspace(page, state.url);
+    await sendPrompt(page, '请创建一张报销周期选择卡，提供近七天和近三十天两个选项。');
+    const card = page.locator('[data-iui-anchor]');
+    await expect(card.getByRole('radio', { name: '近七天' })).toBeVisible({ timeout: 45_000 });
+    const surfaceId = (await card.getAttribute('data-iui-surface')) ?? '';
+    await card.getByRole('radio', { name: '近三十天' }).check();
+    await expect(card.getByText('修改已保存')).toBeVisible({ timeout: 20_000 });
+
+    // 只重启 Web 进程：DSH_HOME、SQLite 库与假模型都保持不变
+    state = await restartWebHost(state);
+    await page.goto(state.url);
+    const notice = page.getByRole('button', { name: 'Continue' });
+    if (await notice.count()) await notice.click();
+    // 新进程不会自动回到旧会话：从会话列表重新打开它
+    await page.getByRole('tree', { name: 'Sessions' }).locator('[role=treeitem]', { hasNotText: 'workspace' }).first().click();
+    // 外壳自己的根节点也带 data-iui-surface：这里定位会话正文里的卡片包裹节点
+    const restored = page.locator(`[data-iui-anchor][data-iui-surface="${surfaceId}"]`);
+    await expect(restored).toHaveCount(1, { timeout: 30_000 });
+    await expect(restored.getByRole('radio', { name: '近三十天' })).toBeChecked();
+    await expect(restored.getByRole('radio', { name: '近七天' })).not.toBeChecked();
   });
 });

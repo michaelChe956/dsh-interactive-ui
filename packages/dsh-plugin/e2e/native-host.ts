@@ -95,6 +95,24 @@ export async function bootHost(): Promise<HostState> {
   }
 
   const log = join(home, 'web.log');
+  let web: WebProcess;
+  try {
+    web = await startWeb(home, mockBaseURL, log);
+  } catch (error) {
+    await stopHost({ pid: 0, mockPid: mock.pid ?? 0, home, url: '', log, mockBaseURL, mockLog });
+    throw error;
+  }
+  return { pid: web.pid, mockPid: mock.pid ?? 0, home, url: web.url, log, mockBaseURL, mockLog };
+}
+
+interface WebProcess {
+  readonly pid: number;
+  readonly url: string;
+  readonly output: string;
+}
+
+/** 启动真实 DSH Web 进程并等到登录 URL 与插件激活记录出现；日志写到给定文件，前面带上已有的内容。 */
+async function startWeb(home: string, mockBaseURL: string, log: string, logPrefix = ''): Promise<WebProcess> {
   const child: ChildProcess = spawn(
     dshBin,
     ['web', '--port', String(NATIVE_PORT), '--host', HOST, '--no-open'],
@@ -110,14 +128,14 @@ export async function bootHost(): Promise<HostState> {
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
+  const pid = child.pid ?? 0;
   let output = '';
   const collect = (chunk: Buffer | string): void => {
     output += String(chunk);
-    writeFileSync(log, output);
+    writeFileSync(log, `${logPrefix}${output}`);
   };
   child.stdout?.on('data', collect);
   child.stderr?.on('data', collect);
-  const pid = child.pid ?? 0;
   const pattern = new RegExp(`http://${HOST.replace(/\./g, '\\.')}:${NATIVE_PORT}/\\?token=[A-Za-z0-9_-]+`);
   const deadline = Date.now() + BOOT_TIMEOUT_MS;
   let url = '';
@@ -126,13 +144,24 @@ export async function bootHost(): Promise<HostState> {
     if (url === '') await delay(250);
   }
   if (url === '') {
-    await stopHost({ pid, mockPid: mock.pid ?? 0, home, url: '', log, mockBaseURL, mockLog });
+    await stopProcessGroup(pid);
     const redacted = output.replace(/token=[A-Za-z0-9_-]+/g, 'token=<redacted>');
     throw new Error(`DSH Web 没有在 ${BOOT_TIMEOUT_MS / 1000} 秒内启动。启动日志：${redacted.slice(-2000)}`);
   }
   const ready = Date.now() + 15_000;
   while (Date.now() < ready && !output.includes('"event":"native_started"')) await delay(200);
-  return { pid, mockPid: mock.pid ?? 0, home, url, log, mockBaseURL, mockLog };
+  return { pid, url, output };
+}
+
+/** 只重启真实 DSH Web 进程：保留同一个 DSH_HOME、SQLite 库与假模型进程，用于验证重启后恢复。 */
+export async function restartWebHost(state: HostState): Promise<HostState> {
+  await stopProcessGroup(state.pid);
+  // 日志分段追加：之前的激活记录仍可读
+  const previous = readFileSync(state.log, 'utf8');
+  const web = await startWeb(state.home, state.mockBaseURL, state.log, `${previous}\n--- restart ---\n`);
+  const updated = { ...state, pid: web.pid, url: web.url };
+  writeFileSync(NATIVE_HOST_STATE_FILE, JSON.stringify(updated));
+  return updated;
 }
 
 /** 为一个独立浏览器验收场景重置 mock FIFO；仍使用同一真实 DSH Web 与端口。 */
