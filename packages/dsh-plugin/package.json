@@ -1,0 +1,19 @@
+{
+  "name": "@iui/dsh-plugin",
+  "version": "0.1.0",
+  "description": "DSH 插件入口：Studio 受管进程通道客户端与根调用工具",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.test.json"
+  },
+  "dependencies": {
+    "@iui/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
