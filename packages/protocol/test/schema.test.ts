@@ -6068,6 +6068,46 @@ describe('三种格式的值校验', () => {
     expect(abc.path).toBe('/form/amount');
     const nested = expectCode(issueFormats(registry, { rows: [{ amount: '1.' }] }), 'INVALID_FIELD');
     expect(nested.path).toBe('/form/rows/0/amount');
+    // 直接绑定到格式字段的表单在初值里缺失该路径：缺失等同于未填，不因格式被拒。
+    const leafTemplate: TemplateDefinition = {
+      ...formatsTemplate(),
+      id: 'leaf',
+      components: [
+        { id: 'root', type: 'Stack', children: ['form', 'total', 'commit'] },
+        { id: 'form', type: 'Form', bind: '/form' },
+        { id: 'total', type: 'Form', bind: '/form/amount', schema: { type: 'string', format: 'decimal' } },
+        { id: 'commit', type: 'Button', actionId: 'commit' },
+      ],
+    };
+    expect(registry.register(leafTemplate).ok).toBe(true);
+    const missing = issueSourceRef(registry, {
+      scope: SCOPE,
+      template: 'leaf@1',
+      sourceVersion: 'v1',
+      schema: FORMAT_SCHEMA,
+      uiSchema: {},
+      initial: {},
+      fieldMeta: [],
+      issues: [],
+      actions: [{ id: 'commit', kind: 'tool' }],
+      actionDescriptors: formatsTemplate().actions,
+      now: new Date('2026-12-20T08:00:00.000Z'),
+    });
+    expect(missing.ok, JSON.stringify(missing)).toBe(true);
+    const invalidLeaf = issueSourceRef(registry, {
+      scope: SCOPE,
+      template: 'leaf@1',
+      sourceVersion: 'v1',
+      schema: FORMAT_SCHEMA,
+      uiSchema: {},
+      initial: { form: { amount: 'abc' } },
+      fieldMeta: [],
+      issues: [],
+      actions: [{ id: 'commit', kind: 'tool' }],
+      actionDescriptors: formatsTemplate().actions,
+      now: new Date('2026-12-20T08:00:00.000Z'),
+    });
+    expect(expectCode(invalidLeaf, 'INVALID_FIELD').path).toBe('/form/amount');
     const issued = expectOk(issueFormats(registry, { amount: '0', day: '2026-12-20', at: '2026-12-20T09:30:00Z' }));
     const source = expectOk(
       resolveSource(registry, { scope: SCOPE, now: new Date('2026-12-20T08:05:00.000Z') }, issued.ref),
