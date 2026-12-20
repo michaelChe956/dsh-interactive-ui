@@ -111,4 +111,19 @@ test.describe('原生 DSH Web', () => {
     await expect(cards.getByRole('radio', { name: '近七天' })).toBeChecked();
     await expect(cards.getByRole('radio', { name: '近三十天' })).not.toBeChecked();
   });
+
+  test('完成轮次自动折叠工具过程，独立卡片仍在正文中可见', async ({ page }) => {
+    let state = host();
+    state = await restartMockServer(state, { sequence: ['tool_call_success', 'success'] });
+    await openWorkspace(page, state.url);
+    await sendPrompt(page, '请创建一张报销周期选择卡，提供近七天和近三十天两个选项。');
+    const card = page.locator('[data-iui-anchor]');
+    await expect(card.getByRole('radio', { name: '近七天' })).toBeVisible({ timeout: 45_000 });
+    await expect(page.getByText('Completed', { exact: true })).toBeVisible();
+    // DSH 默认 Standard mode 在已完成轮次里自动折叠 process；自定义节点位于 turn 级，不随 process 收起。
+    const processToggle = page.locator('button[data-process-activity]').last();
+    await expect(processToggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(processToggle).toBeHidden();
+    await expect(card.getByRole('radiogroup')).toBeVisible();
+  });
 });
