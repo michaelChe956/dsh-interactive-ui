@@ -490,7 +490,12 @@ export function createStudioSurfaceClient(
       changes: readChanges(mutation),
     };
     const data = await request('PATCH', surfaceUrl(surfaceId), body, mutation.mutationId);
-    return readSnapshot(data);
+    try {
+      return readSnapshot(data);
+    } catch {
+      // 宿主只返回获准字段与新版本时按契约取完整快照再返回，避免适配层缓存整张卡片。
+      return getSurface(surfaceId);
+    }
   }
 
   async function prepare(surfaceId: string, intent: DispatchIntent): Promise<Confirmation> {

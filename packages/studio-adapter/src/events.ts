@@ -29,6 +29,8 @@ export interface StudioEventAdapter {
   replayHistory(events: readonly StudioHistoryEvent[]): void;
   /** 已见到的卡片版本；未见时为 undefined。 */
   revisionOf(surfaceId: string): number | undefined;
+  /** 撤权或到期：卡片转只读，后续事件不再投递。 */
+  terminate(surfaceId: string): void;
 }
 
 /** 事件适配器构造选项。 */
@@ -255,5 +257,14 @@ export function createStudioEventAdapter(
     return state === undefined ? undefined : state.revision;
   }
 
-  return { onFrame, subscribe, subscribeAll, replayHistory, revisionOf };
+  function terminate(surfaceId: string): void {
+    const state = surfaces.get(surfaceId);
+    if (state === undefined) {
+      return;
+    }
+    state.closed = true;
+    state.listeners.clear();
+  }
+
+  return { onFrame, subscribe, subscribeAll, replayHistory, revisionOf, terminate };
 }
