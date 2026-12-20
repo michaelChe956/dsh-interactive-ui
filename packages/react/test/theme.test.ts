@@ -13,15 +13,15 @@ import { SRC, at, colorLiterals, sourceFiles } from './sources.js';
 const SECTION7 = {
   '--ink': '#1f2430',
   '--ink2': '#4a5265',
-  '--mut': '#8a92a6',
+  '--mut': '#676f83',
   '--line': '#e3e6ee',
   '--bg': '#f3f5f9',
   '--card': '#fff',
   '--blue': '#2f5ce6',
   '--blue-soft': '#eaf0ff',
-  '--green': '#0f8a5f',
+  '--green': '#0b744f',
   '--green-soft': '#e6f5ee',
-  '--orange': '#c96a11',
+  '--orange': '#a05208',
   '--orange-soft': '#fdf1e3',
   '--red': '#c23a3a',
   '--red-soft': '#fbebeb',
@@ -29,6 +29,26 @@ const SECTION7 = {
   '--purple-soft': '#f1ecfa',
   '--shadow': '0 1px 3px rgba(30,40,70,.06),0 6px 18px rgba(30,40,70,.05)',
 } as const;
+
+/** 相对亮度：sRGB 分量按 WCAG 定义线性化。 */
+function luminance(hex: string): number {
+  const raw = hex.replace('#', '');
+  const value = raw.length === 3 ? [...raw].map((part) => part + part).join('') : raw;
+  const channels = [0, 2, 4].map((offset) => {
+    const part = parseInt(value.slice(offset, offset + 2), 16) / 255;
+    return part <= 0.03928 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+  });
+  const [r, g, b] = channels as [number, number, number];
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** 对比度：亮者除以暗者再加两端的 0.05。 */
+function contrast(foreground: string, background: string): number {
+  const a = luminance(foreground);
+  const b = luminance(background);
+  const [high, low] = a > b ? [a, b] : [b, a];
+  return (high + 0.05) / (low + 0.05);
+}
 
 describe('主题端口', () => {
   it('defaultTheme 提供视觉分册 §7 的 17 个颜色变量与字体栈', () => {
@@ -39,6 +59,23 @@ describe('主题端口', () => {
       '--iui-font-mono': 'ui-monospace,Menlo,monospace',
       '--iui-font-size': '14px',
     });
+  });
+
+  it('动作出口的小字与状态徽标都达到 4.5:1', () => {
+    const variables = defaultTheme.variables ?? {};
+    const read = (name: string): string => {
+      const value = variables[name];
+      if (value === undefined) {
+        throw new Error(`缺少主题变量 ${name}`);
+      }
+      return value;
+    };
+    // 状态徽标：成功、部分生效与结果待核对都是 11–13px 的普通文字
+    expect(contrast(read('--green'), read('--green-soft'))).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(read('--orange'), read('--orange-soft'))).toBeGreaterThanOrEqual(4.5);
+    // 倒计时与操作号：次要文字落在卡片底色上
+    expect(contrast(read('--mut'), read('--bg'))).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(read('--mut'), read('--card'))).toBeGreaterThanOrEqual(4.5);
   });
 
   it('源码里除 defaultTheme 定义与 theme.css 变量声明的值以外没有颜色字面量', () => {

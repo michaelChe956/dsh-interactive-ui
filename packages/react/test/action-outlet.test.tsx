@@ -151,6 +151,37 @@ describe('ActionOutlet', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  it('停写与待办的失败是终止类：显示宿主消息且不给重试', async () => {
+    const fake = new FakeSurfaceController(snapshot());
+    const harness = fakeClient();
+    harness.execute.mockResolvedValueOnce({
+      ok: false as const,
+      error: { code: 'SURFACE_READONLY', message: '交互卡片当前已停写，仅可查看' },
+    });
+    render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    fireEvent.click(screen.getByRole('button', { name: '发送摘要' }));
+    await waitFor(() => expect(harness.prepare).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: '确认并执行' }));
+    await waitFor(() => expect(harness.execute).toHaveBeenCalledTimes(1));
+
+    await waitFor(() => expect(screen.getByText(/交互卡片当前已停写/)).toBeTruthy());
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+  });
+
+  it('预检遇到待办操作：按只读归类并显示宿主消息', async () => {
+    const fake = new FakeSurfaceController(snapshot());
+    const harness = fakeClient();
+    harness.prepare.mockResolvedValueOnce({
+      ok: false as const,
+      error: { code: 'OPERATION_PENDING', message: '同一卡片已有待办操作' },
+    });
+    render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    fireEvent.click(screen.getByRole('button', { name: '发送摘要' }));
+
+    await waitFor(() => expect(screen.getByText(/同一卡片已有待办操作/)).toBeTruthy());
+    expect(screen.queryByText('宿主未接入动作出口')).toBeNull();
+  });
+
   it('确认过期重新 prepare，保持同一操作号，新的确认才可执行', async () => {
     const fake = new FakeSurfaceController(snapshot());
     const first = confirmation({ confirmationExpiresAt: '2020-01-01T00:00:00.000Z' });
@@ -165,6 +196,37 @@ describe('ActionOutlet', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认并执行' }));
     await waitFor(() => expect(harness.execute).toHaveBeenCalledTimes(1));
     expect(harness.execute.mock.calls[0]?.[2]).toMatchObject({ operationId: 'op_0123456789abcdef01234567' });
+  });
+
+  it('确认面板的倒计时按秒下降，到期后切换为重新准备', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+      const fake = new FakeSurfaceController(snapshot());
+      const harness = fakeClient({
+        prepare: confirmation({ confirmationExpiresAt: '2030-01-01T00:01:00.000Z' }),
+      });
+      render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '发送摘要' }));
+      });
+      expect(harness.prepare).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('timer').textContent).toBe('确认剩余 60 秒');
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(screen.getByRole('timer').textContent).toBe('确认剩余 50 秒');
+
+      await act(async () => {
+        vi.advanceTimersByTime(50_000);
+      });
+      expect(screen.getByRole('timer').textContent).toBe('确认已过期');
+      expect(screen.getByRole('button', { name: '重新准备' })).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('pending 回执查询时复用同一操作号且不重复 execute', async () => {

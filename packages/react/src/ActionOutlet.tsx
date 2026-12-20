@@ -80,13 +80,22 @@ const STATUS_GLYPH: Record<OperationStatus, string> = {
 const FAILURE_REASONS: Readonly<Record<string, true>> = {
   ACCESS_DENIED: true,
   SURFACE_EXPIRED: true,
+  SURFACE_READONLY: true,
+  OPERATION_PENDING: true,
   REVISION_CONFLICT: true,
   ACTION_UNAVAILABLE: true,
 };
 
 function reasonFromError(error: IUIError): ActionReason {
   if (error.code === 'REVISION_CONFLICT') return 'conflict';
-  if (error.code === 'ACCESS_DENIED' || error.code === 'SURFACE_EXPIRED') return 'read-only';
+  if (
+    error.code === 'ACCESS_DENIED' ||
+    error.code === 'SURFACE_EXPIRED' ||
+    error.code === 'SURFACE_READONLY' ||
+    error.code === 'OPERATION_PENDING'
+  ) {
+    return 'read-only';
+  }
   if (error.code === 'ACTION_UNAVAILABLE' && error.detail === 'composing') return 'composing';
   if (error.code === 'ACTION_UNAVAILABLE') return 'not-executable';
   if (error.code === 'HOST_UNAVAILABLE' || error.code === 'TIMEOUT' || error.code === 'OUTCOME_UNKNOWN') return 'host-unavailable';
@@ -362,9 +371,10 @@ export function useActionOutlet(controller: SurfaceController, actionClient?: Ac
   return { hub, records };
 }
 
+/** 失败原因优先用宿主给的消息：逻辑码只决定归类，文案由宿主决定。 */
 function reasonText(state: ActionState): string {
-  if (state.reason !== undefined) return REASONS[state.reason];
-  return state.message ?? '';
+  if (state.message !== undefined && state.message !== '') return state.message;
+  return state.reason !== undefined ? REASONS[state.reason] : '';
 }
 
 function IssueList({ title, issues }: { title: string; issues: readonly Confirmation['issues'][number][] }): ReactElement | null {
@@ -383,8 +393,33 @@ function IssueList({ title, issues }: { title: string; issues: readonly Confirma
   );
 }
 
+/** 倒计时刷新节奏：每秒一次。 */
+const COUNTDOWN_INTERVAL_MS = 1000;
+
+/** 是否存在带截止时间的确认面板。 */
+function hasCountdown(records: Readonly<Record<string, ActionRecord>>): boolean {
+  return Object.values(records).some(
+    (record) =>
+      record.phase === 'awaiting-confirmation' &&
+      record.confirmation !== undefined &&
+      record.confirmation.confirmationExpiresAt !== null,
+  );
+}
+
 /** 固定动作出口 UI：确认面板和回执只展示安全字段，不展示宿主回执的任意内容。 */
 export function ActionOutletView({ records, hub, controller }: { records: Readonly<Record<string, ActionRecord>>; hub: ActionHub; controller: SurfaceController }): ReactElement | null {
+  const [, setTick] = useState(0);
+  const countdown = useMemo(() => hasCountdown(records), [records]);
+  useEffect(() => {
+    if (!countdown) {
+      return undefined;
+    }
+    // 只在有截止时间的确认面板存在时刷新倒计时；面板收起或组件卸载时释放定时器。
+    const handle = setInterval(() => setTick((tick) => tick + 1), COUNTDOWN_INTERVAL_MS);
+    return () => {
+      clearInterval(handle);
+    };
+  }, [countdown]);
   const persisted = Object.entries(records)
     .map(([actionId, record]) => [actionId, settledRecord(controller, record)] as const)
     .filter(([, record]) => record.phase !== 'idle');
