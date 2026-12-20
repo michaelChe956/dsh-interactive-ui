@@ -327,6 +327,44 @@ describe('草稿控制器', () => {
     expect((cloned.value as number[])).toHaveLength(20_000);
   });
 
+  it('N11-不可信值：普通 ASCII 字符串与短键宽对象按实际字节接受', () => {
+    const text = 'a'.repeat(750_000);
+    const record: Record<string, number> = {};
+    for (let index = 0; index < 70_000; index += 1) {
+      record[`a${String(index).padStart(5, '0')}`] = 0;
+    }
+
+    expect(checkRepresentable(text, '/note').ok).toBe(true);
+    expect(checkRepresentable(record, '/form/meta').ok).toBe(true);
+  });
+
+  it('N11-不可信值：NUL 字符按六字节转义，恰好达到预算仍可表示', () => {
+    const exact = '\0'.repeat(349_525);
+    expect(checkRepresentable(exact, '/note').ok).toBe(true);
+    expect(checkRepresentable(`${exact}a`, '/note')).toMatchObject({
+      ok: false,
+      error: { code: 'LIMIT_EXCEEDED', path: '/note', data: { limit: 'expandedBytes' } },
+    });
+  });
+
+  it.each([
+    { name: '混合字符值', value: 'a/é中😀"\\\b\f\n\r\t\0\u001f\u2028' },
+    { name: '混合字符键', value: { ['a/é中😀"\\\b\f\n\r\t\0\u001f\u2028']: null } },
+    { name: '有限数与零', value: [1e21, 1e-7, -1.23e-31, 0, -0] },
+    { name: '容器和逗号', value: [{}, [], [true, false, null], { a: 0, b: 1 }] },
+  ])('N11-不可信值：$name 的规范字节边界', ({ value }) => {
+    // 只序列化小样本；其余预算由第二项的已知字节填满。
+    const smallBytes = new TextEncoder().encode(canonicalize(value)).length;
+    const remaining = DEFAULT_LIMITS.expandedBytes - smallBytes - 5;
+    const padding = '\0'.repeat(Math.floor(remaining / 6)) + 'a'.repeat(remaining % 6);
+
+    expect(checkRepresentable([value, padding], '/form/meta').ok).toBe(true);
+    expect(checkRepresentable([value, `${padding}a`], '/form/meta')).toMatchObject({
+      ok: false,
+      error: { code: 'LIMIT_EXCEEDED', path: '/form/meta', data: { limit: 'expandedBytes' } },
+    });
+  });
+
   it('N11-不可信值：极深值按深度预算返回 LIMIT_EXCEEDED', () => {
     let deep: Record<string, unknown> = { leaf: true };
     for (let index = 0; index < 600; index += 1) {
@@ -339,6 +377,26 @@ describe('草稿控制器', () => {
     }
     expect(checked.error.code).toBe('LIMIT_EXCEEDED');
     expect(checked.error.data).toMatchObject({ limit: 'valueDepth' });
+  });
+
+  it.each([true, false])('N11-不可信值：共享尾在两个引用处都遵守深度预算（浅分支优先：%s）', (shallowFirst) => {
+    const nested = (tail: unknown, count: number): unknown => {
+      for (let index = 0; index < count; index += 1) {
+        tail = { next: tail };
+      }
+      return tail;
+    };
+    const shared = nested(null, 300);
+    const withPrefix = (count: number) => {
+      const deep = nested(shared, count);
+      return shallowFirst ? { shallow: shared, deep } : { deep, shallow: shared };
+    };
+
+    expect(checkRepresentable(withPrefix(211), '/form/meta').ok).toBe(true);
+    expect(checkRepresentable(withPrefix(212), '/form/meta')).toMatchObject({
+      ok: false,
+      error: { code: 'LIMIT_EXCEEDED', path: '/form/meta', data: { limit: 'valueDepth' } },
+    });
   });
 
   it('N11-不可信值：规范文本超过展开字节预算返回 LIMIT_EXCEEDED', () => {
@@ -386,29 +444,74 @@ describe('草稿控制器', () => {
 
   it('N11-不可信值：只取描述符数据，普通读取陷阱不被执行', () => {
     let reads = 0;
+    let descriptorReads = 0;
     const target = { tag: '甲' };
     const proxy = new Proxy(target, {
-      get(_source, key) {
+      get() {
         reads += 1;
         return '被替换';
       },
       getOwnPropertyDescriptor(source, key) {
+        descriptorReads += 1;
         return Object.getOwnPropertyDescriptor(source, key);
       },
     });
 
     const checked = checkRepresentable(proxy, '/form/meta');
-    expect(checked.ok).toBe(true);
+    if (!checked.ok) {
+      throw new Error('期望可表示');
+    }
+    expect(checked.value === proxy).toBe(true);
+    expect(descriptorReads).toBe(1);
     expect(reads).toBe(0);
 
     const cloned = cloneRepresentable(proxy, '/form/meta');
-    expect(cloned.ok).toBe(true);
     if (!cloned.ok) {
       throw new Error('期望可表示');
     }
-    // 结果只来自描述符数据，不来自普通读取。
+    target.tag = '乙';
+    expect(cloned.value === proxy).toBe(false);
     expect(cloned.value).toEqual({ tag: '甲' });
+    expect(descriptorReads).toBe(2);
     expect(reads).toBe(0);
+  });
+
+  it.each([
+    { name: '纯检查', inspect: checkRepresentable },
+    { name: '克隆', inspect: cloneRepresentable },
+  ])('N11-不可信值：累计超限后停止读取后续描述符（$name）', ({ inspect }) => {
+    const keys: PropertyKey[] = [];
+    let reads = 0;
+    const observed = <T extends object>(source: T): T => new Proxy(source, {
+      get(target, key, receiver) {
+        reads += 1;
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        keys.push(key);
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    // 子树本身未超限，加上根节点已累计的部分即超限。
+    const child = observed({ text: '\0'.repeat(349_520), unread: false });
+    const source = observed({ earlier: 0, child, later: false });
+
+    expect(inspect(source, '/form/meta')).toMatchObject({
+      ok: false,
+      error: { code: 'LIMIT_EXCEEDED', path: '/form/meta', data: { limit: 'expandedBytes' } },
+    });
+    expect(keys).toEqual(['earlier', 'child', 'text']);
+    expect(reads).toBe(0);
+  });
+
+  it('N11-不可信值：共享子树的每次引用都计入精确展开字节', () => {
+    // 数组的括号、逗号、末尾空字符串占 6 字节，两份 {"a":""} 共占 16 字节。
+    const shared = { a: 'a'.repeat((DEFAULT_LIMITS.expandedBytes - 22) / 2) };
+    expect(checkRepresentable([shared, shared, ''], '/form/meta').ok).toBe(true);
+    expect(checkRepresentable([shared, shared, 'a'], '/form/meta')).toMatchObject({
+      ok: false,
+      error: { code: 'LIMIT_EXCEEDED', path: '/form/meta', data: { limit: 'expandedBytes' } },
+    });
   });
 
   it('N11-不可信值：逐层共享的结构在字节上限处早停', () => {
@@ -420,9 +523,9 @@ describe('草稿控制器', () => {
           return Object.getOwnPropertyDescriptor(target, key);
         },
       });
-    const leaf = counted({ a: 1 });
+    const leaf = counted({ a: 'a'.repeat(1024) });
     let node = leaf;
-    for (let index = 0; index < 40; index += 1) {
+    for (let index = 0; index < 12; index += 1) {
       node = counted({ left: node, right: node });
     }
 
@@ -433,8 +536,8 @@ describe('草稿控制器', () => {
     }
     expect(checked.error.code).toBe('LIMIT_EXCEEDED');
     expect(checked.error.data).toMatchObject({ limit: 'expandedBytes' });
-    // 遍历被截断：没有访问到最后一层（完整展开要读 81 次）。
-    expect(reads).toBeLessThan(60);
+    // 超限发生在缓存子树的复用处，尚未读根的右分支。
+    expect(reads).toBeLessThan(25);
   });
 
   it('N11-不可信值：反射钩子抛出不透明对象时返回逻辑错误', () => {

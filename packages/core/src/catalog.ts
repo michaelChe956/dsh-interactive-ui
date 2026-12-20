@@ -78,7 +78,7 @@ export function deepFreeze<T>(value: T): T {
 /**
  * 不可信值的判定结果：不可表示时给出协议错误与目标路径。
  *
- * 错误码固定为 `INVALID_FIELD`，路径是调用方给出的目标地址。
+ * 非法形状报 `INVALID_FIELD`，超预算报 `LIMIT_EXCEEDED`；两者都保留目标地址。
  */
 export type RepresentableValue =
   | { ok: true; value: unknown }
@@ -106,15 +106,22 @@ type JsonContainer = Record<string, unknown> | unknown[];
 
 interface ValueFrame {
   source: object;
-  /** 副本目标；只检查形状时没有副本。 */
   target: JsonContainer | undefined;
-  keys: string[];
+  keys: (string | symbol)[];
+  arrayLength: number | undefined;
   index: number;
-  /** 已累计的子树字节上界。 */
-  bytes: number;
+  first: boolean;
+  startBytes: number;
+  height: number;
 }
 
-/** 只检查形状，不取得原件所有权。 */
+interface CompletedValue {
+  target: JsonContainer | undefined;
+  bytes: number;
+  height: number;
+}
+
+/** 只检查形状与预算，不取得原件所有权。 */
 export function checkRepresentable(value: unknown, path: string): RepresentableValue {
   return inspectValue(value, path, false);
 }
@@ -124,143 +131,171 @@ export function cloneRepresentable(value: unknown, path: string): RepresentableV
   return inspectValue(value, path, true);
 }
 
-/** 标量的规范字节上界：字符串按 UTF-8 上界加引号，数字按十进制长度。 */
-function scalarBytes(value: unknown): number {
-  if (value === null) return 4;
-  if (typeof value === 'boolean') return value ? 4 : 5;
-  if (typeof value === 'number') return String(value).length + 1;
-  return (value as string).length * 3 + 2;
-}
-
-/** 键的规范字节上界：转义后长度加引号与冒号。 */
-function keyBytes(key: string): number {
-  return key.length * 6 + 3;
+function ownDescriptor(source: object, key: string): PropertyDescriptor | undefined {
+  try {
+    return Object.getOwnPropertyDescriptor(source, key);
+  } catch {
+    throw SHAPE_REJECTED;
+  }
 }
 
 /**
  * 单趟遍历：只用自有数据属性的描述符读取值，直接用读到的内容构造副本。
- *
- * 字节预算在遍历中累加，共享引用按展开计入；祖先环与形状不合法一律不可表示。
+ * 每个规范文本标记立即计入总预算，复用子树时使用其缓存的展开字节与相对容器高度。
  */
 function inspectValue(root: unknown, path: string, copy: boolean): RepresentableValue {
-  const owned = copy ? new Map<object, JsonContainer>() : undefined;
-  const completed = new Map<object, number>();
+  const completed = new Map<object, CompletedValue>();
   const ancestors = new Set<object>();
   const stack: ValueFrame[] = [];
+  let bytes = 0;
 
-  const rejectShape = (): RepresentableValue => ({
-    ok: false,
-    error: { code: 'INVALID_FIELD', message: '值不能安全表示为 JSON', path },
-  });
-  const rejectBudget = (limit: string, message: string): RepresentableValue => ({
-    ok: false,
-    error: { code: 'LIMIT_EXCEEDED', message, path, data: { limit } },
-  });
+  const addBytes = (count: number): void => {
+    bytes += count;
+    if (bytes > MAX_VALUE_BYTES) throw BYTES_EXCEEDED;
+  };
+
+  // 与协议的 JSON 字符串转义一致，逐码元验证并计入 UTF-8 字节。
+  const countString = (value: string): void => {
+    addBytes(2);
+    for (let index = 0; index < value.length; index += 1) {
+      const unit = value.charCodeAt(index);
+      if (unit === 0x22 || unit === 0x5c) {
+        addBytes(2);
+      } else if (unit < 0x20) {
+        const shortEscape = unit === 0x08 || unit === 0x09 || unit === 0x0a ||
+          unit === 0x0c || unit === 0x0d;
+        addBytes(shortEscape ? 2 : 6);
+      } else if (unit < 0x80) {
+        addBytes(1);
+      } else if (unit < 0x800) {
+        addBytes(2);
+      } else if (unit < 0xd800 || unit > 0xdfff) {
+        addBytes(3);
+      } else {
+        const next = value.charCodeAt(index + 1);
+        if (unit >= 0xdc00 || !(next >= 0xdc00 && next <= 0xdfff)) throw SHAPE_REJECTED;
+        addBytes(4);
+        index += 1;
+      }
+    }
+  };
+
+  const recordChildHeight = (height: number): void => {
+    const parent = stack[stack.length - 1];
+    if (parent !== undefined) parent.height = Math.max(parent.height, 1 + height);
+  };
+
+  const open = (value: unknown): unknown => {
+    if (value === null) {
+      addBytes(4);
+    } else if (typeof value === 'boolean') {
+      addBytes(value ? 4 : 5);
+    } else if (typeof value === 'number') {
+      if (!Number.isFinite(value)) throw SHAPE_REJECTED;
+      addBytes(value === 0 ? 1 : String(value).length);
+    } else if (typeof value === 'string') {
+      countString(value);
+    } else if (typeof value === 'object') {
+      if (ancestors.has(value)) throw SHAPE_REJECTED;
+      const cached = completed.get(value);
+      if (stack.length + (cached?.height ?? 1) > MAX_VALUE_DEPTH) throw DEPTH_EXCEEDED;
+      if (cached !== undefined) {
+        addBytes(cached.bytes);
+        recordChildHeight(cached.height);
+        return cached.target ?? value;
+      }
+
+      const startBytes = bytes;
+      addBytes(2);
+      let array: boolean;
+      let validPrototype = true;
+      try {
+        array = Array.isArray(value);
+        if (!array) {
+          const prototype: unknown = Object.getPrototypeOf(value);
+          validPrototype = prototype === Object.prototype || prototype === null;
+        }
+      } catch {
+        throw SHAPE_REJECTED;
+      }
+      if (!validPrototype) throw SHAPE_REJECTED;
+
+      let arrayLength: number | undefined;
+      if (array) {
+        const descriptor = ownDescriptor(value, 'length');
+        if (descriptor === undefined || !Object.hasOwn(descriptor, 'value')) throw SHAPE_REJECTED;
+        const length: unknown = descriptor.value;
+        if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) {
+          throw SHAPE_REJECTED;
+        }
+        arrayLength = length;
+      }
+      let keys: (string | symbol)[];
+      try {
+        keys = Reflect.ownKeys(value);
+      } catch {
+        throw SHAPE_REJECTED;
+      }
+      // 数组必有自有 length，其余键须与密集下标一一对应。
+      if (arrayLength !== undefined && keys.length !== arrayLength + 1) throw SHAPE_REJECTED;
+      const target = copy ? (array ? [] : {}) : undefined;
+      ancestors.add(value);
+      stack.push({ source: value, target, keys, arrayLength, index: 0, first: true, startBytes, height: 1 });
+      return target ?? value;
+    } else {
+      throw SHAPE_REJECTED;
+    }
+    return value;
+  };
 
   try {
-    /**
-     * 打开一个节点。
-     *
-     * 标量直接给出字节；容器推入新帧，字节在帧完成时结算。
-     */
-    const open = (value: unknown): { value: unknown; bytes: number; pending: boolean } => {
-      if (value === null) return { value: null, bytes: scalarBytes(null), pending: false };
-      const kind = typeof value;
-      if (kind === 'boolean') {
-        return { value, bytes: scalarBytes(value), pending: false };
-      }
-      if (kind === 'number') {
-        if (!Number.isFinite(value as number)) throw SHAPE_REJECTED;
-        return { value, bytes: scalarBytes(value), pending: false };
-      }
-      if (kind === 'string') {
-        if (!(value as string).isWellFormed()) throw SHAPE_REJECTED;
-        return { value, bytes: scalarBytes(value), pending: false };
-      }
-      if (kind !== 'object') throw SHAPE_REJECTED;
-      const source = value as object;
-      if (ancestors.has(source)) throw SHAPE_REJECTED;
-      const cached = completed.get(source);
-      if (cached !== undefined) {
-        // 共享引用：按展开计入字节，不再遍历子树。
-        return { value: owned?.get(source), bytes: cached, pending: false };
-      }
-      const array = Array.isArray(source);
-      if (!array && !isPlainObject(source)) throw SHAPE_REJECTED;
-      let length = 0;
-      if (array) {
-        const descriptor = Object.getOwnPropertyDescriptor(source, 'length');
-        if (descriptor === undefined || !Object.hasOwn(descriptor, 'value')) throw SHAPE_REJECTED;
-        length = descriptor.value as number;
-        if (!Number.isSafeInteger(length) || length < 0) throw SHAPE_REJECTED;
-      }
-      const keys: string[] = [];
-      let own = 2;
-      for (const key of Reflect.ownKeys(source)) {
-        if (array && key === 'length') continue;
-        if (typeof key !== 'string' || !(key as string).isWellFormed()) throw SHAPE_REJECTED;
-        if (array && (!isArrayIndex(key) || Number(key) >= length)) throw SHAPE_REJECTED;
-        keys.push(key);
-      }
-      if (array && keys.length !== length) throw SHAPE_REJECTED;
-      if (!array) {
-        for (const key of keys) {
-          own += keyBytes(key);
-        }
-      }
-      if (own > MAX_VALUE_BYTES) throw BYTES_EXCEEDED;
-      if (stack.length >= MAX_VALUE_DEPTH) throw DEPTH_EXCEEDED;
-      let target: JsonContainer | undefined;
-      if (owned !== undefined) {
-        target = array ? [] : {};
-        owned.set(source, target);
-      }
-      ancestors.add(source);
-      stack.push({ source, target, keys, index: 0, bytes: own });
-      return { value: target, bytes: 0, pending: true };
-    };
-
-    const opened = open(root);
-    if (!opened.pending) {
-      // 根是标量。
-      if (opened.bytes > MAX_VALUE_BYTES) throw BYTES_EXCEEDED;
-      return { ok: true, value: opened.value };
-    }
-    const rootValue: unknown = opened.value;
+    const rootValue = open(root);
     while (stack.length > 0) {
       const frame = stack[stack.length - 1] as ValueFrame;
       if (frame.index >= frame.keys.length) {
         stack.pop();
         ancestors.delete(frame.source);
-        completed.set(frame.source, frame.bytes);
-        const parent = stack[stack.length - 1];
-        if (parent !== undefined) {
-          parent.bytes += frame.bytes + 1;
-          if (parent.bytes > MAX_VALUE_BYTES) throw BYTES_EXCEEDED;
-        }
+        completed.set(frame.source, {
+          target: frame.target, bytes: bytes - frame.startBytes, height: frame.height,
+        });
+        recordChildHeight(frame.height);
         continue;
       }
-      const key = frame.keys[frame.index++] as string;
-      const descriptor = Object.getOwnPropertyDescriptor(frame.source, key);
+      const key = frame.keys[frame.index++] as string | symbol;
+      if (frame.arrayLength !== undefined && key === 'length') continue;
+      if (typeof key !== 'string') throw SHAPE_REJECTED;
+      if (frame.arrayLength !== undefined && (!isArrayIndex(key) || Number(key) >= frame.arrayLength)) {
+        throw SHAPE_REJECTED;
+      }
+      if (!frame.first) addBytes(1);
+      frame.first = false;
+      if (frame.arrayLength === undefined) {
+        countString(key);
+        addBytes(1);
+      }
+      const descriptor = ownDescriptor(frame.source, key);
       if (descriptor === undefined || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) {
         throw SHAPE_REJECTED;
       }
       const child = open(descriptor.value);
-      if (!child.pending) {
-        frame.bytes += child.bytes + 1;
-        if (frame.bytes > MAX_VALUE_BYTES) throw BYTES_EXCEEDED;
-      }
-      if (frame.target !== undefined) assignOwn(frame.target, key, child.value);
+      if (frame.target !== undefined) assignOwn(frame.target, key, child);
     }
     return { ok: true, value: rootValue };
   } catch (cause) {
+    if (cause === SHAPE_REJECTED) {
+      return { ok: false, error: { code: 'INVALID_FIELD', message: '值不能安全表示为 JSON', path } };
+    }
     if (cause === DEPTH_EXCEEDED) {
-      return rejectBudget('valueDepth', '值的嵌套深度超过检查上限');
+      return { ok: false, error: {
+        code: 'LIMIT_EXCEEDED', message: '值的嵌套深度超过检查上限', path, data: { limit: 'valueDepth' },
+      } };
     }
     if (cause === BYTES_EXCEEDED) {
-      return rejectBudget('expandedBytes', '值的规范文本超过展开字节预算');
+      return { ok: false, error: {
+        code: 'LIMIT_EXCEEDED', message: '值的规范文本超过展开字节预算', path, data: { limit: 'expandedBytes' },
+      } };
     }
-    return rejectShape();
+    throw cause;
   }
 }
 
