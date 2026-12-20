@@ -180,6 +180,27 @@ test.describe('原生 DSH Web', () => {
     expect(delivered).toHaveLength(1);
   });
 
+  test('确认执行后不点「查询状态」，回执也自动到达终态', async ({ page }) => {
+    mockOnly();
+    // 待修（归属 packages/react）：宿主已推送操作失效通知，控制器也自行重查并拿到了终态回执，
+    // 但外壳的动作出口仍显示执行当时记下的「处理中」，只有点「查询状态」才更新。出口改为跟随控制器回执后把这一行去掉。
+    test.fixme(true, '外壳动作出口尚未随控制器的回执更新显示（packages/react）');
+    let state = host();
+    state = await restartMockServer(state, { sequence: ['tool_call_success', 'success', 'success'] });
+    await openWorkspace(page, state.url);
+    await sendPrompt(page, '请创建一张报销周期选择卡，提供近七天和近三十天两个选项。');
+    const card = page.locator('[data-iui-anchor]');
+    await expect(card.getByRole('radio', { name: '近七天' })).toBeVisible({ timeout: 45_000 });
+    await card.getByRole('radio', { name: '近三十天' }).check();
+    await card.getByRole('button', { name: '继续分析', exact: true }).click();
+    await card.getByRole('region', { name: 'analyze确认' }).getByRole('button', { name: '确认并执行', exact: true }).click();
+    const receipt = card.locator('.iui-action-outlet__receipt');
+    await expect(receipt).toContainText('analyze：处理中');
+    // 不点「查询状态」：只靠宿主推送的失效通知与控制器的自行重查
+    await expect(receipt).toContainText('analyze：成功', { timeout: 15_000 });
+    await expect(receipt.getByRole('button', { name: '查询状态' })).toHaveCount(0);
+  });
+
   test('重启真实 DSH Web 进程后，同一会话的卡片从原 profile 存储恢复并保留已保存的值', async ({ page }) => {
     mockOnly();
     let state = host();
