@@ -1,0 +1,106 @@
+{
+  "description": "警告 ID 的跨语言向量：warn_ 加 sha256(RFC8785 规范化 JSON) 的前 12 位小写十六进制。材料为 {severity, message}；path、ruleVersion、source 仅在存在时加入，键名为 camelCase，键序不影响结果。",
+  "cases": [
+    {
+      "name": "只有必填两项",
+      "issue": {
+        "severity": "warning",
+        "message": "产品期限不能为空"
+      },
+      "id": "warn_7a9aca531027"
+    },
+    {
+      "name": "带路径",
+      "issue": {
+        "severity": "warning",
+        "message": "产品期限为空",
+        "path": "/basic/04/05"
+      },
+      "id": "warn_e55114e81c16"
+    },
+    {
+      "name": "带规则版本",
+      "issue": {
+        "severity": "warning",
+        "message": "收入分摊规则未选择",
+        "ruleVersion": "r3"
+      },
+      "id": "warn_95683587f760"
+    },
+    {
+      "name": "带来源",
+      "issue": {
+        "severity": "warning",
+        "message": "收入分摊规则未选择，影响输赢口径",
+        "source": "provider"
+      },
+      "id": "warn_a3dca782cdb7"
+    },
+    {
+      "name": "全部字段",
+      "issue": {
+        "severity": "warning",
+        "message": "月固定费用与资费标准不一致",
+        "path": "/basic/04/10",
+        "ruleVersion": "2026.12.1",
+        "source": "schema"
+      },
+      "id": "warn_a70f5937a8dd"
+    },
+    {
+      "name": "全部字段但键序不同",
+      "issue": {
+        "source": "schema",
+        "ruleVersion": "2026.12.1",
+        "path": "/basic/04/10",
+        "message": "月固定费用与资费标准不一致",
+        "severity": "warning"
+      },
+      "id": "warn_a70f5937a8dd"
+    },
+    {
+      "name": "转义与指针特殊字符",
+      "issue": {
+        "severity": "warning",
+        "message": "字段 \"金额\" 含转义 \\ 与换行\n",
+        "path": "/a~1/b"
+      },
+      "id": "warn_12fcac38c36d"
+    },
+    {
+      "name": "错误级别",
+      "issue": {
+        "severity": "error",
+        "message": "必填项缺失"
+      },
+      "id": "warn_bc333588996a"
+    },
+    {
+      "name": "提示级别",
+      "issue": {
+        "severity": "info",
+        "message": "提示"
+      },
+      "id": "warn_adfadb41f274"
+    },
+    {
+      "name": "可选字段为空串",
+      "issue": {
+        "severity": "warning",
+        "message": "x",
+        "path": "",
+        "ruleVersion": "",
+        "source": "schema"
+      },
+      "id": "warn_985f2a8e9421"
+    },
+    {
+      "name": "补充平面字符",
+      "issue": {
+        "severity": "warning",
+        "message": "⚠️ 校验提示 😀"
+      },
+      "id": "warn_698a8c4d16dd"
+    }
+  ]
+}
