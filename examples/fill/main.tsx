@@ -13,8 +13,8 @@ import type { SurfaceSnapshot } from '@iui/protocol';
 import '@iui/react/theme.css';
 import './shell.css';
 import './theme.css';
-import { FLOW_NODES, QA_COPY, flowActionCopy, flowPercent, qaScriptOf, verdictCardState, type NodeStatus } from './data/approval.js';
-import { CAPABILITY_GROUPS, FILL_SKILL_ID, capabilityName, type Capability } from './data/capabilities.js';
+import { FLOW_NODES, QA_COPY, flowActionCopy, flowCardCopy, flowPopupSub, qaScriptOf, verdictCardState } from './data/approval.js';
+import { CAPABILITY_GROUPS, FILL_SKILL_ID, type Capability } from './data/capabilities.js';
 import type { ReceiptState } from './data/copy.js';
 import { DraftController } from './controller.js';
 import { presentationById } from './presentation.js';
@@ -80,48 +80,69 @@ function receiptMeta(snapshot: SurfaceSnapshot): { state: ReceiptState; percent:
 
 /* ---------- 宿主自己渲染的审批与流程卡片 ---------- */
 
-const NODE_STATUS_LABEL: Readonly<Record<NodeStatus, string>> = { done: '已通过', doing: '进行中', reject: '已驳回', todo: '待处理' };
-
-function FlowCard({ surfaceId, demo }: { surfaceId: string; demo: FillDemo }): ReactElement | null {
-  const flowView = demo.flowView(surfaceId);
-  if (flowView === undefined) return null;
-  const { record, flow } = flowView;
-  const statuses = Object.values(flow.statuses);
-  const count = (status: NodeStatus): number => statuses.filter((item) => item === status).length;
-  const current = FLOW_NODES.find((item) => item.id === flow.current);
-  const done = count('done');
-  const doing = count('doing');
-  const rejected = count('reject');
-  const todo = FLOW_NODES.length - done - doing - rejected;
+/** 全流程进度卡（原型 flowCardHTML）：对话里的进度查询与全流程弹窗共用；弹窗里的任何操作先关弹窗回到主对话。 */
+function FlowCard({ surfaceId, demo, inPopup }: {
+  readonly surfaceId: string;
+  readonly demo: FillDemo;
+  readonly inPopup: boolean;
+}): ReactElement | null {
+  const view = demo.flowView(surfaceId);
+  if (view === undefined) return null;
+  const card = flowCardCopy(view.flow, view.flowCase, view.highlight);
+  const act = (run: () => void): (() => void) => () => {
+    if (inPopup) demo.closeFlowPopup();
+    run();
+  };
+  const ops = [(): void => demo.startApproval(card.currentId), (): void => demo.openFlowPopup()];
   return (
     <div className="qf-card">
       <div className="qf-hd">
-        <span className="qf-ic">🔗</span><span className="qf-t">{QA_COPY.queryTitle}</span>
-        <span className="qf-badge">{current === undefined ? '—' : `${current.name}${QA_COPY.flowCurrent}`}</span>
+        <span className="qf-ic">🔗</span><span className="qf-t">{card.title}</span>
+        <span className="qf-badge">{card.badge}</span>
       </div>
       <div className="qf-body">
-        <div className="qf-title">{record.info.title}</div>
-        <div className="qf-meta">工单 <span className="code">{record.info.id}</span> · {record.template.name} · {record.info.prov} · 发起人 王*一</div>
-        <div className="qf-bar"><div className="qf-bar-in" style={{ width: `${flowPercent(flow)}%` }} /></div>
-        <div className="qf-pct">整体进度 {flowPercent(flow)}%（完成 {done}/{FLOW_NODES.length} 环节）</div>
+        <div className="qf-title">{card.caseTitle}</div>
+        <div className="qf-meta">工单 <span className="code">{card.caseId}</span> · {card.product} · {card.prov} · 发起人 {card.applicant}</div>
+        <div className="qf-bar"><div className="qf-bar-in" style={{ width: `${card.percent}%` }} /></div>
+        <div className="qf-pct">整体进度 {card.percent}%（完成 {card.doneCount}/{card.total} 环节）</div>
         <div className="qf-stat">
-          {QA_COPY.flowStat(done, doing, todo, rejected).map((text) => {
+          {card.stat.map((text) => {
             const value = text.match(/\d+$/)?.[0] ?? '';
             return <span key={text}>{text.slice(0, text.length - value.length)}<b>{value}</b></span>;
           })}
         </div>
-        <div className="flow-track">
-          {FLOW_NODES.map((node) => (
-            <div key={node.id} className={`ft-node ${flow.statuses[node.id] ?? 'todo'}`}>
-              <div className="dot">{node.icon}</div>
-              <div className="nm">{node.name}</div>
-              <div className="sp">{NODE_STATUS_LABEL[flow.statuses[node.id] ?? 'todo']}</div>
+        <div className="qf-steps">
+          {card.steps.map((step) => (
+            <div key={step.key} className={`qf-step ${step.status}`} onClick={act(() => demo.openFlowStage(step.key))}>
+              <div className="dot">{step.dot}</div>
+              <div className="nm">{step.label}</div>
             </div>
           ))}
         </div>
-        <div className="qf-ops"><button type="button" className="qf-btn pri">查看当前环节并处理 →</button><button type="button" className="qf-btn">弹窗展示全流程</button></div>
+        <div className="qf-list">
+          {card.stages.map((stage) => (
+            <div key={stage.key} className={`qf-stage${stage.highlighted ? ' hl' : ''}`}>
+              <div className={`qf-stage-h ${stage.status}`} onClick={act(() => demo.openFlowStage(stage.key))}>
+                <span>{stage.icon}</span><span>{stage.label}</span><span className="qf-stage-s">{stage.statusLabel}</span>
+              </div>
+              <div className="qf-stage-b">
+                {stage.nodes.map((node) => (
+                  <div key={node.id} className={`qf-node ${node.status}`} onClick={act(() => demo.startApproval(node.id))}>
+                    <span className="d">{node.dot}</span>
+                    <span className="n">{node.name}{node.parallel ? <span className="par-tag">并行</span> : null}</span>
+                    <span className="t">{node.who} · {node.time}</span>
+                    <span className="s">{node.statusLabel}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="qf-ops">
+          {card.ops.map((op, index) => <button key={op.label} type="button" className={op.primary ? 'qf-btn pri' : 'qf-btn'} onClick={act(() => ops[index]?.())}>{op.label}</button>)}
+        </div>
       </div>
-      <div className="src">{QA_COPY.progressCardSource}</div>
+      <div className="src">{card.source}</div>
     </div>
   );
 }
@@ -181,37 +202,36 @@ function BlockView({ block, demo }: { block: Block; demo: FillDemo }): ReactElem
     case 'answered':
       return <div className="q-answered"><span className="ok">✓</span>{block.text}</div>;
     case 'flow-action': {
-      const flowView = demo.flowView(block.surfaceId);
-      if (flowView === undefined) return null;
-      const { record, flow } = flowView;
-      const copy = flowActionCopy(flow, block.nodeId, block.operation);
-      const actor = (FLOW_NODES.find((item) => item.id === block.nodeId)?.owner ?? '').replace(/（[^）]*）/g, '');
-      const cells = [
-        ['单号', record.info.id, true], ['单据名称', `${FLOW_NODES.find((item) => item.id === block.nodeId)?.name ?? ''} · ${record.template.name}`, false],
-        ['发起人', '王*一（已脱敏）', false], [copy.approverLabel, `${actor}（已脱敏）`, true], ['当前进度', copy.progress, true],
-        ['处理时间', record.submittedAt, false], ['附件', `${record.info.files.length} 份`, false],
-      ] as const;
-      const rejected = block.operation === 'reject';
+      const view = demo.flowView(block.surfaceId);
+      if (view === undefined) return null;
+      const copy = flowActionCopy(view.flow, block, view.flowCase);
+      const { approve } = copy;
+      const ops = [(): void => demo.intent(block.surfaceId, 'query-flow'), (): void => demo.openFlowPopup()];
       return (
         <div className="qf-card">
           <div className="qf-hd"><span className="qf-ic">{copy.icon}</span><span className="qf-t">{copy.title}</span><span className="qf-badge">{copy.badge}</span></div>
           <div className="qf-body">
-            <div className="qf-title">{record.info.title}</div>
-            <div className="qf-meta">{copy.stepLabel}</div>
-            <div className="od-grid">{cells.map(([label, value, highlight]) => <div key={label}><span>{label}</span><b className={highlight ? 'hl' : undefined}>{value}</b></div>)}</div>
+            <div className="qf-title">{copy.caseTitle}</div>
+            <div className="qf-meta">{copy.meta}</div>
+            <div className="od-grid">{copy.cells.map(([label, value, highlight]) => <div key={label}><span>{label}</span><b className={highlight ? 'hl' : undefined}>{value}</b></div>)}</div>
             <div className="qf-bar"><div className="qf-bar-in" style={{ width: `${copy.percent}%` }} /></div>
             <div className="qf-pct">整体进度 {copy.percent}%（完成 {copy.doneCount}/{copy.total} 环节）</div>
-            <div className="qf-approve" style={rejected ? { borderColor: '#f0c9c9', background: '#fff1f1' } : undefined}>
-              <div className="apt" style={rejected ? { color: '#a12b2b' } : undefined}>{copy.approveText}</div>
-              <div className="qf-ops"><button type="button" className="qf-btn pri">{copy.approveAction}</button></div>
+            <div className="qf-approve" style={approve.rejected ? { borderColor: '#f0c9c9', background: '#fff1f1' } : undefined}>
+              <div className="apt" style={approve.rejected ? { color: '#a12b2b' } : undefined}>{approve.text}</div>
+              <div className="qf-ops">
+                <button type="button" className="qf-btn pri" onClick={() => (approve.target === null ? demo.openFlowPopup() : demo.startApproval(approve.target))}>{approve.action}</button>
+              </div>
+            </div>
+            <div className="qf-ops">
+              {copy.ops.map((op, index) => <button key={op.label} type="button" className={op.primary ? 'qf-btn pri' : 'qf-btn'} onClick={ops[index]}>{op.label}</button>)}
             </div>
           </div>
-          <div className="src">{QA_COPY.flowSource}</div>
+          <div className="src">{copy.source}</div>
         </div>
       );
     }
     case 'flow-card':
-      return <FlowCard surfaceId={block.surfaceId} demo={demo} />;
+      return <FlowCard surfaceId={block.surfaceId} demo={demo} inPopup={false} />;
     default:
       return null;
   }
@@ -372,6 +392,7 @@ function Shell({ demo }: ShellProps): ReactElement {
   };
 
   const fullscreenId = state.fullscreen;
+  const popup = demo.flowView(demo.latestReceiptId());
 
   return (
     <>
@@ -480,11 +501,11 @@ function Shell({ demo }: ShellProps): ReactElement {
             <div className="fp-box">
               <div className="fp-hd">
                 <span className="ic">🔗</span><span className="t">{QA_COPY.flowPopupTitle}</span>
-                <span className="sub" id="fpSub">{capabilityName(FILL_SKILL_ID)}{QA_COPY.flowPopupSub}</span>
+                <span className="sub" id="fpSub">{popup === undefined ? '' : flowPopupSub(popup.flow, popup.flowCase)}</span>
                 <div className="spacer" />
                 <button type="button" className="x" onClick={() => demo.closeFlowPopup()}>✕</button>
               </div>
-              <div className="fp-bd" id="fpBody"><FlowCard surfaceId={demo.latestReceiptId()} demo={demo} /></div>
+              <div className="fp-bd" id="fpBody"><FlowCard surfaceId={demo.latestReceiptId()} demo={demo} inPopup /></div>
             </div>
           </div>
         )

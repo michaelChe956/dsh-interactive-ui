@@ -45,6 +45,3 @@ export const CAPABILITY_GROUPS: readonly { readonly tab: string; readonly items:
 
 /** 驱动填单流程的技能。 */
 export const FILL_SKILL_ID = 's1';
-
-export const capabilityName = (id: string): string =>
-  CAPABILITY_GROUPS.flatMap((group) => group.items).find((item) => item.id === id)?.name ?? '';

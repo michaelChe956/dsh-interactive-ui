@@ -36,3 +36,28 @@ export function getCase(key: TemplateKey, reference?: ReferenceCaseData): { bund
   if (!info) throw new Error(`外部参考缺少案例：${bundle.case}`);
   return { bundle, info };
 }
+
+/**
+ * 流程卡（流转卡、进度卡、全流程弹窗）引用的案例。
+ * 原型的 FLOW_CASE 是固定常量：不管提交的是哪类单据，流程卡显示的都是它。
+ */
+export interface FlowCase {
+  readonly id: string;
+  readonly title: string;
+  /** 单据名称里接在「环节 · 」后面的产品名。 */
+  readonly product: string;
+  readonly prov: string;
+  readonly files: number;
+}
+
+/** 流程卡的产品名：演示夹具把档位脱敏成「两档示例」；外部参考数据里没有 FLOW_CASE，按原件写死。 */
+const FLOW_PRODUCT = { demo: '新增基础套餐（两档示例）', reference: '新增基础套餐（179/229 融合）' } as const;
+
+/** 流程卡固定引用基础套餐的案例；显式提供外部参考时与其余数据同源，不混用演示夹具。 */
+export function getFlowCase(reference?: ReferenceCaseData): FlowCase {
+  const { info } = getCase('basic', reference);
+  return {
+    id: info.id, title: info.title, prov: info.prov, files: info.files.length,
+    product: reference === undefined ? FLOW_PRODUCT.demo : FLOW_PRODUCT.reference,
+  };
+}

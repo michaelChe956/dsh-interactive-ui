@@ -9,9 +9,9 @@ import type {
 } from '@iui/protocol';
 import type { SurfaceController } from '@iui/core';
 import {
-  FLOW_NODES, QA_COPY, actOnNode, flowPercent, initialFlowState, qaScriptOf, type FlowState,
+  FLOW_NODES, QA_COPY, actOnNode, flowPercent, initialFlowState, qaScriptOf, type FlowStage, type FlowState,
 } from './data/approval.js';
-import { getCase, type CaseBundle } from './data/bundles.js';
+import { getCase, type CaseBundle, type FlowCase, getFlowCase } from './data/bundles.js';
 import { applyCase, listExtras, type CaseInfo, type ReferenceCases } from './data/cases.js';
 import type { CheckLine } from './data/checks.js';
 import { COPY, type CopySegment, type ReceiptState } from './data/copy.js';
@@ -62,7 +62,7 @@ export type Block =
   | { readonly kind: 'qstep'; readonly nodeId: string; readonly live: boolean }
   | { readonly kind: 'waiting' }
   | { readonly kind: 'answered'; readonly text: string }
-  | { readonly kind: 'flow-action'; readonly nodeId: string; readonly operation: 'next' | 'reject'; readonly surfaceId: string }
+  | { readonly kind: 'flow-action'; readonly nodeId: string; readonly operation: 'next' | 'reject'; readonly surfaceId: string; readonly time: string }
   | { readonly kind: 'flow-card'; readonly surfaceId: string };
 
 export type Message =
@@ -101,6 +101,8 @@ export interface DemoState {
   readonly confirmResetAll: ResetAllConfirmation | null;
   /** 正在进行中的审批问答：选中的结论与处理意见。 */
   readonly qa: QaState | null;
+  /** 进度卡上点选高亮的阶段（原型 QF_STAGE_HL）；没有则为 null。 */
+  readonly flowStage: string | null;
 }
 
 /* ---------- 内存宿主端口 ---------- */
@@ -253,6 +255,13 @@ function hostSegments(line: readonly CopySegment[]): HostSegment[] {
 
 const severityOf = (status: CheckLine['status']): Issue['severity'] => (status === 'err' ? 'error' : status === 'warn' ? 'warning' : 'info');
 
+/** 把进行中的问答卡标为已确认：消息留在对话里，只是不再跟随草稿（原型 resetQA 后按脚本默认结论与默认意见重绘）。 */
+function settleVerdicts(messages: readonly Message[]): readonly Message[] {
+  return messages.map((message: Message): Message => (
+    message.kind === 'block' && message.block.kind === 'qstep' && message.block.live ? { ...message, block: { ...message.block, live: false } } : message
+  ));
+}
+
 /* ---------- 提供方 ---------- */
 
 export interface FillDemoOptions {
@@ -269,6 +278,8 @@ export class FillDemo {
   private readonly controllers = new Map<string, SurfaceController>();
   private readonly drafts = new Map<string, DraftRecord>();
   private readonly receipts: ReceiptRecord[] = [];
+  /** 流程卡固定引用的案例，与提交的单据类型无关。 */
+  private readonly flowCase: FlowCase;
   private stateValue: DemoState;
   private readonly listeners = new Set<() => void>();
   private seq = 0;
@@ -284,6 +295,7 @@ export class FillDemo {
     this.presentation = options.presentation ?? DEMO_PRESENTATION;
     this.schedule = options.schedule ?? defaultScheduler;
     this.reference = options.reference;
+    this.flowCase = getFlowCase(this.reference === undefined ? undefined : { bundles: this.reference.bundles, cases: this.reference.cases });
     this.host.onSave = (surfaceId, mutation) => this.save(surfaceId, mutation);
     this.stateValue = {
       messages: [{ id: 'welcome', role: 'ai', kind: 'welcome' }],
@@ -296,6 +308,7 @@ export class FillDemo {
       flowPopup: false,
       confirmResetAll: null,
       qa: null,
+      flowStage: null,
     };
   }
 
@@ -333,10 +346,10 @@ export class FillDemo {
     return this.docType;
   }
 
-  /** 回执的流程数据，供宿主渲染环节流转卡与进度卡。 */
-  flowView(surfaceId: string): { record: ReceiptRecord; flow: FlowState } | undefined {
-    const record = this.receipts.find((item) => item.surfaceId === surfaceId);
-    return record === undefined ? undefined : { record, flow: this.flow };
+  /** 流程卡的数据：流程状态、固定引用的案例与点选高亮的阶段；没有这张回执就没有流程可显示。 */
+  flowView(surfaceId: string): { flow: FlowState; flowCase: FlowCase; highlight: string | null } | undefined {
+    if (!this.receipts.some((item) => item.surfaceId === surfaceId)) return undefined;
+    return { flow: this.flow, flowCase: this.flowCase, highlight: this.stateValue.flowStage };
   }
 
   private template(key: TemplateKey): Template {
@@ -452,7 +465,7 @@ export class FillDemo {
       case 'risk': this.startApproval('A2'); return;
       case 'progress':
       case 'query-flow': this.queryFlow(); return;
-      case 'open-flow': this.update({ flowPopup: true }); return;
+      case 'open-flow': this.openFlowPopup(); return;
       case 'resubmit': this.resubmit(surfaceId); return;
       default: return;
     }
@@ -700,10 +713,12 @@ export class FillDemo {
 
   /* ---------- 审批问答（驱动 S11 的宿主消息） ---------- */
 
-  private startApproval(nodeId: string): void {
+  /** 发起某个环节的问答（原型 flowChatNode）：示例只为 A1、A2 备了问答脚本；进行中的问答先收尾，避免串台。 */
+  startApproval(nodeId: string): void {
     const node = FLOW_NODES.find((item) => item.id === nodeId);
     const script = qaScriptOf(nodeId);
     if (node === undefined || script === undefined) return;
+    this.update({ messages: settleVerdicts(this.stateValue.messages) });
     this.push({ id: this.nextId('m'), role: 'me', kind: 'text', text: QA_COPY.userBubble(node.name) });
     this.push({ id: this.nextId('m'), role: 'ai', kind: 'block', wide: false, block: { kind: 'intro', nodeId, intro: script.intro.map((part): Segment => (typeof part === 'string' ? part : { text: part.strong, strong: true })) } });
     this.update({ qa: { nodeId, option: '', opinion: script.defaultOpinion } });
@@ -733,15 +748,11 @@ export class FillDemo {
     if (qa.option === '') { this.toast(QA_COPY.missingVerdict); return; }
     const opinion = qa.opinion.trim() || script.defaultOpinion;
     const rejected = script.options.find((option) => option.label === qa.option)?.value === 'reject';
-    // 问答卡留在对话里，只是不再跟随草稿（原型 resetQA 后按脚本默认结论与默认意见重绘）。
-    this.update({
-      qa: null,
-      messages: this.stateValue.messages.map((message: Message): Message => (
-        message.kind === 'block' && message.block.kind === 'qstep' && message.block.live ? { ...message, block: { ...message.block, live: false } } : message
-      )),
-    });
-    this.flow = actOnNode(this.flow, qa.nodeId, rejected ? 'reject' : 'next');
-    if (qa.nodeId === 'A1') this.approval = { state: rejected ? 'reject' : 'pass', time: nowReceiptTime() };
+    const operation = rejected ? 'reject' : 'next';
+    const time = nowReceiptTime();
+    this.update({ qa: null, messages: settleVerdicts(this.stateValue.messages) });
+    this.flow = actOnNode(this.flow, qa.nodeId, operation, time);
+    if (qa.nodeId === 'A1') this.approval = { state: rejected ? 'reject' : 'pass', time };
     if (!rejected) {
       this.push({ id: this.nextId('m'), role: 'me', kind: 'text', text: `${qa.option}｜${opinion}` });
       this.push({ id: this.nextId('m'), role: 'ai', kind: 'block', wide: false, block: { kind: 'waiting' } });
@@ -749,7 +760,7 @@ export class FillDemo {
     }
     this.push({
       id: this.nextId('m'), role: 'ai', kind: 'block', wide: true,
-      block: { kind: 'flow-action', nodeId: qa.nodeId, operation: rejected ? 'reject' : 'next', surfaceId: this.latestReceiptId() },
+      block: { kind: 'flow-action', nodeId: qa.nodeId, operation, surfaceId: this.latestReceiptId(), time },
     });
     const next = this.flow.current === '' ? undefined : FLOW_NODES.find((item) => item.id === this.flow.current);
     this.toast(rejected ? QA_COPY.rejectedToast(node.name) : next === undefined ? '已通过（演示）' : QA_COPY.flowedToast(next.name));
@@ -788,6 +799,17 @@ export class FillDemo {
 
   closeFlowPopup(): void {
     this.update({ flowPopup: false });
+  }
+
+  openFlowPopup(): void {
+    this.update({ flowPopup: true });
+  }
+
+  /** 进度卡上点阶段（原型 flowChatStage）：高亮该阶段并发起它的首个环节。 */
+  openFlowStage(stage: FlowStage): void {
+    this.update({ flowStage: stage });
+    const first = FLOW_NODES.find((node) => node.stage === stage);
+    if (first !== undefined) this.startApproval(first.id);
   }
 
   /* ---------- 消息原语 ---------- */
