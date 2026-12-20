@@ -386,7 +386,7 @@
     },
     "snapshot": {
       "type": "object",
-      "description": "宿主展开后的公开快照；视图始终是展开后的内联形式。不得携带工具意图专用字段（kind、sourceRef、baseRevision、changes、reason）：根入口据此与意图互斥。",
+      "description": "宿主展开后的公开快照；视图始终是展开后的内联形式。不得携带工具意图专用字段（kind、sourceRef、baseRevision、changes、reason）：根入口据此与意图互斥。视图动作或顶层有效动作里出现 kind=tool 时，必须带 origin.actionSource=template（业务动作只能来自获准模板）；宿主是否声明了该动作能力由校验器在协商后把关。",
       "not": {
         "anyOf": [
           { "required": ["kind"] },
@@ -467,12 +467,63 @@
           "type": "object",
           "properties": {
             "templateFingerprint": { "type": "string", "minLength": 1, "maxLength": 128 },
-            "sourceVersion": { "type": "string", "minLength": 1, "maxLength": 128 }
+            "sourceVersion": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "actionSource": {
+              "enum": ["model", "template"],
+              "description": "动作清单的来源。出现 kind=tool 的动作时必须是 template；缺失或 model 都不通过。标记只说明来源，模板是否获准、绑定是否登记仍由宿主把关。"
+            }
           },
           "additionalProperties": false
         },
         "dropped": { "type": "array", "items": { "type": "string" } }
-      }
+      },
+      "allOf": [
+        {
+          "description": "业务动作只能来自获准模板：视图动作或顶层有效动作里出现 kind=tool 时，必须带 origin.actionSource=template。",
+          "if": {
+            "anyOf": [
+              {
+                "required": ["view"],
+                "properties": {
+                  "view": {
+                    "required": ["actions"],
+                    "properties": {
+                      "actions": {
+                        "contains": {
+                          "type": "object",
+                          "required": ["kind"],
+                          "properties": { "kind": { "const": "tool" } }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "required": ["actions"],
+                "properties": {
+                  "actions": {
+                    "contains": {
+                      "type": "object",
+                      "required": ["kind"],
+                      "properties": { "kind": { "const": "tool" } }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "then": {
+            "required": ["origin"],
+            "properties": {
+              "origin": {
+                "required": ["actionSource"],
+                "properties": { "actionSource": { "const": "template" } }
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }
