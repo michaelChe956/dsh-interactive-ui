@@ -623,15 +623,10 @@ export interface StudioCommandSenderOptions {
 }
 
 /** 根会话 ID 的默认取法：执行上下文的 agent.session.id。 */
-function defaultSessionId(exec: StudioExecContext): string | undefined {
+const defaultSessionId = (exec: StudioExecContext): string | undefined => {
   const id = exec.agent?.session?.id;
   return typeof id === 'string' ? id : undefined;
-}
-
-/** 请求帧的 payload：执行上下文的完整参数对象；上下文没给时退回调用方给的参数。 */
-function payloadOf(exec: StudioExecContext, args: unknown): unknown {
-  return exec.arguments === undefined ? args : exec.arguments;
-}
+};
 
 /** 把通道抛出的失败整理成协议错误；认不出的失败按通道不可用处理。 */
 function asIUIError(cause: unknown): IUIError {
@@ -780,7 +775,8 @@ export function createStudioCommandSender(
     if (!isText(exec.callId)) {
       throw failure('MALFORMED_FRAME', '执行上下文没有调用号，未写出');
     }
-    const payload = payloadOf(exec, args);
+    // 请求帧的 payload 是执行上下文的完整参数对象；上下文没给时退回调用方给的参数
+    const payload = exec.arguments === undefined ? args : exec.arguments;
     if (!isPlainObject(payload)) {
       throw failure('MALFORMED_FRAME', '请求帧的 payload 必须是完整参数对象，未写出');
     }
