@@ -242,11 +242,11 @@ describe('P08-A4 Studio 宿主端口装配', () => {
 
     expect(failure).toBeInstanceOf(StudioRequestError);
     expect((failure as StudioRequestError).code).toBe('ACCESS_DENIED');
-    // 卡片转只读：终止后不再投递该卡事件
-    expect(seen).toHaveLength(0);
+    // 终止只影响该卡片的订阅，全局订阅仍在，但卡片已不可读
+    expect(seen).toHaveLength(1);
   });
 
-  it('停写失败把卡片转只读：终止后不再投递该卡事件', async () => {
+  it('停写失败映射为终止类逻辑码并原样透出服务端消息', async () => {
     const { transport } = recordingTransport((request) => {
       if (request.method === 'PATCH') {
         return {
@@ -257,6 +257,32 @@ describe('P08-A4 Studio 宿主端口装配', () => {
             message: '交互卡片当前已停写，仅可查看',
             data: { failure_kind: 'conflict', retryable: false },
             trace_id: 'trace-ro',
+            timestamp: '2026-12-20T00:00:00.000Z',
+          },
+        };
+      }
+      return { body: okEnvelope(snapshotBody(1)) };
+    });
+    const port = createStudioHostPort({ ...BASE, transport });
+
+    const failure = await port.save('sf_1', { baseRevision: 1, mutationId: 'mut_1', changes: [] }).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(StudioRequestError);
+    expect((failure as StudioRequestError).code).toBe('SURFACE_READONLY');
+    expect((failure as StudioRequestError).message).toBe('交互卡片当前已停写，仅可查看');
+  });
+
+  it('待办操作失败不终止卡片：映射为不可重试的逻辑码，卡片继续收帧', async () => {
+    const { transport } = recordingTransport((request) => {
+      if (request.method === 'PATCH') {
+        return {
+          status: 500,
+          body: {
+            status: 'failed',
+            code: 'operation_pending',
+            message: '同一卡片已有待办操作',
+            data: { failure_kind: 'conflict', retryable: false },
+            trace_id: 'trace-pending',
             timestamp: '2026-12-20T00:00:00.000Z',
           },
         };
@@ -279,9 +305,9 @@ describe('P08-A4 Studio 宿主端口装配', () => {
     emit?.('ui_updated', { surface_id: 'sf_1', revision: 9 });
 
     expect(failure).toBeInstanceOf(StudioRequestError);
-    expect((failure as StudioRequestError).code).toBe('SURFACE_READONLY');
-    // 卡片转只读：终止后不再投递该卡事件
-    expect(seen).toHaveLength(0);
+    expect((failure as StudioRequestError).code).toBe('OPERATION_PENDING');
+    // 待办不是终止类：卡片继续收帧
+    expect(seen).toHaveLength(1);
   });
 
   it('replayHistory 重建可见卡片锚点并提示回源', async () => {

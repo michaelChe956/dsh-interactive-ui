@@ -176,19 +176,16 @@ export function isAuthFailure(error: StudioApiError): boolean {
 }
 
 /**
- * 撤权、到期、停写与待办统一终止：四类都不可恢复，卡片应转为只读。
+ * 撤权、到期与停写统一终止：三类都不可恢复，卡片应转为只读。
+ *
+ * 待办操作不是终止类：待办收敛后卡片还要继续收帧。
  */
 export function isTerminalFailure(error: StudioApiError): boolean {
   if (error.httpStatus === 403) {
     return true;
   }
   const code = fromStudioError(error.httpStatus, error.code, error.failureKind, error.retryable);
-  return (
-    code === 'ACCESS_DENIED' ||
-    code === 'SURFACE_EXPIRED' ||
-    code === 'SURFACE_READONLY' ||
-    code === 'OPERATION_PENDING'
-  );
+  return code === 'ACCESS_DENIED' || code === 'SURFACE_EXPIRED' || code === 'SURFACE_READONLY';
 }
 
 /**

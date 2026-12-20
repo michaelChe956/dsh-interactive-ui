@@ -45,8 +45,6 @@ interface SurfaceState {
   revision: number;
   /** 是否已收到关闭通知。 */
   closed: boolean;
-  /** 是否已终止：卡片转只读后不再接收任何帧。 */
-  terminated: boolean;
   /** 锚点序号。 */
   anchorSeq?: number;
   /** 单卡订阅者。 */
@@ -100,7 +98,6 @@ export function createStudioEventAdapter(
       surfaceId,
       revision: 0,
       closed: false,
-      terminated: false,
       listeners: new Set(),
       resynced: false,
     };
@@ -143,11 +140,6 @@ export function createStudioEventAdapter(
     if (surfaceId === undefined) {
       return;
     }
-    const state = ensure(surfaceId);
-    if (state.terminated) {
-      // 卡片已转只读：后续帧一律不再投递。
-      return;
-    }
 
     if (event === 'ui_operation') {
       const operationId = readString(payload, 'operation_id', 'operationId');
@@ -168,6 +160,7 @@ export function createStudioEventAdapter(
     }
 
     const revision = readNumber(payload, 'revision');
+    const state = ensure(surfaceId);
     const anchorSeq = readNumber(payload, 'anchor_seq', 'anchorSeq');
     if (anchorSeq !== undefined && state.anchorSeq === undefined) {
       state.anchorSeq = anchorSeq;
@@ -271,9 +264,11 @@ export function createStudioEventAdapter(
   }
 
   function terminate(surfaceId: string): void {
-    const state = ensure(surfaceId);
+    const state = surfaces.get(surfaceId);
+    if (state === undefined) {
+      return;
+    }
     state.closed = true;
-    state.terminated = true;
     state.listeners.clear();
   }
 

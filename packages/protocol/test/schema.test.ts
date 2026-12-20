@@ -1752,9 +1752,10 @@ describe('错误码与 Studio 映射', () => {
     expect(fromStudioError(500, 'constructor')).toBe('HOST_UNAVAILABLE');
   });
 
-  it('停写与待办是终止类且不可重试', () => {
+  it('停写是终止类，待办是临时冲突：两者都不可重试', () => {
     expect(IUI_ERRORS.SURFACE_READONLY).toMatchObject({ retryable: false, terminal: true });
-    expect(IUI_ERRORS.OPERATION_PENDING).toMatchObject({ retryable: false, terminal: true });
+    // 待办操作收敛后卡片还要继续收帧，所以不是终止类
+    expect(IUI_ERRORS.OPERATION_PENDING).toMatchObject({ retryable: false, terminal: false });
   });
 
   it('逻辑码逆向映射回 Studio 错误码', () => {

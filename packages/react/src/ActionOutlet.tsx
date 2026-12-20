@@ -95,14 +95,11 @@ function retryableFailure(code: string): boolean {
 
 function reasonFromError(error: IUIError): ActionReason {
   if (error.code === 'REVISION_CONFLICT') return 'conflict';
-  if (
-    error.code === 'ACCESS_DENIED' ||
-    error.code === 'SURFACE_EXPIRED' ||
-    error.code === 'SURFACE_READONLY' ||
-    error.code === 'OPERATION_PENDING'
-  ) {
+  if (error.code === 'ACCESS_DENIED' || error.code === 'SURFACE_EXPIRED' || error.code === 'SURFACE_READONLY') {
     return 'read-only';
   }
+  // 待办操作是临时冲突：卡片仍可交互，只是这一个动作现在不能执行。
+  if (error.code === 'OPERATION_PENDING') return 'conflict';
   if (error.code === 'ACTION_UNAVAILABLE' && error.detail === 'composing') return 'composing';
   if (error.code === 'ACTION_UNAVAILABLE') return 'not-executable';
   if (error.code === 'HOST_UNAVAILABLE' || error.code === 'TIMEOUT' || error.code === 'OUTCOME_UNKNOWN') return 'host-unavailable';

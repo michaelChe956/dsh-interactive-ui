@@ -186,7 +186,7 @@ describe('ActionOutlet', () => {
     expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
   });
 
-  it('预检遇到待办操作：按只读归类并显示宿主消息', async () => {
+  it('预检遇到待办操作：按临时冲突归类并显示宿主消息', async () => {
     const fake = new FakeSurfaceController(snapshot());
     const harness = fakeClient();
     harness.prepare.mockResolvedValueOnce({
@@ -198,6 +198,7 @@ describe('ActionOutlet', () => {
 
     await waitFor(() => expect(screen.getByText(/同一卡片已有待办操作/)).toBeTruthy());
     expect(screen.queryByText('宿主未接入动作出口')).toBeNull();
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
   });
 
   it('确认过期重新 prepare，保持同一操作号，新的确认才可执行', async () => {

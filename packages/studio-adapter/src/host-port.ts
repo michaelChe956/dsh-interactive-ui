@@ -90,7 +90,9 @@ export function createStudioHostPort(options: StudioHostPortOptions): StudioHost
   const materialsUrl = `${root}/api/v1/conversations/${convSegment}/materials`;
 
   /**
-   * 统一的失败处理：撤权、到期、停写与待办统一终止，卡片转只读并停止事件投递。
+   * 统一的失败处理：撤权、到期与停写统一终止，卡片转只读并停止事件投递。
+   *
+   * 待办操作不终止：卡片保持可交互并继续收帧，待办收敛后的回执照常送达。
    */
   async function guard<T>(surfaceId: string, run: () => Promise<T>): Promise<T> {
     try {
@@ -100,8 +102,7 @@ export function createStudioHostPort(options: StudioHostPortOptions): StudioHost
         error instanceof StudioRequestError &&
         (error.code === 'ACCESS_DENIED' ||
           error.code === 'SURFACE_EXPIRED' ||
-          error.code === 'SURFACE_READONLY' ||
-          error.code === 'OPERATION_PENDING')
+          error.code === 'SURFACE_READONLY')
       ) {
         adapter.terminate(surfaceId);
       }

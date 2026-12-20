@@ -54,6 +54,21 @@ describe('P08-A3 会话 SSE 帧到 HostEvent 的适配', () => {
     expect(operations[1]?.statusVersion).toBe(2);
   });
 
+  it('终止只停该卡片的订阅：全局订阅仍收帧', () => {
+    const adapter = createStudioEventAdapter();
+    const cardSeen: HostEvent[] = [];
+    const globalSeen: HostEvent[] = [];
+    adapter.subscribe('sf_1', (event) => cardSeen.push(event));
+    adapter.subscribeAll((event) => globalSeen.push(event));
+
+    adapter.onFrame('ui_updated', { surface_id: 'sf_1', revision: 2 });
+    adapter.terminate('sf_1');
+    adapter.onFrame('ui_updated', { surface_id: 'sf_1', revision: 3 });
+
+    expect(cardSeen).toHaveLength(1);
+    expect(globalSeen).toHaveLength(2);
+  });
+
   it('不同卡片的同一操作编号各自投递：去重键含卡片标识', () => {
     const adapter = createStudioEventAdapter();
     const seen: HostEvent[] = [];

@@ -93,7 +93,7 @@ export const IUI_ERRORS: Record<IUIErrorCode, { retryable: boolean; terminal: bo
   },
   OPERATION_PENDING: {
     retryable: false,
-    terminal: true,
+    terminal: false,
     description: '同一卡片已有待办操作，未收敛前不再受理第二个动作',
   },
   REVISION_CONFLICT: {
