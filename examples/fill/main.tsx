@@ -5,7 +5,7 @@
  * 对话推进、卡片数据与演示行为都来自隔离的演示提供方（provider.ts）。
  */
 import {
-  useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactElement, type ReactNode,
+  useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactElement, type ReactNode,
 } from 'react';
 import { createRoot } from 'react-dom/client';
 import { SurfaceView, type Theme } from '@iui/react';
@@ -20,6 +20,7 @@ import { DraftController } from './controller.js';
 import { presentationById } from './presentation.js';
 import { FillDemo, readReferenceInput, type Block, type HostSegment, type Message, type Scheduler } from './provider.js';
 import { createStage, readStageQuery, type StageQuery } from './stage.js';
+import { useEscapeToClose } from './keyboard.js';
 
 /** 主题只给可信类名：变量与卡片样式都在 theme.css 里。 */
 const FILL_THEME: Theme = { className: 'fill-theme' };
@@ -393,6 +394,8 @@ function Shell({ demo }: ShellProps): ReactElement {
 
   const fullscreenId = state.fullscreen;
   const popup = demo.flowView(demo.latestReceiptId());
+  // 全流程弹窗打开时按 Esc 关闭，与原型同一全局键盘行为；点遮罩与 ✕ 不变。
+  useEscapeToClose(state.flowPopup, useCallback((): void => demo.closeFlowPopup(), [demo]));
 
   return (
     <>
