@@ -313,7 +313,8 @@ function envelopeOf(value: unknown): SurfaceEnvelope {
 /** 创建经 HTTP 的宿主端口；路径与宿主 `mountWeb` 的路由一一对应。 */
 export function createHttpHostPort(options: HttpPortOptions): HttpHostPort {
   const transport: Transport = {
-    fetch: options.fetch ?? fetch,
+    // 浏览器原生 fetch 需要全局对象作为 receiver；裸保存后由 transport.fetch 调用会拒绝请求。
+    fetch: options.fetch ?? globalThis.fetch.bind(globalThis),
     prefix: `${options.prefix ?? API_PREFIX}/sessions/${encodeURIComponent(options.sessionId)}/surfaces`,
     timeoutMs: options.timeoutMs ?? 15_000,
   };

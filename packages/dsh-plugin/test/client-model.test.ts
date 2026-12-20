@@ -158,6 +158,22 @@ function json(body: unknown, status = 200): Response {
 }
 
 describe('经 HTTP 的宿主端口', () => {
+  it('默认浏览器 fetch 按全局 receiver 调用，未显式注入 fetch 时仍能取回信封', async () => {
+    const original = globalThis.fetch;
+    let receiver: unknown;
+    globalThis.fetch = function (this: unknown, _input: Parameters<typeof fetch>[0], _init?: RequestInit): Promise<Response> {
+      receiver = this;
+      return Promise.resolve(json(ENVELOPE));
+    } as typeof fetch;
+    try {
+      const port = createHttpHostPort({ sessionId: 's1' });
+      await port.envelope('sf_1');
+      expect(receiver).toBe(globalThis);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   it('读取卡片信封：路径带当前会话，写请求带防伪头与同源凭据', async () => {
     const http = fakeFetch(() => json(ENVELOPE));
     const port = createHttpHostPort({ sessionId: 's/1', fetch: http.fetch });
