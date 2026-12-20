@@ -33,6 +33,7 @@ import {
   validateComponentRules,
   validateComponentTree,
   validateDataValue,
+  validateFormFormats,
   validateSchemaSubset,
   validateUiSchemaSubset,
 } from './validate.js';
@@ -734,6 +735,12 @@ export function issueSourceRef(
   });
   if (!projection.ok) {
     return { ok: false, error: projection.error };
+  }
+  // 初值按投影后的声明核对取值格式：继承来源 Schema 的表单要到投影之后才看得到格式声明。
+  // 展开与还原后的候选快照仍由宿主交给 validateSnapshot，走同一个判定器。
+  const formatError = validateFormFormats(projection.value.components, input.initial);
+  if (formatError) {
+    return { ok: false, error: formatError };
   }
   const registeredActions = new Map(template.value.actions.map((action) => [action.id, action]));
   const seenActionIds = new Set<string>();

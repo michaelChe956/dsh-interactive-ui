@@ -87,15 +87,25 @@
     },
     "dataSchema": {
       "type": "object",
-      "description": "表单的数据 Schema（受限子集）。描述数据值的节点只要带 properties 或 items，就必须显式声明 type 为 object 或 array；显式 type 优先于同时出现的另一组关键字。其余子集规则（关键字、取值、属性名可寻址）由校验器另行把关。",
+      "description": "表单的数据 Schema（受限子集）。描述数据值的节点只要带 properties 或 items，就必须显式声明 type 为 object 或 array；显式 type 优先于同时出现的另一组关键字。format 只允许 date、date-time、decimal 三种，且所在节点必须声明 type 为 string。其余子集规则（关键字、取值、属性名可寻址）由校验器另行把关。",
       "properties": {
         "type": { "enum": ["string", "number", "integer", "boolean", "object", "array", "null"] },
+        "format": {
+          "enum": ["date", "date-time", "decimal"],
+          "description": "受限取值格式。它是协议的值约束而不只是声明：任一取值非法，整批以 INVALID_FIELD 拒绝，path 指向数据根下的实际叶子。取值规则：只认 ASCII 数字并整串匹配，拒绝首尾空白（含末尾换行），不裁剪、不转浮点、不改写原文；null 是未填，空串与 JSON 数字非法。decimal：^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$，仅可带负号，整数必有且多位不以零开头，有点必有小数。date：YYYY-MM-DD，公历 0001–9999，按月天数与闰年验真，无时区。date-time：上述日期接大写 T、HH:mm:ss、可选点加一位以上数字、必选 Z 或 ±HH:mm；时 00–23，分秒 00–59，偏移绝对值不超过 14:00，拒绝 -00:00。通用 dataValue 不套用这些模式：取值只能在运行时按绑定路径与声明配对核对。"
+        },
         "properties": {
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/dataSchema" }
         },
         "items": { "$ref": "#/$defs/dataSchema" }
       },
+      "allOf": [
+        {
+          "if": { "required": ["format"] },
+          "then": { "required": ["type"], "properties": { "type": { "const": "string" } } }
+        }
+      ],
       "dependentSchemas": {
         "properties": {
           "required": ["type"],

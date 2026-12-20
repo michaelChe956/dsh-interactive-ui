@@ -413,7 +413,7 @@ const ALLOWED_SCHEMA_TYPES = new Set([
   'null',
 ]);
 
-/** Schema 受限子集允许的取值格式。 */
+/** Schema 受限子集允许的取值格式；三者都是协议的值约束，只作用于 type 为 string 的节点。 */
 const ALLOWED_FORMATS = new Set(['date', 'date-time', 'decimal']);
 
 /** UI Schema 允许的关键字。 */
@@ -855,6 +855,10 @@ export function validateSchemaSubset(schema: unknown, path: string): IUIError | 
         path: `${path}/format`,
       });
     }
+    // 三种格式都只约束字符串取值：节点不声明 type 为 string 时格式无从作用，错在声明而不是取值。
+    if (schema.type !== 'string') {
+      return fail('INVALID_FIELD', `Schema 格式 ${format} 要求 type 为 string`, { path: `${path}/format` });
+    }
   }
   if (schema.pattern !== undefined) {
     if (typeof schema.pattern !== 'string') {
@@ -925,6 +929,169 @@ export function validateSchemaSubset(schema: unknown, path: string): IUIError | 
     const value = schema[key];
     if (value !== undefined && typeof value !== 'string') {
       return fail('INVALID_FIELD', `Schema 的 ${key} 必须是字符串`, { path: `${path}/${key}` });
+    }
+  }
+  return null;
+}
+
+/** decimal 的取值：仅可带负号，整数必有且多位不以零开头，有点必有小数。 */
+const DECIMAL_PATTERN = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?$/;
+/** date 的取值形状：YYYY-MM-DD。 */
+const DATE_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
+/** date-time 的取值形状：日期接大写 T、时分秒、可选的小数部分与必选的 Z 或 ±HH:mm。 */
+const DATE_TIME_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$/;
+/** 31 天的月份；二月按闰年单独算，其余是 30 天。 */
+const LONG_MONTHS: readonly number[] = [1, 3, 5, 7, 8, 10, 12];
+/** 时区偏移绝对值的上限（分钟）。 */
+const MAX_OFFSET_MINUTES = 14 * 60;
+
+/** 公历里真实存在的一天：年 0001–9999，月 01–12，日不超过当月天数，闰年二月多一天。 */
+function isGregorianDate(year: number, month: number, day: number): boolean {
+  if (year < 1 || month < 1 || month > 12) {
+    return false;
+  }
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = month === 2 ? (leap ? 29 : 28) : LONG_MONTHS.includes(month) ? 31 : 30;
+  return day >= 1 && day <= days;
+}
+
+/** 形状先由 DATE_PATTERN 整串匹配，这里只核对日历。 */
+function isDateText(text: string): boolean {
+  return DATE_PATTERN.test(text) && isGregorianDate(Number(text.slice(0, 4)), Number(text.slice(5, 7)), Number(text.slice(8, 10)));
+}
+
+/**
+ * 形状先由 DATE_TIME_PATTERN 整串匹配；日期、时分与偏移按固定位读取。
+ * 时 00–23，分秒 00–59；偏移分钟 00–59、绝对值不超过 14:00，-00:00 不表示任何时区，一律拒绝。
+ */
+function isDateTimeText(text: string): boolean {
+  if (!DATE_TIME_PATTERN.test(text) || !isDateText(text.slice(0, 10))) {
+    return false;
+  }
+  if (Number(text.slice(11, 13)) > 23 || Number(text.slice(14, 16)) > 59 || Number(text.slice(17, 19)) > 59) {
+    return false;
+  }
+  if (text.endsWith('Z')) {
+    return true;
+  }
+  const zone = text.slice(-6);
+  const minutes = Number(zone.slice(1, 3)) * 60 + Number(zone.slice(4, 6));
+  if (Number(zone.slice(4, 6)) > 59 || minutes > MAX_OFFSET_MINUTES) {
+    return false;
+  }
+  return !(zone.startsWith('-') && minutes === 0);
+}
+
+/** 一种受限格式的取值规则：给用户看的提示与对字符串原文的判定。 */
+interface FormatRule {
+  message: string;
+  accepts: (text: string) => boolean;
+}
+
+/**
+ * 受限格式的取值规则：只认 ASCII 数字并整串匹配，拒绝首尾空白含末尾换行；不裁剪、不转浮点、
+ * 不改写原文。提示语由渲染侧原样展示并播报，所以写成面向用户的说法。
+ */
+const FORMAT_RULES: Record<string, FormatRule> = {
+  decimal: { message: '请输入十进制数，例如 -12.30', accepts: (text) => DECIMAL_PATTERN.test(text) },
+  date: { message: '请输入有效日期，格式如 2026-12-20', accepts: isDateText },
+  'date-time': {
+    message: '请输入带时区的有效时间，格式如 2026-12-20T09:30:00+08:00',
+    accepts: isDateTimeText,
+  },
+};
+
+/**
+ * 按表单 Schema 核对取值格式的判定器：内联创建、快照、变更与来源签发共用这一处。
+ * 沿 properties 与 items 递归到实际叶子；带 format 的节点上只接受整串匹配的字符串，null 是未填，
+ * 空串、JSON 数字与其它类型一律非法。首个非法即返回指向数据根下该叶子的 INVALID_FIELD。
+ * 路径在数据里缺失与 null 同义：来源初值可以不带绑定的路径。
+ */
+function formatErrorBelow(schema: unknown, value: unknown, path: string): IUIError | null {
+  if (!isPlainObject(schema) || value === null || value === undefined) {
+    return null;
+  }
+  const format = schema.format;
+  // format 是模型给出的文本：只认自有键，原型链上的名字不是格式。
+  const rule = typeof format === 'string' && hasOwn(FORMAT_RULES, format) ? FORMAT_RULES[format] : undefined;
+  if (rule !== undefined && !(typeof value === 'string' && rule.accepts(value))) {
+    return fail('INVALID_FIELD', rule.message, { path, data: { format } });
+  }
+  if (Array.isArray(value)) {
+    const { items } = schema;
+    if (!isPlainObject(items)) {
+      return null;
+    }
+    for (let index = 0; index < value.length; index += 1) {
+      const error = formatErrorBelow(items, value[index], `${path}/${index}`);
+      if (error) {
+        return error;
+      }
+    }
+    return null;
+  }
+  const { properties } = schema;
+  if (!isPlainObject(properties) || !isPlainObject(value)) {
+    return null;
+  }
+  for (const [key, sub] of Object.entries(properties)) {
+    if (!hasOwn(value, key)) {
+      continue;
+    }
+    const error = formatErrorBelow(sub, value[key], `${path}/${key}`);
+    if (error) {
+      return error;
+    }
+  }
+  return null;
+}
+
+/**
+ * 视图里每张表单按绑定路径核对自己子树的取值格式，没有 bind 的表单核对整个数据对象。
+ * 只认 Form 组件的 schema；其余组件的 schema 是展示扩展，不产生取值约束。
+ */
+export function validateFormFormats(
+  components: readonly Component[],
+  data: Record<string, unknown>,
+): IUIError | null {
+  for (const component of components) {
+    if (component.type !== 'Form') {
+      continue;
+    }
+    const bind = typeof component.bind === 'string' ? component.bind : '';
+    const root = bind === '' ? data : resolvePointer(data, bind).value;
+    const error = formatErrorBelow(component.schema, root, bind);
+    if (error) {
+      return error;
+    }
+  }
+  return null;
+}
+
+/**
+ * 一条 set 的取值按表单 Schema 核对格式：指针落在哪张表单的绑定子树内，就从该表单在指针处的节点
+ * 往下递归，整对象与整数组替换因此逐叶核对。
+ */
+function formatErrorOfSet(
+  components: readonly Component[],
+  pointer: string,
+  value: unknown,
+): IUIError | null {
+  for (const component of components) {
+    if (component.type !== 'Form') {
+      continue;
+    }
+    const bind = typeof component.bind === 'string' ? component.bind : '';
+    if (bind !== '' && pointer !== bind && !pointer.startsWith(`${bind}/`)) {
+      continue;
+    }
+    const node =
+      pointer === bind
+        ? component.schema
+        : schemaNodeAt(component.schema, pointer.slice(bind.length + 1).split('/'));
+    const error = formatErrorBelow(node, value, pointer);
+    if (error) {
+      return error;
     }
   }
   return null;
@@ -2096,6 +2263,11 @@ function validateInlineView(
       error: fail('INVALID_FIELD', `同一路径的写权限声明冲突：${conflict}`, { path: conflict }),
     };
   }
+  // 取值格式是协议的值约束：按绑定路径核对当前数据，错误指向实际叶子。
+  const formatError = validateFormFormats(view.components, data);
+  if (formatError) {
+    return { ok: false, error: formatError };
+  }
   const normalized = normalizeFieldMeta(view, formRecords, declarations);
   return {
     ok: true,
@@ -3048,7 +3220,7 @@ function valueMatchesType(expected: DataType, value: unknown): boolean {
 }
 
 /**
- * 校验整批变更：路径必须已声明、类型必须相符，整批原子。
+ * 校验整批变更：路径必须已声明、类型必须相符、三种格式的取值必须合法；按变更顺序报首错，整批原子。
  */
 export function validateChanges(
   raw: unknown,
@@ -3090,6 +3262,10 @@ export function validateChanges(
         ok: false,
         error: fail('INVALID_FIELD', `变更值类型不符：${pointer}`, { path: pointer }),
       };
+    }
+    const formatError = formatErrorOfSet(view.components, pointer, change.value);
+    if (formatError) {
+      return { ok: false, error: formatError };
     }
   }
   return { ok: true, value: shapes.value };
