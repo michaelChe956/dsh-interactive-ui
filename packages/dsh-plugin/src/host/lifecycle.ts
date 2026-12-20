@@ -1,0 +1,329 @@
+/**
+ * 操作生命周期（P04）：发布对账、outbox 执行、崩溃恢复对账与到期清理。
+ *
+ * 与领域服务共用同一份宿主依赖。外部调用与消息投递永远在数据库事务之外按操作号执行；
+ * 每次结果都在事务里与 outbox 任务一并落库，崩溃后只按原快照与原操作号补做或对账：
+ * 结果未知时不重发，下游幂等才补做，否则保持未知交由对账。
+ */
+import { nextOperationStatus, nextSurfaceStatus, type OperationEvent, type ProviderResult, type SurfaceEvent } from '@iui/core';
+import type { HostEvent, IUIErrorCode, OperationStatus } from '@iui/protocol';
+import { IUI_ERRORS } from '@iui/protocol';
+import { withStatus } from './card-material.js';
+import { OUTBOX_BATCH, PENDING_PUBLISH_TIMEOUT_MS } from './constants.js';
+import { isPlainObject, type OperationRecord, type OutboxTask } from './operations.js';
+import type { SurfaceRecord } from './operations.js';
+import { scopeOf, type DeliveryMessage, type HostContext, type HostNotice } from './service.js';
+
+/** 一条已提交的 tool/result，作为发布或刷新卡片的证据。 */
+export interface ResultEvidence {
+  sessionId: string;
+  seq: number;
+  callId: string;
+  toolName: string;
+  isError: boolean;
+}
+
+/** 操作结果对应的卡片事件：终结型写操作由它驱动卡片从提交中走向终态或回到开放。 */
+const SURFACE_EVENT_BY_STATUS: Readonly<Record<OperationStatus, SurfaceEvent>> = {
+  succeeded: 'confirmed',
+  partial: 'reconcile_partial',
+  failed: 'rejected',
+  unknown: 'uncertain',
+  pending: 'submit',
+};
+
+/** 对账结果对应的操作事件；unknown 只接受这三条对账边。 */
+const RECONCILE_EVENT_BY_STATUS: Partial<Record<OperationStatus, OperationEvent>> = {
+  succeeded: 'reconcile_ok',
+  partial: 'reconcile_partial',
+  failed: 'reconcile_none',
+};
+
+export class OperationLifecycle {
+  private readonly context: HostContext;
+  private running: Promise<void> | null = null;
+
+  constructor(context: HostContext) {
+    this.context = context;
+  }
+
+  private get store() {
+    return this.context.store;
+  }
+
+  private emit(sessionId: string, event: HostEvent): void {
+    try {
+      this.context.notify({ sessionId, event } satisfies HostNotice);
+    } catch {
+      // 通知失败不影响已提交的写入
+    }
+  }
+
+  /**
+   * 发布对账：只有匹配会话、工具名与调用 ID 的已提交成功 tool/result 才把待核对的创建发布成卡片。
+   * 失败的结果不提升：待核对的创建连同数据一起删除，锚点记为失败；已发布的卡片不因后续结果回退。
+   */
+  async publishResult(evidence: ResultEvidence): Promise<void> {
+    const scope = scopeOf(evidence.sessionId);
+    const anchor = await this.store.getAnchorByCall(scope, evidence.callId);
+    if (anchor === null || anchor.createToolName !== evidence.toolName || anchor.publication !== 'pending') return;
+    const now = this.context.now();
+    if (evidence.isError) {
+      await this.store.transaction(async (tx) => {
+        tx.deleteSurface(scope, anchor.surfaceId);
+        tx.updateAnchor(scope, anchor.createCallId, 'pending', { ...anchor, publication: 'failed', updatedAt: now });
+      });
+      return;
+    }
+    await this.store.transaction(async (tx) => {
+      const record = tx.getSurface(scope, anchor.surfaceId);
+      if (record === null) return;
+      tx.updateSurface(scope, anchor.surfaceId, record.revision, { ...record, publication: 'published', updatedAt: now });
+      tx.updateAnchor(scope, anchor.createCallId, 'pending', {
+        ...anchor,
+        publication: 'published',
+        resultSeq: evidence.seq,
+        updatedAt: now,
+      });
+    });
+    this.emit(evidence.sessionId, { type: 'ui_created', surfaceId: anchor.surfaceId, revision: 1 });
+  }
+
+  /** 会话在本进程里变活跃时，用它已加载的日志给该会话的待核对创建对账；没有证据的保持待核对。 */
+  async reconcileSession(session: { id: string; events(): readonly { seq: number; type: string; data: unknown }[] }): Promise<void> {
+    const pending = (await this.store.transaction((tx) => Promise.resolve(tx.listAnchors('pending')))).filter(
+      (anchor) => anchor.scope.sessionId === session.id,
+    );
+    if (pending.length === 0) return;
+    for (const anchor of pending) {
+      const hit = session
+        .events()
+        .find((event) => event.type === 'tool/result' && toolCallIdOf(event.data) === anchor.createCallId);
+      if (hit === undefined) continue;
+      await this.publishResult({
+        sessionId: session.id,
+        seq: hit.seq,
+        callId: anchor.createCallId,
+        toolName: anchor.createToolName,
+        isError: toolResultFailed(hit.data),
+      });
+    }
+  }
+
+  /** 到期与未发布清理：读不续期；待核对超过上限的创建连同数据一起删除。 */
+  async cleanupExpired(): Promise<void> {
+    const now = this.context.now();
+    for (const record of await this.store.transaction((tx) => Promise.resolve(tx.listSurfaces()))) {
+      if (record.publication === 'pending') {
+        if (now >= record.createdAt + PENDING_PUBLISH_TIMEOUT_MS) await this.abandon(record, now);
+        continue;
+      }
+      if (record.status === 'open' && record.expiresAt !== null && now >= record.expiresAt) {
+        const expired = withStatus(record, 'expired', now);
+        const done = await this.store.transaction(async (tx) =>
+          tx.updateSurface(record.scope, record.surfaceId, record.revision, expired),
+        );
+        if (done) {
+          this.emit(record.scope.sessionId, { type: 'ui_closed', surfaceId: record.surfaceId, revision: expired.revision });
+        }
+      }
+    }
+  }
+
+  /** 放弃一条待核对的创建：删除卡片数据，锚点记为失败。 */
+  private async abandon(record: SurfaceRecord, now: number): Promise<void> {
+    await this.store.transaction(async (tx) => {
+      tx.deleteSurface(record.scope, record.surfaceId);
+      const anchor = tx.getAnchorByCall(record.scope, record.createCallId);
+      if (anchor !== null && anchor.publication === 'pending') {
+        tx.updateAnchor(record.scope, record.createCallId, 'pending', { ...anchor, publication: 'failed', updatedAt: now });
+      }
+    });
+  }
+
+  /** 领取并执行已登记的操作。同一时刻只有一个执行循环；并发调用等待同一个循环。 */
+  runOutbox(): Promise<void> {
+    if (this.running !== null) return this.running;
+    const run = this.drain().finally(() => {
+      this.running = null;
+    });
+    this.running = run;
+    return run;
+  }
+
+  private async drain(): Promise<void> {
+    for (;;) {
+      const tasks = await this.store.claimOutbox(OUTBOX_BATCH, this.context.now());
+      if (tasks.length === 0) return;
+      for (const task of tasks) await this.executeTask(task);
+    }
+  }
+
+  private async executeTask(task: OutboxTask): Promise<void> {
+    const operation = await this.store.getOperation(task.scope, task.surfaceId, task.operationId);
+    if (operation === null || operation.status !== 'pending') {
+      await this.store.completeOutbox(task, this.context.now());
+      return;
+    }
+    const result = operation.kind === 'agent' ? await this.deliver(operation) : await this.context.providers.executeFrozen(operation);
+    await this.settle(operation, result, task);
+  }
+
+  /**
+   * agent 动作的投递：只投递到卡片所属会话，目标是该会话活着的 Agent。
+   * 消息 ID 由操作号确定：还在收件箱或已进入日志都算已投递，不重复排队。
+   */
+  private async deliver(operation: OperationRecord): Promise<ProviderResult> {
+    const message = deliveryMessageOf(operation);
+    const target = this.context.deliveryTarget?.(operation.scope.sessionId);
+    if (message === null) {
+      return { status: 'failed', receipt: { code: 'HOST_UNAVAILABLE', message: '受理时没有冻结投递消息' } };
+    }
+    if (target === undefined) {
+      return { status: 'failed', receipt: { code: 'RUN_NOT_ACTIVE', message: '会话未激活，请先恢复会话再继续' } };
+    }
+    try {
+      if (target.inboxHas(message.id) || target.logHasMessage(message.id)) {
+        return { status: 'succeeded', receipt: { delivered: true, messageId: message.id } };
+      }
+      target.deliver(message);
+      return { status: 'succeeded', receipt: { delivered: true, messageId: message.id } };
+    } catch (error) {
+      // 投递抛错时不知道是否已入队：按未知处理，由对账按消息 ID 核对
+      return { status: 'unknown', receipt: { reason: error instanceof Error ? error.message : String(error) } };
+    }
+  }
+
+  /**
+   * 把一次执行结果落库：操作进入对应状态，终结型写操作同时驱动卡片状态，
+   * 与 outbox 任务的完成在同一事务里提交。状态版本按期望值条件更新，低版本不倒退。
+   */
+  private async settle(operation: OperationRecord, result: ProviderResult, task: OutboxTask | null): Promise<void> {
+    const from = operation.status;
+    const status = result.status;
+    const event = from === 'unknown' ? RECONCILE_EVENT_BY_STATUS[status] : status;
+    if (event === undefined) return;
+    const transition = nextOperationStatus(from, event);
+    if (!transition.ok) throw new HostTransitionError(transition.error.code, transition.error.message);
+    const now = this.context.now();
+    const updated: OperationRecord = {
+      ...operation,
+      status: transition.value,
+      statusVersion: operation.statusVersion + 1,
+      receipt: result.receipt ?? null,
+      items: (result.items ?? []).map((item) => ({ ...item })),
+      errorCode: transition.value === 'unknown' ? 'OUTCOME_UNKNOWN' : transition.value === 'failed' ? failureCodeOf(result) : null,
+      updatedAt: now,
+    };
+    const surface = await this.store.getSurface(operation.scope, operation.surfaceId);
+    let surfaceEvent: SurfaceEvent | undefined;
+    if (surface !== null && operation.kind === 'tool' && this.context.providers.bindingFor(operation.actionId)?.terminal === true) {
+      // 终结型写操作：提交中等结果，待核对等对账；其余状态不接受操作结果驱动
+      if (surface.status === 'submitting' || surface.status === 'uncertain') surfaceEvent = SURFACE_EVENT_BY_STATUS[transition.value];
+    }
+    const moved = surface !== null && surfaceEvent !== undefined ? nextSurfaceStatus(surface.status, surfaceEvent) : null;
+    if (moved !== null && !moved.ok) throw new HostTransitionError(moved.error.code, moved.error.message);
+    const nextSurface = surface !== null && moved?.ok ? withStatus(surface, moved.value, now) : null;
+    await this.store.transaction(async (tx) => {
+      if (!tx.updateOperation(operation.scope, operation.surfaceId, operation.operationId, operation.statusVersion, updated)) return;
+      if (nextSurface !== null && surface !== null) {
+        tx.updateSurface(surface.scope, surface.surfaceId, surface.revision, nextSurface);
+      }
+      if (task !== null) tx.completeOutbox(task, now);
+    });
+    this.emit(operation.scope.sessionId, {
+      type: 'ui_operation',
+      surfaceId: operation.surfaceId,
+      revision: nextSurface?.revision ?? surface?.revision ?? operation.baseRevision,
+      operationId: operation.operationId,
+      statusVersion: updated.statusVersion,
+    });
+  }
+
+  /**
+   * 崩溃恢复：待补做的操作重新登记执行任务，结果未知的按原操作号对账；未知不重发。
+   * - unknown 的 agent 投递按消息 ID 核对原会话；unknown 的业务动作只对账，不重发；
+   * - pending 且下游幂等的业务动作补做；不幂等的保持 pending 不重发，记为结果未知；
+   * - pending 的 agent 投递按消息 ID 幂等补做。
+   */
+  async reconcile(): Promise<void> {
+    for (const item of this.store.listRecoverable(this.context.now())) {
+      const operation = await this.store.getOperation(item.scope, item.surfaceId, item.operationId);
+      if (operation === null) continue;
+      if (operation.status === 'unknown') {
+        const result = operation.kind === 'agent' ? await this.deliver(operation) : await this.context.providers.reconcile(operation);
+        if (result.status !== 'unknown') await this.settle(operation, result, null);
+        continue;
+      }
+      const binding = this.context.providers.bindingFor(operation.actionId);
+      const safe = operation.kind === 'agent' || binding?.idempotent === true;
+      if (!safe) {
+        // 不幂等的下游不补做：保持待核对，等有权限的人按原操作号处理
+        await this.settle(operation, { status: 'unknown', receipt: { code: 'OUTCOME_UNKNOWN' } }, null);
+        continue;
+      }
+      await this.store.transaction(async (tx) => {
+        tx.enqueueOutbox({
+          kind: 'execute',
+          scope: item.scope,
+          surfaceId: item.surfaceId,
+          operationId: item.operationId,
+          payload: {},
+          claimEpoch: 0,
+          attempt: 0,
+          claimUntil: null,
+          createdAt: this.context.now(),
+          completedAt: null,
+        });
+      });
+    }
+    await this.runOutbox();
+  }
+}
+
+function toolCallIdOf(data: unknown): string | undefined {
+  if (!isPlainObject(data) || !isPlainObject(data.message)) return undefined;
+  return typeof data.message.toolCallId === 'string' ? data.message.toolCallId : undefined;
+}
+
+function toolResultFailed(data: unknown): boolean {
+  return isPlainObject(data) && isPlainObject(data.message) && data.message.isError === true;
+}
+
+/** 从操作记录里取出受理时冻结的投递消息；形状不对视为没有。 */
+export function deliveryMessageOf(operation: OperationRecord): DeliveryMessage | null {
+  const delivery = operation.delivery;
+  if (!isPlainObject(delivery) || !isPlainObject(delivery.message)) return null;
+  const message = delivery.message;
+  if (
+    typeof message.id !== 'string' ||
+    message.id.length === 0 ||
+    message.role !== 'user' ||
+    !isPlainObject(message.source) ||
+    message.source.kind !== 'user' ||
+    !Array.isArray(message.content) ||
+    message.content.length !== 1 ||
+    !isPlainObject(message.content[0]) ||
+    message.content[0].type !== 'text' ||
+    typeof message.content[0].text !== 'string'
+  ) {
+    return null;
+  }
+  const text = message.content[0].text as string;
+  return { id: message.id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] };
+}
+
+function failureCodeOf(result: ProviderResult): IUIErrorCode | null {
+  const code = isPlainObject(result.receipt) ? result.receipt.code : undefined;
+  return typeof code === 'string' && Object.hasOwn(IUI_ERRORS, code) ? (code as IUIErrorCode) : null;
+}
+
+/** 状态机拒绝了结果对应的事件：属于宿主内部错误，不让它被当成普通失败吞掉。 */
+class HostTransitionError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'HostTransitionError';
+    this.code = code;
+  }
+}

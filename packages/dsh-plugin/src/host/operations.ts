@@ -12,7 +12,6 @@ import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import { canonicalize, IUI_ERRORS } from '@iui/protocol';
 import type {
   ActionKind,
-  ActionRequest,
   IUIErrorCode,
   IUIError,
   Issue,
@@ -20,7 +19,6 @@ import type {
   Scope,
   SurfaceSnapshot,
   SurfaceStatus,
-  View,
 } from '@iui/protocol';
 import type { ConfirmationRecord, PreparedOperation } from '@iui/core';
 
@@ -55,10 +53,12 @@ export interface SurfaceRecord {
   /** 创建这次卡片的工具调用标识；重放同一调用只返回第一次保存的回执。 */
   createCallId: string;
   createToolName: string;
+  /** 模板卡的模板引用（id@version）；内联卡为 null。 */
+  templateRef: string | null;
   revision: number;
   status: SurfaceStatus;
   publication: Publication;
-  /** 当前公开快照；revision 与 status 与本记录的同名字段一致。 */
+  /** 当前公开快照；revision 与 status 与本记录的同名字段一致。不含预检与回执，它们另行组合。 */
   snapshot: SurfaceSnapshot;
   /** 同卡获准的不可变初值，重开历史时注入控制器。 */
   initialData: Record<string, unknown>;
@@ -77,6 +77,8 @@ export interface AnchorRecord {
   surfaceId: string;
   createToolName: string;
   publication: Publication;
+  /** 创建命令完整参数的摘要：同一创建调用号带了不同内容即为冲突。 */
+  requestDigest: string;
   /** 已提交的成功 tool/result 序号；尚未发布时为 null。 */
   resultSeq: number | null;
   createdAt: number;
@@ -135,6 +137,8 @@ export interface OperationRecord {
   paramsDigest: string;
   requiredWarningIds: string[];
   acknowledgedWarningIds: string[];
+  /** agent 投递在受理时冻结的消息；其他动作为 null。 */
+  delivery: Record<string, unknown> | null;
   prepareId: string | null;
   status: OperationStatus;
   /** 单调递增；重试与回执按它去重。 */
@@ -156,6 +160,8 @@ export interface MutationRecord {
   baseRevision: number;
   requestDigest: string;
   resultRevision: number;
+  /** 这次保存成功时的公开快照；重试同一变更时原样返回。 */
+  result: SurfaceSnapshot;
   createdAt: number;
 }
 
@@ -170,22 +176,6 @@ export interface ValidationRecord {
   issues: Issue[];
   /** ISO 时刻。 */
   expiresAt: string;
-}
-
-/** 来源引用记录：绑定主体与会话，默认 15 分钟有效，带模板与源版本。 */
-export interface SourceRecord {
-  scope: Scope;
-  sourceRef: string;
-  templateId: string;
-  templateVersion: string;
-  sourceVersion: string;
-  data: Record<string, unknown>;
-  view: View;
-  actions: ActionRequest[];
-  issues: Issue[];
-  createdAt: number;
-  /** 到期时刻（毫秒）。 */
-  expiresAt: number;
 }
 
 export type OutboxKind = 'execute' | 'reconcile';
@@ -222,11 +212,19 @@ export interface OperationTx {
   /** 按期望版本条件更新；影响一行返回 true，版本不符返回 false。 */
   updateSurface(scope: Scope, surfaceId: string, expectedRevision: number, next: SurfaceRecord): boolean;
   deleteSurface(scope: Scope, surfaceId: string): boolean;
+  /** 全部卡片，按创建时间升序；供到期清理与发布对账使用。 */
+  listSurfaces(): SurfaceRecord[];
   getAnchorByCall(scope: Scope, createCallId: string): AnchorRecord | null;
   putAnchor(record: AnchorRecord): void;
   /** 按期望发布状态条件更新。 */
   updateAnchor(scope: Scope, createCallId: string, expected: Publication, next: AnchorRecord): boolean;
+  /** 指定发布状态的全部锚点，按创建时间升序。 */
+  listAnchors(publication: Publication): AnchorRecord[];
   getPrepare(scope: Scope, surfaceId: string, prepareId: string): PrepareRecord | null;
+  /** 按确认引用找准备记录。 */
+  getPrepareByConfirmation(scope: Scope, surfaceId: string, confirmationRef: string): PrepareRecord | null;
+  /** 同卡片同动作里数据版本最高、最新的一条准备记录。 */
+  latestPrepare(scope: Scope, surfaceId: string, actionId: string): PrepareRecord | null;
   putPrepare(record: PrepareRecord): void;
   /** 一次性消费确认；影响一行返回 true。 */
   consumePrepare(scope: Scope, surfaceId: string, prepareId: string): boolean;
@@ -250,8 +248,6 @@ export interface OperationTx {
   /** 数据版本最高的一条预检。 */
   latestValidation(scope: Scope, surfaceId: string): ValidationRecord | null;
   putValidation(record: ValidationRecord): void;
-  getSource(scope: Scope, sourceRef: string): SourceRecord | null;
-  putSource(record: SourceRecord): void;
   /** 同一 (kind, 范围, 卡片, 操作号) 已存在时视为幂等，不报错也不覆盖已有行。 */
   enqueueOutbox(task: OutboxTask): void;
   getOutboxTask(key: OutboxKey): OutboxTask | null;
@@ -277,7 +273,6 @@ export interface OperationStore {
   listOperations(scope: Scope, surfaceId: string): Promise<OperationRecord[]>;
   getMutation(scope: Scope, surfaceId: string, mutationId: string): Promise<MutationRecord | null>;
   latestValidation(scope: Scope, surfaceId: string): Promise<ValidationRecord | null>;
-  getSource(scope: Scope, sourceRef: string): Promise<SourceRecord | null>;
   /** 领取未完成且租约空闲的任务；同一事务里抬高 attempt 与 claim_epoch 并设置新租约。 */
   claimOutbox(limit: number, now: number): Promise<OutboxTask[]>;
   completeOutbox(key: OutboxKey, now: number): Promise<void>;
@@ -401,7 +396,8 @@ function scopeArgs(scope: Scope): [string, string, string] {
   ];
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+/** 包内唯一的外部形状守卫：调用方改不动它的判定。 */
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
@@ -494,12 +490,6 @@ function snapshotFromRow(row: Row): SurfaceSnapshot {
   return snapshot as unknown as SurfaceSnapshot;
 }
 
-/** 内联或模板视图的共同判据：modes 是数组，且带 root 或 template 之一。 */
-function isView(value: unknown): boolean {
-  if (!isPlainObject(value) || !Array.isArray(value.modes)) return false;
-  return typeof value.root === 'string' || typeof value.template === 'string';
-}
-
 /** 错误码只认协议错误码表里的取值。 */
 function errorCodeFromRow(row: Row): IUIErrorCode | null {
   const value = rowTextOrNull(row, 'error_code');
@@ -518,6 +508,7 @@ function surfaceFromRow(row: Row): SurfaceRecord {
     surfaceId: rowText(row, 'surface_id'),
     createCallId: rowText(row, 'create_call_id'),
     createToolName: rowText(row, 'create_tool_name'),
+    templateRef: rowTextOrNull(row, 'template_ref'),
     revision: rowInt(row, 'revision'),
     status: rowEnum<SurfaceStatus>(row, 'status', SURFACE_STATUS_TABLE),
     publication: rowEnum<Publication>(row, 'publication', PUBLICATION_TABLE),
@@ -537,6 +528,7 @@ function anchorFromRow(row: Row): AnchorRecord {
     surfaceId: rowText(row, 'surface_id'),
     createToolName: rowText(row, 'create_tool_name'),
     publication: rowEnum<Publication>(row, 'publication', PUBLICATION_TABLE),
+    requestDigest: rowText(row, 'request_digest'),
     resultSeq: rowIntOrNull(row, 'result_seq'),
     createdAt: rowInt(row, 'created_at'),
     updatedAt: rowInt(row, 'updated_at'),
@@ -587,6 +579,7 @@ function operationFromRow(row: Row): OperationRecord {
     paramsDigest: rowText(row, 'params_digest'),
     requiredWarningIds: rowStrings(row, 'required_warning_ids_json'),
     acknowledgedWarningIds: rowStrings(row, 'acknowledged_warning_ids_json'),
+    delivery: row.delivery_json === null ? null : rowObject(row, 'delivery_json'),
     prepareId: rowTextOrNull(row, 'prepare_id'),
     status: rowEnum<OperationStatus>(row, 'status', OPERATION_STATUS_TABLE),
     statusVersion: rowInt(row, 'status_version'),
@@ -607,6 +600,7 @@ function mutationFromRow(row: Row): MutationRecord {
     baseRevision: rowInt(row, 'base_revision'),
     requestDigest: rowText(row, 'request_digest'),
     resultRevision: rowInt(row, 'result_revision'),
+    result: snapshotFromRow({ ...row, snapshot_json: rowText(row, 'result_json') }),
     createdAt: rowInt(row, 'created_at'),
   };
 }
@@ -623,28 +617,6 @@ function validationFromRow(row: Row): ValidationRecord {
     ruleVersion: rowText(row, 'rule_version'),
     issues,
     expiresAt: rowText(row, 'expires_at'),
-  };
-}
-
-function sourceFromRow(row: Row): SourceRecord {
-  const storedView = rowObject(row, 'view_json');
-  if (!isView(storedView)) throw corruptRow('view_json');
-  // 视图、动作清单与问题列表由宿主展开模板时按协议生成
-  const view = storedView as unknown as View;
-  const actions = rowArray(row, 'actions_json') as ActionRequest[];
-  const issues = rowArray(row, 'issues_json') as Issue[];
-  return {
-    scope: scopeOfRow(row),
-    sourceRef: rowText(row, 'source_ref'),
-    templateId: rowText(row, 'template_id'),
-    templateVersion: rowText(row, 'template_version'),
-    sourceVersion: rowText(row, 'source_version'),
-    data: rowObject(row, 'data_json'),
-    view,
-    actions,
-    issues,
-    createdAt: rowInt(row, 'created_at'),
-    expiresAt: rowInt(row, 'expires_at'),
   };
 }
 
@@ -712,6 +684,7 @@ function assertSurface(record: SurfaceRecord): void {
   assertText(record.surfaceId, '卡片 ID');
   assertText(record.createCallId, '创建调用标识');
   assertText(record.createToolName, '创建工具名');
+  if (record.templateRef !== null) assertText(record.templateRef, '模板引用');
   assertRevision(record.revision, '卡片版本');
   assertTimestamp(record.createdAt, '创建时刻');
   assertTimestamp(record.updatedAt, '更新时刻');
@@ -729,6 +702,7 @@ function assertAnchor(record: AnchorRecord): void {
   assertText(record.createCallId, '创建调用标识');
   assertText(record.surfaceId, '卡片 ID');
   assertText(record.createToolName, '创建工具名');
+  assertText(record.requestDigest, '创建请求摘要');
   assertTimestamp(record.createdAt, '创建时刻');
   assertTimestamp(record.updatedAt, '更新时刻');
   if (record.resultSeq !== null) assertRevision(record.resultSeq, '结果序号');
@@ -778,6 +752,7 @@ function assertMutation(record: MutationRecord): void {
   assertRevision(record.baseRevision, '基线版本');
   assertRevision(record.resultRevision, '结果版本');
   assertText(record.requestDigest, '请求摘要');
+  if (!isPlainObject(record.result)) throw new HostStoreError('INVALID_FIELD', '变更记录的结果快照必须是对象', 'bad_result');
   assertTimestamp(record.createdAt, '创建时刻');
 }
 
@@ -791,16 +766,6 @@ function assertValidation(record: ValidationRecord): void {
   if (typeof record.expiresAt !== 'string' || Number.isNaN(Date.parse(record.expiresAt))) {
     throw new HostStoreError('INVALID_FIELD', '预检期限必须是可解析的 ISO 时刻', 'bad_expiry');
   }
-}
-
-function assertSource(record: SourceRecord): void {
-  scopeArgs(record.scope);
-  assertText(record.sourceRef, '来源引用');
-  assertText(record.templateId, '模板 ID');
-  assertText(record.templateVersion, '模板版本');
-  assertText(record.sourceVersion, '来源版本');
-  assertTimestamp(record.createdAt, '创建时刻');
-  assertTimestamp(record.expiresAt, '到期时刻');
 }
 
 function assertOutbox(task: OutboxTask): void {
@@ -828,15 +793,15 @@ function assertSameKey(scope: Scope, id: string, recordScope: Scope, recordId: s
 }
 
 const SURFACE_COLUMNS = `tenant_id, actor_id, session_id, surface_id, create_call_id, create_tool_name,
-  revision, status, publication, snapshot_json, initial_json, protected_json, created_at, updated_at, expires_at`;
+  template_ref, revision, status, publication, snapshot_json, initial_json, protected_json, created_at, updated_at, expires_at`;
 const PREPARE_COLUMNS = `tenant_id, actor_id, session_id, surface_id, prepare_id, action_id, data_revision,
   binding_version, source_version, rule_version, frozen_input, params_json, params_digest, issues_json,
   warnings_json, warning_ids_json, warnings_digest, confirmation_ref, confirmation_expires_at, consumed,
   superseded, created_at`;
 const OPERATION_COLUMNS = `tenant_id, actor_id, session_id, surface_id, operation_id, action_id, kind,
   base_revision, request_digest, frozen_input, params_json, params_digest, required_warning_ids_json,
-  acknowledged_warning_ids_json, prepare_id, status, status_version, downstream_request_id, receipt_json,
-  items_json, error_code, created_at, updated_at`;
+  acknowledged_warning_ids_json, delivery_json, prepare_id, status, status_version, downstream_request_id,
+  receipt_json, items_json, error_code, created_at, updated_at`;
 const OUTBOX_COLUMNS = `kind, tenant_id, actor_id, session_id, surface_id, operation_id, payload_json,
   claim_epoch, attempt, claim_until, created_at, completed_at`;
 const SCOPE_WHERE = 'tenant_id = ? AND actor_id = ? AND session_id = ?';
@@ -915,11 +880,12 @@ export class RecordTables implements OperationTx {
   putSurface(record: SurfaceRecord): void {
     assertSurface(record);
     this.run(
-      `INSERT INTO surfaces (${SURFACE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO surfaces (${SURFACE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ...scopeArgs(record.scope),
       record.surfaceId,
       record.createCallId,
       record.createToolName,
+      record.templateRef,
       record.revision,
       record.status,
       record.publication,
@@ -938,11 +904,12 @@ export class RecordTables implements OperationTx {
     assertSameKey(scope, surfaceId, next.scope, next.surfaceId, '卡片 ID');
     return hitOne(
       this.run(
-        `UPDATE surfaces SET create_call_id = ?, create_tool_name = ?, revision = ?, status = ?, publication = ?,
+        `UPDATE surfaces SET create_call_id = ?, create_tool_name = ?, template_ref = ?, revision = ?, status = ?, publication = ?,
            snapshot_json = ?, initial_json = ?, protected_json = ?, created_at = ?, updated_at = ?, expires_at = ?
          WHERE ${SCOPE_WHERE} AND surface_id = ? AND revision = ?`,
         next.createCallId,
         next.createToolName,
+        next.templateRef,
         next.revision,
         next.status,
         next.publication,
@@ -967,6 +934,19 @@ export class RecordTables implements OperationTx {
     );
   }
 
+  listSurfaces(): SurfaceRecord[] {
+    return this.all(`SELECT ${SURFACE_COLUMNS} FROM surfaces ORDER BY created_at, rowid`).map(surfaceFromRow);
+  }
+
+  listAnchors(publication: Publication): AnchorRecord[] {
+    if (!isMember(PUBLICATION_TABLE, publication)) {
+      throw new HostStoreError('INVALID_FIELD', '发布状态不在允许的取值内', 'bad_status');
+    }
+    return this.all('SELECT * FROM anchors WHERE publication = ? ORDER BY created_at, rowid', publication).map(
+      anchorFromRow,
+    );
+  }
+
   getAnchorByCall(scope: Scope, createCallId: string): AnchorRecord | null {
     const row = this.one(
       `SELECT * FROM anchors WHERE ${SCOPE_WHERE} AND create_call_id = ?`,
@@ -980,12 +960,13 @@ export class RecordTables implements OperationTx {
     assertAnchor(record);
     this.run(
       `INSERT INTO anchors (tenant_id, actor_id, session_id, create_call_id, surface_id, create_tool_name,
-         publication, result_seq, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         publication, request_digest, result_seq, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ...scopeArgs(record.scope),
       record.createCallId,
       record.surfaceId,
       record.createToolName,
       record.publication,
+      record.requestDigest,
       record.resultSeq,
       record.createdAt,
       record.updatedAt,
@@ -1000,12 +981,13 @@ export class RecordTables implements OperationTx {
     assertSameKey(scope, createCallId, next.scope, next.createCallId, '创建调用标识');
     return hitOne(
       this.run(
-        `UPDATE anchors SET surface_id = ?, create_tool_name = ?, publication = ?, result_seq = ?,
+        `UPDATE anchors SET surface_id = ?, create_tool_name = ?, publication = ?, request_digest = ?, result_seq = ?,
            created_at = ?, updated_at = ?
          WHERE ${SCOPE_WHERE} AND create_call_id = ? AND publication = ?`,
         next.surfaceId,
         next.createToolName,
         next.publication,
+        next.requestDigest,
         next.resultSeq,
         next.createdAt,
         next.updatedAt,
@@ -1022,6 +1004,28 @@ export class RecordTables implements OperationTx {
       ...scopeArgs(scope),
       assertText(surfaceId, '卡片 ID'),
       assertText(prepareId, '准备标识'),
+    );
+    return row === undefined ? null : prepareFromRow(row);
+  }
+
+  getPrepareByConfirmation(scope: Scope, surfaceId: string, confirmationRef: string): PrepareRecord | null {
+    const row = this.one(
+      `SELECT ${PREPARE_COLUMNS} FROM prepares WHERE ${SCOPE_WHERE} AND surface_id = ? AND confirmation_ref = ?`,
+      ...scopeArgs(scope),
+      assertText(surfaceId, '卡片 ID'),
+      assertText(confirmationRef, '确认引用'),
+    );
+    return row === undefined ? null : prepareFromRow(row);
+  }
+
+  latestPrepare(scope: Scope, surfaceId: string, actionId: string): PrepareRecord | null {
+    const row = this.one(
+      `SELECT ${PREPARE_COLUMNS} FROM prepares
+       WHERE ${SCOPE_WHERE} AND surface_id = ? AND action_id = ?
+       ORDER BY data_revision DESC, created_at DESC, rowid DESC LIMIT 1`,
+      ...scopeArgs(scope),
+      assertText(surfaceId, '卡片 ID'),
+      assertText(actionId, '动作 ID'),
     );
     return row === undefined ? null : prepareFromRow(row);
   }
@@ -1095,7 +1099,7 @@ export class RecordTables implements OperationTx {
     assertOperation(record);
     this.run(
       `INSERT INTO operations (${OPERATION_COLUMNS})
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ...scopeArgs(record.scope),
       record.surfaceId,
       record.operationId,
@@ -1108,6 +1112,7 @@ export class RecordTables implements OperationTx {
       record.paramsDigest,
       jsonText(record.requiredWarningIds, '必需警告'),
       jsonText(record.acknowledgedWarningIds, '已确认警告'),
+      record.delivery === null ? null : jsonText(record.delivery, '投递消息'),
       record.prepareId,
       record.status,
       record.statusVersion,
@@ -1138,8 +1143,8 @@ export class RecordTables implements OperationTx {
       this.run(
         `UPDATE operations SET action_id = ?, kind = ?, base_revision = ?, request_digest = ?, frozen_input = ?,
            params_json = ?, params_digest = ?, required_warning_ids_json = ?, acknowledged_warning_ids_json = ?,
-           prepare_id = ?, status = ?, status_version = ?, downstream_request_id = ?, receipt_json = ?,
-           items_json = ?, error_code = ?, created_at = ?, updated_at = ?
+           delivery_json = ?, prepare_id = ?, status = ?, status_version = ?, downstream_request_id = ?,
+           receipt_json = ?, items_json = ?, error_code = ?, created_at = ?, updated_at = ?
          WHERE ${SCOPE_WHERE} AND surface_id = ? AND operation_id = ? AND status_version = ?`,
         next.actionId,
         next.kind,
@@ -1150,6 +1155,7 @@ export class RecordTables implements OperationTx {
         next.paramsDigest,
         jsonText(next.requiredWarningIds, '必需警告'),
         jsonText(next.acknowledgedWarningIds, '已确认警告'),
+        next.delivery === null ? null : jsonText(next.delivery, '投递消息'),
         next.prepareId,
         next.status,
         next.statusVersion,
@@ -1190,13 +1196,14 @@ export class RecordTables implements OperationTx {
     assertMutation(record);
     this.run(
       `INSERT INTO mutations (tenant_id, actor_id, session_id, surface_id, mutation_id, base_revision,
-         request_digest, result_revision, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         request_digest, result_revision, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ...scopeArgs(record.scope),
       record.surfaceId,
       record.mutationId,
       record.baseRevision,
       record.requestDigest,
       record.resultRevision,
+      jsonText(record.result, '变更结果快照'),
       record.createdAt,
     );
   }
@@ -1232,35 +1239,6 @@ export class RecordTables implements OperationTx {
       record.sourceVersion,
       record.ruleVersion,
       jsonText(record.issues, '预检问题'),
-      record.expiresAt,
-    );
-  }
-
-  getSource(scope: Scope, sourceRef: string): SourceRecord | null {
-    const row = this.one(
-      `SELECT * FROM sources WHERE ${SCOPE_WHERE} AND source_ref = ?`,
-      ...scopeArgs(scope),
-      assertText(sourceRef, '来源引用'),
-    );
-    return row === undefined ? null : sourceFromRow(row);
-  }
-
-  putSource(record: SourceRecord): void {
-    assertSource(record);
-    this.run(
-      `INSERT INTO sources (tenant_id, actor_id, session_id, source_ref, template_id, template_version,
-         source_version, data_json, view_json, actions_json, issues_json, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ...scopeArgs(record.scope),
-      record.sourceRef,
-      record.templateId,
-      record.templateVersion,
-      record.sourceVersion,
-      jsonText(record.data, '来源数据'),
-      jsonText(record.view, '来源视图'),
-      jsonText(record.actions, '来源动作'),
-      jsonText(record.issues, '来源问题'),
-      record.createdAt,
       record.expiresAt,
     );
   }

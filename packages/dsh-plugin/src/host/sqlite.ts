@@ -18,6 +18,7 @@ import type { Scope } from '@iui/protocol';
 import {
   claimOutboxRows,
   HostStoreError,
+  isPlainObject,
   listRecoverableRows,
   RecordTables,
   type AnchorRecord,
@@ -29,7 +30,6 @@ import {
   type OutboxTask,
   type PrepareRecord,
   type RecoverableOperation,
-  type SourceRecord,
   type SurfaceRecord,
   type ValidationRecord,
 } from './operations.js';
@@ -49,7 +49,6 @@ export {
   type PrepareRecord,
   type Publication,
   type RecoverableOperation,
-  type SourceRecord,
   type SurfaceRecord,
   type ValidationRecord,
 } from './operations.js';
@@ -100,6 +99,7 @@ CREATE TABLE surfaces (
   surface_id TEXT NOT NULL,
   create_call_id TEXT NOT NULL,
   create_tool_name TEXT NOT NULL,
+  template_ref TEXT,
   revision INTEGER NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('open', 'submitting', 'uncertain', 'submitted', 'partial', 'closed', 'expired')),
   publication TEXT NOT NULL CHECK (publication IN ('pending', 'published', 'failed')),
@@ -123,6 +123,7 @@ CREATE TABLE anchors (
   surface_id TEXT NOT NULL,
   create_tool_name TEXT NOT NULL,
   publication TEXT NOT NULL CHECK (publication IN ('pending', 'published', 'failed')),
+  request_digest TEXT NOT NULL,
   result_seq INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
@@ -173,6 +174,7 @@ CREATE TABLE operations (
   params_digest TEXT NOT NULL,
   required_warning_ids_json TEXT NOT NULL,
   acknowledged_warning_ids_json TEXT NOT NULL,
+  delivery_json TEXT,
   prepare_id TEXT,
   status TEXT NOT NULL CHECK (status IN ('pending', 'succeeded', 'partial', 'failed', 'unknown')),
   status_version INTEGER NOT NULL,
@@ -196,6 +198,7 @@ CREATE TABLE mutations (
   base_revision INTEGER NOT NULL,
   request_digest TEXT NOT NULL,
   result_revision INTEGER NOT NULL,
+  result_json TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (tenant_id, actor_id, session_id, surface_id, mutation_id)
 ) STRICT;
@@ -212,23 +215,6 @@ CREATE TABLE validations (
   issues_json TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   PRIMARY KEY (tenant_id, actor_id, session_id, surface_id, data_revision)
-) STRICT;
-
-CREATE TABLE sources (
-  tenant_id TEXT NOT NULL,
-  actor_id TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  source_ref TEXT NOT NULL,
-  template_id TEXT NOT NULL,
-  template_version TEXT NOT NULL,
-  source_version TEXT NOT NULL,
-  data_json TEXT NOT NULL,
-  view_json TEXT NOT NULL,
-  actions_json TEXT NOT NULL,
-  issues_json TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL,
-  PRIMARY KEY (tenant_id, actor_id, session_id, source_ref)
 ) STRICT;
 
 CREATE TABLE outbox (
@@ -253,10 +239,6 @@ CREATE INDEX outbox_open ON outbox (completed_at, claim_until);
 
 /** 第 N 项把 Schema 从版本 N-1 升到版本 N。 */
 const MIGRATIONS: readonly string[] = [SCHEMA_V1];
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function isNotFound(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
@@ -439,11 +421,6 @@ class SqliteHostStore implements HostStore {
   async latestValidation(scope: Scope, surfaceId: string): Promise<ValidationRecord | null> {
     this.guard('latestValidation');
     return this.tables.latestValidation(scope, surfaceId);
-  }
-
-  async getSource(scope: Scope, sourceRef: string): Promise<SourceRecord | null> {
-    this.guard('getSource');
-    return this.tables.getSource(scope, sourceRef);
   }
 
   async claimOutbox(limit: number, now: number): Promise<OutboxTask[]> {

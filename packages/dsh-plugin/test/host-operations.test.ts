@@ -43,7 +43,6 @@ import {
   type OutboxTask,
   type PrepareRecord,
   type RecoverableOperation,
-  type SourceRecord,
   type SurfaceRecord,
   type ValidationRecord,
 } from '../src/host/sqlite.js';
@@ -85,6 +84,7 @@ function surface(overrides: Partial<SurfaceRecord> = {}): SurfaceRecord {
     surfaceId: 'sf_1',
     createCallId: 'call-1',
     createToolName: 'ui_present',
+    templateRef: null,
     revision: 1,
     status: 'open',
     publication: 'published',
@@ -172,6 +172,7 @@ function operation(overrides: Partial<OperationRecord> = {}): OperationRecord {
     paramsDigest: 'digest-params',
     requiredWarningIds: [],
     acknowledgedWarningIds: [],
+    delivery: null,
     prepareId: 'prep_1',
     status: 'pending',
     statusVersion: 1,
@@ -193,6 +194,7 @@ function mutation(overrides: Partial<MutationRecord> = {}): MutationRecord {
     baseRevision: 1,
     requestDigest: 'digest-mutation',
     resultRevision: 2,
+    result: snapshotFor('sf_1', 2),
     createdAt: NOW,
     ...overrides,
   };
@@ -210,28 +212,6 @@ function validation(overrides: Partial<ValidationRecord> = {}): ValidationRecord
     expiresAt: new Date(NOW + 60_000).toISOString(),
     ...overrides,
   };
-}
-
-function source(overrides: Partial<SourceRecord> = {}): SourceRecord {
-  const base: SourceRecord = {
-    scope: SCOPE,
-    sourceRef: 'src_1',
-    templateId: 'review',
-    templateVersion: '3',
-    sourceVersion: 'srcv-1',
-    data: { 订单: { 金额: '100.00', 备注: null } },
-    view: {
-      modes: ['inline', 'fullscreen'],
-      root: 'form',
-      components: [{ id: 'form', type: 'Form', bind: '/订单', fieldMeta: [] }],
-      actions: [{ id: 'commit', kind: 'tool' as const, read: ['/订单/金额'], write: ['/订单/金额'] }],
-    },
-    actions: [{ id: 'commit', kind: 'tool' as const, read: ['/订单/金额'], write: ['/订单/金额'] }],
-    issues: [issue('warning', '金额接近上限', '/订单/金额')],
-    createdAt: NOW,
-    expiresAt: NOW + 15 * 60_000,
-  };
-  return { ...base, ...overrides };
 }
 
 function issue(severity: Issue['severity'], message: string, path?: string): Issue {
@@ -483,25 +463,21 @@ describe('记录往返', () => {
     });
     const mutationRecord = mutation();
     const validationRecord = validation({ issues: [issue('warning', '备注为空', '/note')] });
-    const sourceRecord = source();
     await write(store, async (tx) => {
       tx.putPrepare(prepareRecord);
       tx.putOperation(operationRecord);
       tx.putMutation(mutationRecord);
       tx.putValidation(validationRecord);
-      tx.putSource(sourceRecord);
     });
     expect(await read(store, (tx) => tx.getPrepare(SCOPE, 'sf_1', 'prep_1'))).toEqual(prepareRecord);
     expect(await read(store, (tx) => tx.getOperation(SCOPE, 'sf_1', 'op_1'))).toEqual(operationRecord);
     expect(await read(store, (tx) => tx.getMutation(SCOPE, 'sf_1', 'mut_1'))).toEqual(mutationRecord);
     expect(await read(store, (tx) => tx.getValidation(SCOPE, 'sf_1', 1))).toEqual(validationRecord);
     expect(await read(store, (tx) => tx.latestValidation(SCOPE, 'sf_1'))).toEqual(validationRecord);
-    expect(await read(store, (tx) => tx.getSource(SCOPE, 'src_1'))).toEqual(sourceRecord);
     expect(await read(store, (tx) => tx.getPrepare(SCOPE, 'sf_1', 'missing'))).toBeNull();
     expect(await read(store, (tx) => tx.getOperation(OTHER_SCOPE, 'sf_1', 'op_1'))).toBeNull();
     expect(await read(store, (tx) => tx.getMutation(SCOPE, 'sf_1', 'missing'))).toBeNull();
     expect(await read(store, (tx) => tx.getValidation(SCOPE, 'sf_1', 9))).toBeNull();
-    expect(await read(store, (tx) => tx.getSource(OTHER_SCOPE, 'src_1'))).toBeNull();
   });
 
   it('预检按数据版本保留历史，最新一条取版本最高的', async () => {
@@ -524,6 +500,7 @@ describe('记录往返', () => {
         surfaceId: 'sf_1',
         createToolName: 'ui_present',
         publication: 'pending',
+        requestDigest: 'digest-a',
         resultSeq: null,
         createdAt: NOW,
         updatedAt: NOW,
@@ -540,6 +517,7 @@ describe('记录往返', () => {
           surfaceId: 'sf_2',
           createToolName: 'ui_present',
           publication: 'pending',
+          requestDigest: 'digest-a',
           resultSeq: null,
           createdAt: NOW,
           updatedAt: NOW,
@@ -558,6 +536,7 @@ describe('记录往返', () => {
         surfaceId: 'sf_1',
         createToolName: 'ui_present',
         publication: 'pending',
+        requestDigest: 'digest-a',
         resultSeq: null,
         createdAt: NOW,
         updatedAt: NOW,
@@ -569,6 +548,7 @@ describe('记录往返', () => {
       surfaceId: 'sf_1',
       createToolName: 'ui_present',
       publication: 'published' as const,
+      requestDigest: 'digest-a',
       resultSeq: 42,
       createdAt: NOW,
       updatedAt: NOW + 1,
@@ -591,6 +571,39 @@ describe('记录往返', () => {
       }),
       'DUPLICATE_CONFLICT',
     );
+  });
+
+  it('可枚举全部卡片与指定发布状态的锚点', async () => {
+    const store = await open({ file: storeFile() });
+    await write(store, async (tx) => {
+      tx.putSurface(surface({ surfaceId: 'sf_a', createCallId: 'call-a', createdAt: NOW + 5 }));
+      tx.putSurface(surface({ surfaceId: 'sf_b', createCallId: 'call-b', publication: 'pending' }));
+      tx.putAnchor({
+        scope: SCOPE,
+        createCallId: 'call-b',
+        surfaceId: 'sf_b',
+        createToolName: 'ui_present',
+        publication: 'pending',
+        requestDigest: 'digest-b',
+        resultSeq: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      });
+    });
+    expect((await read(store, (tx) => tx.listSurfaces())).map((item) => item.surfaceId)).toEqual(['sf_b', 'sf_a']);
+    expect(await read(store, (tx) => tx.listAnchors('pending'))).toHaveLength(1);
+    expect(await read(store, (tx) => tx.listAnchors('published'))).toEqual([]);
+  });
+
+  it('agent 投递消息与变更结果快照随记录往返', async () => {
+    const store = await open({ file: storeFile() });
+    const message = { id: 'm-1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] };
+    await write(store, async (tx) => {
+      tx.putOperation(operation({ delivery: message }));
+      tx.putMutation(mutation());
+    });
+    expect((await read(store, (tx) => tx.getOperation(SCOPE, 'sf_1', 'op_1')))?.delivery).toEqual(message);
+    expect(await read(store, (tx) => tx.getMutation(SCOPE, 'sf_1', 'mut_1'))).toEqual(mutation());
   });
 
   it('卡片可按创建调用键反查，删除后读不到', async () => {
@@ -731,7 +744,7 @@ describe('版本 CAS 与确认消费', () => {
 });
 
 describe('主键冲突', () => {
-  it('putSurface、putPrepare、putOperation、putMutation、putValidation、putSource 重复写入被拒', async () => {
+  it('putSurface、putPrepare、putOperation、putMutation、putValidation 重复写入被拒', async () => {
     const store = await open({ file: storeFile() });
     await write(store, async (tx) => {
       tx.putSurface(surface());
@@ -739,14 +752,12 @@ describe('主键冲突', () => {
       tx.putOperation(operation());
       tx.putMutation(mutation());
       tx.putValidation(validation());
-      tx.putSource(source());
     });
     await expectCode(write(store, async (tx) => { tx.putSurface(surface()); }), 'DUPLICATE_CONFLICT');
     await expectCode(write(store, async (tx) => { tx.putPrepare(prepare()); }), 'DUPLICATE_CONFLICT');
     await expectCode(write(store, async (tx) => { tx.putOperation(operation()); }), 'DUPLICATE_CONFLICT');
     await expectCode(write(store, async (tx) => { tx.putMutation(mutation()); }), 'DUPLICATE_CONFLICT');
     await expectCode(write(store, async (tx) => { tx.putValidation(validation()); }), 'DUPLICATE_CONFLICT');
-    await expectCode(write(store, async (tx) => { tx.putSource(source()); }), 'DUPLICATE_CONFLICT');
   });
 
   it('同一事务里冲突时整笔事务回滚', async () => {
