@@ -147,16 +147,24 @@ test.describe('原生 DSH Web', () => {
     const next = card.getByRole('radio', { name: '近三十天' });
     await next.check();
     await expect(next).toBeChecked();
-    await card.getByRole('button', { name: 'analyze', exact: true }).click();
-    const preview = card.locator('[data-iui-preview]');
-    await expect(preview).toBeVisible();
-    await expect(preview).toContainText('period = "30d"');
-    await card.getByRole('button', { name: '确认并发送', exact: true }).click();
+    // 卡片里声明的「继续分析」按钮：经外壳的统一动作出口先预览，再由用户明确确认。
+    // 模型能申请的动作没有 label，出口按动作 ID 标注面板与回执
+    await card.getByRole('button', { name: '继续分析', exact: true }).click();
+    const confirmation = card.getByRole('region', { name: 'analyze确认' });
+    await expect(confirmation).toContainText('继续对话并发送：period = "30d"');
+    await confirmation.getByRole('button', { name: '确认并执行', exact: true }).click();
+    // 卡片没有声明 Receipt 组件：受理回执由外壳的固定出口显示
+    const receipt = card.locator('.iui-action-outlet__receipt');
+    await expect(receipt).toContainText('analyze：处理中');
+    await expect(receipt).toContainText('操作号：op_');
     // 这条消息由真实 Host 投递给活跃 Agent，在正文里是一条普通的用户消息
     const followUp = page.getByText(/来自卡片「原生验收卡片」的继续请求/);
     await expect(followUp).toBeVisible({ timeout: 20_000 });
     // 后续轮次完成：正文里有两轮各自的助手回复（会话标题等其他位置不计）
     await expect(page.locator('p', { hasText: /^模型已完成这次处理$/ })).toHaveCount(2, { timeout: 45_000 });
+    // 查询同一操作号：真实 Host 已把这次投递办结
+    await receipt.getByRole('button', { name: '查询状态', exact: true }).click();
+    await expect(receipt).toContainText('analyze：成功');
     // 模型边界上也能看到：后续请求里带着这条普通用户消息，且只投递了一次
     const delivered = readFileSync(state.mockLog, 'utf8').split('\n').filter((line) => line.startsWith('MOCK_MESSAGES') && line.includes('继续请求'));
     expect(delivered).toHaveLength(1);

@@ -2,13 +2,14 @@
  * 会话正文节点与工具视图（浏览器半侧）。
  *
  * 节点只从载荷里拿卡片 ID、创建调用号与版本号，凭当前会话向 Host 取数；同源事件与更新结果只触发回源。
- * 卡片本身复用 @iui/react 的外壳：本地动作在这里处理（全屏开关、确认后整卡还原），
- * 普通对话动作经 ActionClient 先预览将发送的内容，确认后再执行，并显示回执状态。
+ * 卡片本身复用 @iui/react 的外壳：本地动作在这里处理（全屏开关、确认后整卡还原）；
+ * 普通对话与业务动作统一交给外壳的动作出口——这里只提供已经鉴权的 ActionClient，
+ * 预览、确认、执行、回执与重试都由外壳完成。
  */
-import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
-import { ActionClient, SurfaceController, warningId, type ResetAllRequest } from '@iui/core';
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { ActionClient, SurfaceController, type ResetAllRequest } from '@iui/core';
 import { SurfaceView } from '@iui/react';
-import type { Receipt, ViewMode } from '@iui/protocol';
+import type { ViewMode } from '@iui/protocol';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client';
 import { PortError, createHttpHostPort } from './model.js';
@@ -22,14 +23,6 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   ui_present: '创建交互卡片',
   ui_update: '更新交互卡片',
   ui_close: '关闭交互卡片',
-};
-
-const RECEIPT_LABELS: Readonly<Record<Receipt['status'], string>> = {
-  pending: '已受理，处理中',
-  succeeded: '已完成',
-  partial: '部分生效',
-  failed: '未成功',
-  unknown: '结果待核对',
 };
 
 const ROW_STYLE: CSSProperties = { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', fontSize: 13 };
@@ -70,92 +63,6 @@ export function SurfaceToolRow(props: ToolRowProps): ReactNode {
         <button type="button" style={BUTTON_STYLE} onClick={() => locateSurface(meta.surfaceId)}>
           定位
         </button>
-      )}
-    </div>
-  );
-}
-
-interface Preview {
-  readonly actionId: string;
-  readonly confirmationRef: string;
-  readonly summary: string;
-  readonly acknowledgedWarningIds: string[];
-}
-
-/** 普通对话与业务动作的操作条：先预览将发送的内容，确认后执行，并显示回执状态。 */
-export function ActionBar({ controller, client }: { readonly controller: SurfaceController; readonly client: ActionClient }): ReactNode {
-  const store = useRef({ subscribe: (listener: () => void) => controller.subscribe(listener), get: () => controller.snapshot.revision }).current;
-  useSyncExternalStore(store.subscribe, store.get);
-  const [preview, setPreview] = useState<Preview | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const actions = client.list().filter((item) => item.available && item.descriptor.kind !== 'local');
-  if (actions.length === 0) return null;
-
-  const execute = async (actionId: string, confirmationRef?: string, acknowledgedWarningIds?: string[]): Promise<void> => {
-    const result = await client.execute(actionId, {}, {
-      operationId: client.newOperationId(),
-      ...(confirmationRef === undefined ? {} : { confirmationRef }),
-      ...(acknowledgedWarningIds === undefined ? {} : { acknowledgedWarningIds }),
-    });
-    setNotice(result.ok ? RECEIPT_LABELS[result.value.status] : result.error.message);
-  };
-
-  const prepare = async (actionId: string): Promise<void> => {
-    setBusy(true);
-    setNotice(null);
-    try {
-      const result = await client.prepare(actionId, {});
-      if (!result.ok) {
-        setNotice(result.error.message);
-        return;
-      }
-      const confirmation = result.value;
-      if (confirmation.confirmationRef === null) {
-        await execute(actionId);
-        return;
-      }
-      setPreview({
-        actionId,
-        confirmationRef: confirmation.confirmationRef,
-        summary: confirmation.summary,
-        acknowledgedWarningIds: confirmation.warnings.map(warningId),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const confirm = (): void => {
-    if (preview === null) return;
-    const target = preview;
-    setPreview(null);
-    setBusy(true);
-    void execute(target.actionId, target.confirmationRef, target.acknowledgedWarningIds).finally(() => setBusy(false));
-  };
-
-  return (
-    <div data-iui-actions="" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 10, fontSize: 13 }}>
-      {actions.map((item) => (
-        <button key={item.descriptor.id} type="button" disabled={busy || !controller.canSubmit} style={BUTTON_STYLE} onClick={() => void prepare(item.descriptor.id)}>
-          {item.descriptor.label ?? item.descriptor.id}
-        </button>
-      ))}
-      {preview === null ? null : (
-        <span data-iui-preview="" style={{ flexBasis: '100%' }}>
-          将发送：{preview.summary}
-          <button type="button" disabled={busy} style={{ ...BUTTON_STYLE, marginLeft: 8 }} onClick={confirm}>
-            确认并发送
-          </button>
-          <button type="button" disabled={busy} style={{ ...BUTTON_STYLE, marginLeft: 4 }} onClick={() => setPreview(null)}>
-            取消
-          </button>
-        </span>
-      )}
-      {notice === null ? null : (
-        <span role="status" data-iui-notice="" style={{ flexBasis: '100%' }}>
-          {notice}
-        </span>
       )}
     </div>
   );
@@ -241,15 +148,14 @@ export function SurfaceNodeView({ node, sessionId }: NodeProps): ReactNode {
     body = (
       <div data-iui-overlay="" style={OVERLAY_STYLE} onClick={(event) => { if (event.target === event.currentTarget) setMode('inline'); }}>
         <div role="dialog" aria-modal="true" style={PANEL_STYLE}>
-          <SurfaceView controller={controller} mode="fullscreen" onLocalIntent={onLocalIntent} />
-          <ActionBar controller={controller} client={ready.client} />
+          <SurfaceView controller={controller} mode="fullscreen" onLocalIntent={onLocalIntent} actionClient={ready.client} />
         </div>
       </div>
     );
   } else {
     body = (
       <>
-        <SurfaceView controller={controller} mode="inline" onLocalIntent={onLocalIntent} />
+        <SurfaceView controller={controller} mode="inline" onLocalIntent={onLocalIntent} actionClient={ready.client} />
         {resetRequest === null ? null : (
           <span data-iui-reset-prompt="" role="status" style={{ fontSize: 13 }}>
             还原 {resetRequest.count} 项修改？
@@ -261,7 +167,6 @@ export function SurfaceNodeView({ node, sessionId }: NodeProps): ReactNode {
             </button>
           </span>
         )}
-        <ActionBar controller={controller} client={ready.client} />
       </>
     );
   }
