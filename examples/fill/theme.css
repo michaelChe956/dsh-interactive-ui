@@ -430,8 +430,6 @@
 }
 
 .fill-theme .iui-field__value--edit:focus {
-  margin: 0;
-  padding: 0;
   outline: none;
   border-radius: 3px;
   border-bottom-color: var(--blue);
@@ -465,6 +463,9 @@
   border: none;
   background: transparent;
   color: var(--blue);
+  /* 原型的还原按钮继承页面字体：↺ 的回退字体决定 19px 的文字行盒。 */
+  font-family: inherit;
+  font-weight: 400;
   font-size: 13px;
   line-height: 1;
   cursor: pointer;
@@ -787,21 +788,18 @@
 
 /* 内嵌专属部分在全屏下不显示；全屏专属部分在内嵌下不显示。 */
 .fill-theme.iui-surface--fullscreen :is(
-  [data-iui-id="rc-intro"], [data-iui-id="rc-case"], [data-iui-id="rc-open"], [data-iui-id="rc-check-title"],
+  [data-iui-id="rc-intro"], [data-iui-id="rc-case"], [data-iui-id="rc-form"], [data-iui-id="rc-open"], [data-iui-id="rc-check-title"],
   [data-iui-id="rc-checks"], [data-iui-id="rc-conclusion"], [data-iui-id="rc-confirm"], [data-iui-id="rc-source"]
 ) {
   display: none;
 }
 
 .fill-theme.iui-surface--inline :is(
-  [data-iui-id="fs-head"], [data-iui-id="fs-legend"], [data-iui-id="fs-side"], [data-iui-id="fs-footer"]
+  [data-iui-id="fs-head"], [data-iui-id="fs-legend"], [data-iui-id="fs-main"], [data-iui-id="fs-side"], [data-iui-id="fs-footer"]
 ) {
   display: none;
 }
 
-.fill-theme.iui-surface--inline [data-iui-id="fs-main"] {
-  display: contents;
-}
 
 /* 卡头：图标、标题块、占位、三枚胶囊；关闭按钮由外壳叠放在右侧。 */
 .fill-theme.iui-surface--fullscreen [data-iui-id="fs-head"] {
@@ -911,7 +909,7 @@
   min-height: 0;
 }
 
-.fill-theme.iui-surface--fullscreen [data-iui-id="rc-form"] {
+.fill-theme.iui-surface--fullscreen [data-iui-id="fs-form"] {
   display: block;
   flex: 1;
   min-width: 0;

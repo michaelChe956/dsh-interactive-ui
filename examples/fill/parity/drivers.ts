@@ -12,7 +12,7 @@ export type Scope = 'inline' | 'fullscreen';
 
 /** 字段定位键到原型的 data-fid（组下标-行下标）：basic.01.01 → 0-0。 */
 export function fieldId(key: string): string {
-  const [, group, row] = /^([a-z]+)\.(\d+)\.(\d+)$/.exec(key) ?? [];
+  const [, , group, row] = /^([a-z]+)\.(\d+)\.(\d+)$/.exec(key) ?? [];
   if (group === undefined || row === undefined) throw new Error(`字段定位键不合法：${key}`);
   return `${Number(group) - 1}-${Number(row) - 1}`;
 }
@@ -251,14 +251,15 @@ export function exampleDriver(handle: ExampleHandle): Driver {
       await button('fs-reset-all', 'fullscreen').click();
     },
     field(scope, key, part = 'value') {
-      const root = scope === 'inline' ? CHAT : '.iui-surface--fullscreen';
+      // 内嵌与全屏各有一份表单：只在当前模式显示的那一份里找字段。
+      const root = scope === 'inline' ? `${CHAT} [data-iui-id="rc-form"]` : '.iui-surface--fullscreen [data-iui-id="fs-form"]';
       const path = `/fields/${fieldKey(key)}`;
       const selector = part === 'value'
         ? `${root} [data-iui-path="${path}"] .iui-field__value`
         : `${root} [data-iui-path="${path}"] .iui-field__reset`;
       return page.locator(selector).last();
     },
-    editedCount: (scope) => page.locator(scope === 'inline' ? `${CHAT} .iui-form__badge` : '.iui-surface--fullscreen [data-iui-id="fs-pill-edit"] .iui-text').last(),
+    editedCount: (scope) => page.locator(scope === 'inline' ? `${CHAT} [data-iui-id="rc-form"] .iui-form__badge` : '.iui-surface--fullscreen [data-iui-id="fs-pill-edit"] .iui-text').last(),
     firstScreenCheck: () => page.locator('.iui-surface--fullscreen [data-iui-id="fs-checks"] .iui-issue').first(),
     environment: () => handle.environment(),
     receiptButton(nth, text) {
@@ -272,11 +273,11 @@ export function exampleDriver(handle: ExampleHandle): Driver {
     chatScroll: () => scrollState(page, CHAT),
     setChatScroll: (top) => setScroll(page, CHAT, top),
     fullscreenScroll: async () => ({
-      fields: await page.locator('.iui-surface--fullscreen [data-iui-id="rc-form"]').evaluate((element) => element.scrollTop),
+      fields: await page.locator('.iui-surface--fullscreen [data-iui-id="fs-form"]').evaluate((element) => element.scrollTop),
       side: await page.locator('.iui-surface--fullscreen [data-iui-id="fs-side"]').evaluate((element) => element.scrollTop),
     }),
     setFullscreenScroll: async (fields, side) => {
-      await page.locator('.iui-surface--fullscreen [data-iui-id="rc-form"]').evaluate((element, value) => { element.scrollTop = value; }, fields);
+      await page.locator('.iui-surface--fullscreen [data-iui-id="fs-form"]').evaluate((element, value) => { element.scrollTop = value; }, fields);
       await page.locator('.iui-surface--fullscreen [data-iui-id="fs-side"]').evaluate((element, value) => { element.scrollTop = value; }, side);
     },
     activeElement: () => activeElementOf(page),

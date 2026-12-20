@@ -766,7 +766,7 @@ test('九类模板两条路径逐类对照（manual auto）：手选与自动识
       await advance(pair, PROTOTYPE_TIMING.parse + 50);
       await both(pair, (driver) => driver.waitDraft());
       const referenceFields = await pair.reference.page.locator('#chatBody .fv-f').count();
-      const exampleFields = await pair.example.page.locator('#chatBody .iui-field').count();
+      const exampleFields = await pair.example.page.locator('#chatBody [data-iui-id="rc-form"] .iui-field').count();
       expect(exampleFields, `${key} ${path} 渲染的字段数`).toBe(referenceFields);
       renderedFields += exampleFields;
       await check(pair, slug, await compareInline(pair, `${key}-${path}-S4`, `${key} ${path}·草稿就绪`, ['R-A', 'R-C'], slug, 'ends'));

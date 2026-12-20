@@ -59,7 +59,7 @@ export const ID = {
   rb: 'rb', rbIntro: 'rb-intro', rbCase: 'rb-case', rbGap: 'rb-gap', rbUpload: 'rb-upload',
   rc: 'rc', rcIntro: 'rc-intro', rcCase: 'rc-case', rcCaseTitle: 'rc-case-title', rcCaseMeta: 'rc-case-meta',
   rcCaseView: 'rc-case-view', rcCaseFiles: 'rc-case-files', rcFile: (index: number) => `rc-file-${index}`,
-  rcForm: 'rc-form', rcOpen: 'rc-open', rcCheckGap: 'rc-check-gap', rcCheckTitle: 'rc-check-title', rcChecks: 'rc-checks',
+  rcForm: 'rc-form', rcOpen: 'rc-open', rcCheckGap: 'rc-check-gap', rcCheckTitle: 'rc-check-title', rcChecks: 'rc-checks', fsForm: 'fs-form',
   rcConclusion: 'rc-conclusion', rcConfirm: 'rc-confirm', rcSubmit: 'rc-submit', rcEdit: 'rc-edit', rcSource: 'rc-source',
   fsHead: 'fs-head', fsIcon: 'fs-icon', fsTitle: 'fs-title', fsTitleMain: 'fs-title-main', fsTitleSub: 'fs-title-sub',
   fsSpacer: 'fs-spacer', fsPillEdit: 'fs-pill-edit', fsPillCount: 'fs-pill-count', fsPillScore: 'fs-pill-score', fsMain: 'fs-main',
@@ -141,8 +141,12 @@ export interface FieldProjection {
   readonly path: string;
   readonly label: string;
   readonly group: string;
+  /** 数据状态：值被人工改过后为 ok，否则是模板的初始标记。 */
   readonly status: FieldStatus;
+  /** 值被人工改过。 */
   readonly edited: boolean;
+  /** 未改值的失焦留下的显示标记：原型只把它留在当时渲染着的内嵌卡上，不进按数据重建的全屏视图。 */
+  readonly marked: boolean;
 }
 
 export interface DraftViewInput {
@@ -184,7 +188,7 @@ export function draftView(input: DraftViewInput): View {
   const components: Component[] = [
     // 内嵌部分
     stack(ID.rc, [
-      ID.rcIntro, ID.rcCase, ID.fsHead, ID.fsLegend, ID.fsMain,
+      ID.rcIntro, ID.rcCase, ID.rcForm, ID.fsHead, ID.fsLegend, ID.fsMain,
       ID.rcOpen, ID.rcCheckGap, ID.rcCheckTitle, ID.rcChecks, ID.rcConclusion, ID.rcConfirm, ID.rcSource, ID.fsFooter,
     ]),
     text(ID.rcIntro, toSegments(COPY.rc.intro(type))),
@@ -218,7 +222,7 @@ export function draftView(input: DraftViewInput): View {
     text(ID.fsLegendWarn, [fs.legend.warn]),
     text(ID.fsLegendErr, [fs.legend.err]),
     text(ID.fsLegendHint, [fs.legendHint]),
-    stack(ID.fsMain, [ID.rcForm, ID.fsSide]),
+    stack(ID.fsMain, [ID.fsForm, ID.fsSide]),
     stack(ID.fsSide, [ID.fsCase, ID.fsCheck]),
     stack(ID.fsCase, [
       ID.fsCaseTitle, ID.fsCaseName, ID.fsCaseMeta, ID.fsCaseView,
@@ -240,8 +244,9 @@ export function draftView(input: DraftViewInput): View {
     button(ID.fsResetAll, ACTION.resetAll, fs.resetAll),
     button(ID.fsClose, ACTION.close, fs.returnToChat),
     button(ID.fsSubmit, ACTION.submit, fs.confirm, { variant: 'primary' }),
-    // 表单：两种模式共用
-    formComponent(input),
+    // 表单：内嵌与全屏各一份，绑定同一份数据；每种模式只显示自己的一份。
+    formComponent(input, 'inline'),
+    formComponent(input, 'fullscreen'),
   ];
   return {
     modes: ['inline', 'fullscreen'],
@@ -265,10 +270,10 @@ function extrasSegments(extras: readonly string[]): Segment[] {
   return segments;
 }
 
-function formComponent(input: DraftViewInput): Component {
+function formComponent(input: DraftViewInput, mode: 'inline' | 'fullscreen'): Component {
   const properties = Object.fromEntries(input.fields.map((field) => [field.path.slice('/fields/'.length), { type: 'string' }]));
   return {
-    id: ID.rcForm,
+    id: mode === 'inline' ? ID.rcForm : ID.fsForm,
     type: 'Form',
     bind: '/fields',
     label: COPY.rc.draftTitle(input.type.name, input.fields.length),
@@ -277,10 +282,14 @@ function formComponent(input: DraftViewInput): Component {
     resetTitle: COPY.rc.resetField.title,
     emptyText: COPY.rc.emptyValue,
     schema: { type: 'object', properties },
-    fieldMeta: input.fields.map((field) => ({
-      path: field.path, label: field.label, group: field.group, writable: 'user',
-      status: field.status, edited: field.edited,
-    })),
+    fieldMeta: input.fields.map((field) => {
+      // 未改值失焦的显示标记只在内嵌卡上生效：全屏视图和原型一样按数据重建。
+      const marked = mode === 'inline' && field.marked;
+      return {
+        path: field.path, label: field.label, group: field.group, writable: 'user',
+        status: marked ? ('ok' as const) : field.status, edited: field.edited || marked,
+      };
+    }),
   };
 }
 

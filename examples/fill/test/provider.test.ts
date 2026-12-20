@@ -337,6 +337,19 @@ describe('演示策略与生产策略可区分（E1–E8）', () => {
     }
   });
 
+  it('未改值失焦的显示标记只进内嵌表单，全屏表单按数据重建', () => {
+    const { demo } = mount();
+    const { draft } = toDraft(demo);
+    demo.noteUnchangedBlur(draft.surfaceId, APPLICANT);
+    const snapshot = demo.snapshotOf(draft.surfaceId);
+    const fullscreenForm = componentOf(snapshot, ID.fsForm);
+    const fullscreenMeta = fullscreenForm.fieldMeta;
+    if (!Array.isArray(fullscreenMeta)) throw new Error('全屏表单缺少字段元数据');
+    expect(fieldOf(snapshot, APPLICANT)).toMatchObject({ status: 'ok', edited: true });
+    expect(fullscreenMeta.find((item) => item.path === APPLICANT)).toMatchObject({ status: 'ok', edited: false });
+    expect(formOf(snapshot).badge).toBe('已人工修改 0 项');
+  });
+
   it('E4 / D7：修改后演示保留初始分数并在重检时前置一行；生产让旧预检立即过期', async () => {
     const initialLine = COPY.preflight.line('err', getTemplate('basic').checks[0]!.text);
     for (const presentation of [DEMO_PRESENTATION, PRODUCTION_PRESENTATION]) {

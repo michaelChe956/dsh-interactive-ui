@@ -329,7 +329,7 @@ function Shell({ demo }: ShellProps): ReactElement {
   const rememberFullscreenScroll = (): void => {
     const root = document.querySelector('.iui-surface--fullscreen');
     if (root === null) return;
-    const fields = root.querySelector('[data-iui-id="rc-form"]');
+    const fields = root.querySelector('[data-iui-id="fs-form"]');
     const side = root.querySelector('[data-iui-id="fs-side"]');
     fullscreenScroll.current = {
       fields: fields instanceof HTMLElement ? fields.scrollTop : 0,
@@ -513,7 +513,7 @@ function FullscreenCard({ surfaceId, controller, onLocalIntent, saved }: {
   useLayoutEffect(() => {
     if (saved === null) return;
     const root = document.querySelector('.iui-surface--fullscreen');
-    const fields = root?.querySelector('[data-iui-id="rc-form"]');
+    const fields = root?.querySelector('[data-iui-id="fs-form"]');
     const side = root?.querySelector('[data-iui-id="fs-side"]');
     if (fields instanceof HTMLElement) fields.scrollTop = saved.fields;
     if (side instanceof HTMLElement) side.scrollTop = saved.side;

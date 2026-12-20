@@ -476,8 +476,11 @@ export class FillDemo {
   private draftSnapshot(record: DraftRecord, revision: number, data: Record<string, unknown>, validationRevision: number): SurfaceSnapshot {
     const fields = record.rows.map(({ row, groupLabel }) => {
       const path = fieldPath(row.key);
-      const touched = record.edited.has(path) || record.marks.has(path);
-      return { path, label: row.label, group: groupLabel, status: touched ? ('ok' as const) : row.status, edited: touched };
+      const changed = record.edited.has(path);
+      return {
+        path, label: row.label, group: groupLabel,
+        status: changed ? ('ok' as const) : row.status, edited: changed, marked: record.marks.has(path),
+      };
     });
     const view = draftView({
       type: record.template,
