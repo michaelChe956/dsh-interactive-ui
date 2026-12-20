@@ -168,6 +168,24 @@ describe('ActionOutlet', () => {
     expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
   });
 
+  it('重试再次遇到终止类失败时不再给重试', async () => {
+    const fake = new FakeSurfaceController(snapshot());
+    const harness = fakeClient();
+    harness.execute
+      .mockResolvedValueOnce({ ok: false as const, error: { code: 'HOST_UNAVAILABLE', message: '宿主暂时不可用' } })
+      .mockResolvedValueOnce({ ok: false as const, error: { code: 'SURFACE_READONLY', message: '交互卡片当前已停写，仅可查看' } });
+    render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    fireEvent.click(screen.getByRole('button', { name: '发送摘要' }));
+    await waitFor(() => expect(harness.prepare).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: '确认并执行' }));
+    await waitFor(() => expect(harness.execute).toHaveBeenCalledTimes(1));
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '重试' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    await waitFor(() => expect(screen.getByText(/交互卡片当前已停写/)).toBeTruthy());
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+  });
+
   it('预检遇到待办操作：按只读归类并显示宿主消息', async () => {
     const fake = new FakeSurfaceController(snapshot());
     const harness = fakeClient();

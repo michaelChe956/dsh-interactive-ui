@@ -86,6 +86,13 @@ const FAILURE_REASONS: Readonly<Record<string, true>> = {
   ACTION_UNAVAILABLE: true,
 };
 
+/**
+ * 失败是否还能重试：终止类逻辑码不重试，宿主不可用一律可以重试。
+ */
+function retryableFailure(code: string): boolean {
+  return FAILURE_REASONS[code] !== true || code === 'HOST_UNAVAILABLE';
+}
+
 function reasonFromError(error: IUIError): ActionReason {
   if (error.code === 'REVISION_CONFLICT') return 'conflict';
   if (
@@ -283,7 +290,7 @@ export function useActionOutlet(controller: SurfaceController, actionClient?: Ac
             operationId,
             message: result.error.message,
             code: result.error.code,
-            retryable: FAILURE_REASONS[result.error.code] !== true || result.error.code === 'HOST_UNAVAILABLE',
+            retryable: retryableFailure(result.error.code),
           });
         } catch (cause) {
           update(actionId, {
@@ -319,7 +326,7 @@ export function useActionOutlet(controller: SurfaceController, actionClient?: Ac
         ...(acknowledgedWarningIds.length === 0 ? {} : { acknowledgedWarningIds }),
       }).then((result) => {
         if (result.ok) update(actionId, { ...current, phase: 'receipt', receipt: result.value });
-        else update(actionId, { ...current, message: result.error.message, code: result.error.code, retryable: true });
+        else update(actionId, { ...current, message: result.error.message, code: result.error.code, retryable: retryableFailure(result.error.code) });
       });
     },
     [actionClient, update],
@@ -331,7 +338,7 @@ export function useActionOutlet(controller: SurfaceController, actionClient?: Ac
       if (current?.operationId === undefined || actionClient === undefined) return;
       void actionClient.getOperation(current.operationId).then((result) => {
         if (result.ok) update(actionId, { ...current, phase: 'receipt', receipt: result.value });
-        else update(actionId, { ...current, message: result.error.message, code: result.error.code, retryable: true });
+        else update(actionId, { ...current, message: result.error.message, code: result.error.code, retryable: retryableFailure(result.error.code) });
       });
     },
     [actionClient, update],
