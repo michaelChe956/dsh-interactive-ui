@@ -151,6 +151,24 @@ describe('ActionOutlet', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  it('预检被数据阻断后按钮不永久禁用：补齐字段可再次触发并进入确认', async () => {
+    const fake = new FakeSurfaceController(snapshot());
+    const harness = fakeClient();
+    harness.prepare.mockResolvedValueOnce({
+      ok: false as const,
+      error: { code: 'VALIDATION_BLOCKED', message: '预检存在阻断项：缺少收件人' },
+    });
+    render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    const button = screen.getByRole('button', { name: '发送摘要' }) as HTMLButtonElement;
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.getAllByText(/预检存在阻断项：缺少收件人/).length).toBeGreaterThan(0));
+    expect(button.disabled).toBe(false);
+
+    fireEvent.click(button);
+    await waitFor(() => expect(harness.prepare).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByText('将发送已脱敏的摘要字段')).toBeTruthy());
+  });
+
   it('停写与待办的失败是终止类：显示宿主消息且不给重试', async () => {
     const fake = new FakeSurfaceController(snapshot());
     const harness = fakeClient();
@@ -196,7 +214,7 @@ describe('ActionOutlet', () => {
     render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
     fireEvent.click(screen.getByRole('button', { name: '发送摘要' }));
 
-    await waitFor(() => expect(screen.getByText(/同一卡片已有待办操作/)).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText(/同一卡片已有待办操作/).length).toBeGreaterThan(0));
     expect(screen.queryByText('宿主未接入动作出口')).toBeNull();
     expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
   });

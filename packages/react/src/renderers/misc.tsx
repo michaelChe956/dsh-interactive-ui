@@ -56,15 +56,23 @@ function ActionButton({ ctx, actionId, payload, description, disabled, loading, 
   const outlet = useContext(ActionOutletContext);
   const state: ActionState = actionId === undefined || outlet === null ? { phase: 'idle' } : outlet.stateOf(actionId);
   const unavailable = state.phase === 'unavailable';
+  // 预检被数据阻断（必填项缺失、取值不符）不是永久不可用：用户补齐字段后应能再次触发动作。
+  const recoverable = unavailable && (state.code === 'VALIDATION_BLOCKED' || state.code === 'INVALID_FIELD');
   const busy = state.phase === 'preparing' || state.phase === 'executing';
   const awaiting = state.phase === 'awaiting-confirmation';
-  const reason = unavailable ? (state.reason === undefined ? state.message : actionReasonLabels[state.reason]) : undefined;
+  const reason = unavailable
+    ? state.message !== undefined && state.message !== ''
+      ? state.message
+      : state.reason === undefined
+        ? undefined
+        : actionReasonLabels[state.reason]
+    : undefined;
   return (
     <>
       <PushButton
         {...props}
         description={description}
-        disabled={disabled || unavailable || awaiting}
+        disabled={disabled || (unavailable && !recoverable) || awaiting}
         loading={loading || busy}
         title={reason ?? title}
         onClick={() => {
