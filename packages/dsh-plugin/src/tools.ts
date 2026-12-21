@@ -244,7 +244,8 @@ const TOOL_SPECS: readonly ToolSpec[] = [
       + '何时使用：用户需要选择、确认、填写或核对内容时调用，例如让用户在几个选项里挑选、确认一项操作、填写表单或核对信息。'
       + '这时直接调用本工具，不要用文字罗列选项让用户回复，也不要自己写界面代码。'
       + '参数：title（标题）、summary（一句话摘要）、view（组件树：root、components、actions、modes）、'
-      + 'data（初始数据，可选）。只能描述展示意图，不能指定身份、路径或权限。',
+      + 'data（初始数据，可选）。只能描述展示意图，不能指定身份、路径或权限。'
+      + '卡片在本回合结束后仍保持开放；用户操作卡片并继续对话时保留这张卡片，不需要关闭。',
     parameters: {
       type: 'object',
       properties: {
@@ -277,14 +278,15 @@ const TOOL_SPECS: readonly ToolSpec[] = [
       '更新本会话里一张仍然开放的卡片中允许 AI 写入的值。'
       + '何时使用：卡片已经由 ui_present 创建，需要根据新的信息改动卡内允许 AI 写入的值时调用；'
       + '需要用户做新的选择或确认时，仍然用卡片上的动作，不要改用文字问答。'
-      + '参数：surfaceId、baseRevision（当前版本）、'
+      + '参数：surfaceId、baseRevision（卡片当前版本，取自最近一次创建或更新回执）、'
       + 'changes（[{ op: "set", path, value }] 或 [{ op: "reset", path }] 或 [{ op: "resetAll" }]）。'
-      + '不能修改动作、权限、字段类型或用户改过的值；换模板请用 ui_present 另建一张卡。',
+      + '不能修改动作、权限、字段类型或用户改过的值；版本冲突时按错误说明里的当前版本重试，不要反复猜版本；'
+      + '换模板请用 ui_present 另建一张卡。',
     parameters: {
       type: 'object',
       properties: {
         surfaceId: { type: 'string', description: 'ui_present 回执里的卡片 ID' },
-        baseRevision: { type: 'integer', description: '卡片当前版本' },
+        baseRevision: { type: 'integer', description: '卡片当前版本，取自最近一次创建或更新回执' },
         changes: { ...ANY_JSON, description: '变更数组' },
       },
       required: ['surfaceId', 'baseRevision', 'changes'],
@@ -305,14 +307,16 @@ const TOOL_SPECS: readonly ToolSpec[] = [
     name: CLOSE_TOOL,
     description:
       '关闭本会话里一张仍然开放的展示卡，使其只读。'
-      + '何时使用：用户已经在 ui_present 创建的卡片上完成操作、卡片内容不再需要改动时调用。'
-      + '参数：surfaceId、baseRevision、reason。'
-      + '只在用户没有未提交修改时生效；不能撤销已经提交的业务操作。',
+      + '何时使用：只有用户明确要求关闭、或这张卡片已被新卡替代不再需要时才调用；'
+      + '用户点了卡片动作并继续对话属于非终结流程，请保留原卡，不要关闭。'
+      + '参数：surfaceId、baseRevision（卡片当前版本，取自最近一次创建或更新回执）、reason。'
+      + '卡片上有用户改过的值（人工保护）或含业务写动作时不能关闭；版本冲突时不要反复猜版本重试；'
+      + '不能撤销已经提交的业务操作。',
     parameters: {
       type: 'object',
       properties: {
         surfaceId: { type: 'string', description: 'ui_present 回执里的卡片 ID' },
-        baseRevision: { type: 'integer', description: '卡片当前版本' },
+        baseRevision: { type: 'integer', description: '卡片当前版本，取自最近一次创建或更新回执' },
         reason: { type: 'string', description: '关闭原因' },
       },
       required: ['surfaceId', 'baseRevision', 'reason'],

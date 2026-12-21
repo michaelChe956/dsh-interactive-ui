@@ -29,6 +29,16 @@ describe('工具描述', () => {
     expect(tools.ui_close?.description).toMatch(/何时使用/);
   });
 
+  it('ui_present 与 ui_close 写明：继续对话保留原卡，不要关闭', () => {
+    const tools = definitions();
+    expect(tools.ui_present?.description).toMatch(/继续对话时保留/);
+    expect(tools.ui_close?.description).toMatch(/继续对话.*保留原卡/);
+    expect(tools.ui_close?.description).toMatch(/不要关闭/);
+    expect(tools.ui_close?.description).toMatch(/用户改过/);
+    expect(tools.ui_close?.description).toMatch(/不要.*猜/);
+    expect(tools.ui_update?.description).toMatch(/不要.*猜/);
+  });
+
   it('三个描述都不夹带敏感值：没有绝对路径、地址、密钥或口令字样', () => {
     for (const definition of toolDefinitions(SINK)) {
       expect(definition.description).not.toMatch(SENSITIVE);
