@@ -263,18 +263,156 @@ function locateField(path: string, surface: HTMLElement | null, announce: (messa
   announce(`已定位到 ${path}`);
 }
 
+const RULE_WHENS = ['empty', 'filled', 'always'] as const;
+type RuleWhen = (typeof RULE_WHENS)[number];
+const RULE_SEVERITIES: readonly DeclaredIssue['severity'][] = ['error', 'warning', 'info'];
+const RULE_FORBIDDEN = ['__proto__', 'constructor', 'prototype'];
+
+/** 实时规则：按绑定对象里的相对路径判定 empty / filled，always 恒成立。 */
+interface IssueRule {
+  readonly path: string | undefined;
+  readonly when: RuleWhen;
+  readonly severity: DeclaredIssue['severity'];
+  readonly message: string;
+}
+
+/** 实时规则里的相对受限路径：不带前导斜杠、段非空、不含波浪号、不是原型链字段名。 */
+function isRelativePath(value: unknown): value is string {
+  return (
+    isText(value) &&
+    value.length > 0 &&
+    value.split('/').every((segment) => segment.length > 0 && !segment.includes('~') && !RULE_FORBIDDEN.includes(segment))
+  );
+}
+
+/** 组件声明里的实时规则；形状不对时返回 null，由 validateProps 拒绝。缺省 when 为 always、severity 为 error。 */
+function readRules(value: unknown): readonly IssueRule[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const rules: IssueRule[] = [];
+  for (const item of value) {
+    if (!isPlainObject(item)) return null;
+    const when = item['when'] ?? 'always';
+    if (!RULE_WHENS.includes(when as RuleWhen)) return null;
+    const severity =
+      RULE_SEVERITIES.find((candidate) => candidate === item['severity']) ??
+      (item['severity'] === undefined ? 'error' : undefined);
+    if (severity === undefined) return null;
+    const message = item['message'];
+    if (!isText(message) || message === '') return null;
+    const path = item['path'];
+    if (path !== undefined && !isRelativePath(path)) return null;
+    if (when !== 'always' && path === undefined) return null;
+    rules.push({ path, when: when as RuleWhen, severity, message });
+  }
+  return rules;
+}
+
+/** 实时结论：按阻断项 / 提醒数量选模板，可带分数扣减；形状不对时返回 null，由 validateProps 拒绝。 */
+interface IssueVerdict {
+  readonly blocked: string | undefined;
+  readonly warn: string | undefined;
+  readonly pass: string | undefined;
+  readonly score: { readonly full: number; readonly error: number; readonly warning: number } | undefined;
+}
+
+function readVerdict(value: unknown): IssueVerdict | null | undefined {
+  if (value === undefined) return undefined;
+  if (!isPlainObject(value)) return null;
+  const readTemplate = (raw: unknown): string | undefined | null =>
+    raw === undefined ? undefined : isText(raw) && raw !== '' ? raw : null;
+  const blocked = readTemplate(value['blocked']);
+  const warn = readTemplate(value['warn']);
+  const pass = readTemplate(value['pass']);
+  if (blocked === null || warn === null || pass === null) return null;
+  if (blocked === undefined && warn === undefined && pass === undefined) return null;
+  let score: IssueVerdict['score'];
+  if (value['score'] !== undefined) {
+    const raw = value['score'];
+    if (!isPlainObject(raw)) return null;
+    const full = raw['full'];
+    const error = raw['error'];
+    const warning = raw['warning'];
+    if (!isNumber(full) || !isNumber(error) || !isNumber(warning) || full < 0 || error < 0 || warning < 0) return null;
+    score = { full, error, warning };
+  }
+  return { blocked, warn, pass, score };
+}
+
+/** 按相对路径读取绑定对象里的值；路径或绑定不存在时按未找到处理。 */
+function relativeValue(root: unknown, path: string | undefined): { found: boolean; value: unknown } {
+  if (path === undefined) return { found: true, value: root };
+  let node: unknown = root;
+  for (const segment of path.split('/')) {
+    if (!isPlainObject(node) || !Object.prototype.hasOwnProperty.call(node, segment)) {
+      return { found: false, value: undefined };
+    }
+    node = node[segment];
+  }
+  return { found: true, value: node };
+}
+
+/** 实时规则按当前数据求值；空值与表单口径一致：缺失、null、undefined 与空串。 */
+function evaluateRules(rules: readonly IssueRule[], bound: unknown, bind: string | undefined): DeclaredIssue[] {
+  const issues: DeclaredIssue[] = [];
+  for (const rule of rules) {
+    if (rule.when !== 'always') {
+      const found = relativeValue(bound, rule.path);
+      const empty = !found.found || found.value === null || found.value === undefined || found.value === '';
+      if (rule.when === 'empty' ? !empty : empty) continue;
+    }
+    issues.push({
+      severity: rule.severity,
+      message: rule.message,
+      path: rule.path === undefined || bind === undefined ? undefined : `${bind}/${rule.path}`,
+    });
+  }
+  return issues;
+}
+
 export const ISSUES: RendererDefinition = {
   type: 'Issues',
   version: '1.0.0',
-  validateProps: (props) => (props.items === undefined || readIssues(props.items) !== null) && (props.bind === undefined || isPointer(props.bind)) && optionalFlag(props.locate),
+  validateProps: (props) => {
+    const rulesOK = props.rules === undefined || (props.bind !== undefined && readRules(props.rules) !== null);
+    return (
+      (props.items === undefined || readIssues(props.items) !== null) &&
+      (props.bind === undefined || isPointer(props.bind)) &&
+      optionalFlag(props.locate) &&
+      rulesOK &&
+      readVerdict(props.verdict) !== null
+    );
+  },
   render: (props, ctx) => {
     const slice = ctx.state.data;
     const bound = slice.kind === 'value' && slice.address.exists ? slice.address.value : undefined;
+    const bind = isPointer(props.bind) ? props.bind : undefined;
+    const declared = readRules(props.rules) ?? [];
+    const liveItems = props.rules === undefined ? undefined : evaluateRules(declared, bound, bind);
     const source = bound === undefined ? props.items : bound;
-    const issues = readIssues(source === undefined ? [] : source) ?? [];
+    const legacy = props.rules === undefined ? (readIssues(source === undefined ? [] : source) ?? []) : [];
+    const staticItems = props.rules === undefined ? [] : (readIssues(props.items) ?? []);
+    const issues = liveItems === undefined ? legacy : [...liveItems, ...staticItems];
     const label = isText(props.label) && props.label !== '' ? props.label : undefined;
     const titleId = `${ctx.idPrefix}-title`;
     const locate = props.locate === true;
+    const verdict = readVerdict(props.verdict) ?? undefined;
+    let verdictText: string | undefined;
+    if (verdict !== undefined) {
+      const errors = issues.filter((issue) => issue.severity === 'error').length;
+      const warnings = issues.filter((issue) => issue.severity === 'warning').length;
+      const template = errors > 0 ? verdict.blocked : warnings > 0 ? verdict.warn : verdict.pass;
+      if (template !== undefined) {
+        const score =
+          verdict.score === undefined
+            ? undefined
+            : Math.max(0, verdict.score.full - errors * verdict.score.error - warnings * verdict.score.warning);
+        verdictText = template
+          .replaceAll('{errors}', String(errors))
+          .replaceAll('{warnings}', String(warnings))
+          .replaceAll('{score}', score === undefined ? '' : String(score));
+      }
+    }
     return (
       <div className="iui-issues" role="list" aria-labelledby={label === undefined ? undefined : titleId}>
         {label === undefined ? null : (
@@ -301,6 +439,7 @@ export const ISSUES: RendererDefinition = {
             </div>
           ))
         )}
+        {verdictText === undefined ? null : <div className="iui-issues__verdict">{verdictText}</div>}
       </div>
     );
   },

@@ -397,6 +397,18 @@ describe('Badge', () => {
     expect(nodeOf(container, 'c').querySelector('.iui-badge')?.textContent).toBe(LONG_CN);
   });
 
+  it('文本里的 {edited} 换成整卡当前人工修改路径数', () => {
+    const { container, fake } = mount(
+      [{ id: 'a', type: 'Badge', text: '已人工修改 {edited} 项' }],
+      {},
+      { protected: ['/draft/a', '/draft/b'] },
+    );
+    const badge = (): string | null | undefined => nodeOf(container, 'a').querySelector('.iui-badge')?.textContent;
+    expect(badge()).toBe('已人工修改 2 项');
+    act(() => fake.update({ protected: ['/draft/a'] }));
+    expect(badge()).toBe('已人工修改 1 项');
+  });
+
   it('色调不合法时落成安全文本', () => {
     expect(unknownText(mount([{ id: 'a', type: 'Badge', label: 'x', tone: 'pink' } as Component]).container)).toBe('无法显示的内容');
   });
@@ -969,6 +981,20 @@ describe('Form', () => {
     expect(amount.querySelector('.iui-field__reset')).toBeNull();
   });
 
+  it('表单徽标里的 {edited} 换成绑定子树内的人工修改路径数', () => {
+    const { container, fake } = mount(
+      [form({ bind: '/draft', badge: '已人工修改 {edited} 项' })],
+      { draft: { name: '张三' } },
+      { protected: ['/draft/name'] },
+    );
+    const badge = (): string | null | undefined => container.querySelector('.iui-form__badge')?.textContent;
+    expect(badge()).toBe('已人工修改 1 项');
+    act(() => fake.update({ protected: ['/draft/name', '/other/name'] }));
+    expect(badge()).toBe('已人工修改 1 项');
+    act(() => fake.update({ protected: ['/draft/name', '/draft/amount'] }));
+    expect(badge()).toBe('已人工修改 2 项');
+  });
+
   it('字段元数据的标签与分组：按首次出现顺序分组并带字段数，来源作为说明', () => {
     const { container } = mount(
       [
@@ -1269,6 +1295,55 @@ describe('Issues', () => {
     fireEvent.click(button);
     expect(document.activeElement).toBe(screen.getByLabelText('金额'));
     expect(button.textContent).toBe('定位');
+  });
+
+  it('实时规则按绑定数据求值，数据变化后清单与结论一起更新', () => {
+    const rules = [
+      { path: 'birthDate', when: 'empty', severity: 'error', message: '出生日期为空' },
+      { path: 'birthDate', when: 'filled', severity: 'info', message: '出生日期已填写' },
+      { path: 'pickup', when: 'empty', severity: 'warning', message: '接送人未填写' },
+      { when: 'always', severity: 'info', message: '姓名已核对' },
+    ];
+    const verdict = {
+      score: { full: 100, error: 13, warning: 5 },
+      blocked: '得分 {score} 分，存在 {errors} 项阻断项',
+      warn: '得分 {score} 分，存在 {warnings} 项提醒',
+      pass: '得分 {score} 分，预检通过',
+    };
+    const { fake, container } = mount([{ id: 'checks', type: 'Issues', bind: '/draft', rules, verdict }], {
+      draft: { birthDate: '', pickup: '' },
+    });
+    const lines = (): string[] =>
+      [...container.querySelectorAll('.iui-issue')].map((item) => `${item.className.replace('iui-issue iui-issue--', '')}:${item.textContent}`);
+    const verdictOf = (): string | null | undefined => container.querySelector('.iui-issues__verdict')?.textContent;
+    expect(lines()).toEqual(['error:出生日期为空', 'warning:接送人未填写', 'info:姓名已核对']);
+    expect(verdictOf()).toBe('得分 82 分，存在 1 项阻断项');
+
+    act(() =>
+      fake.update({
+        snapshot: { ...fake.snapshot, data: { draft: { birthDate: '2026-05-12', pickup: '' } } },
+      }),
+    );
+    expect(lines()).toEqual(['info:出生日期已填写', 'warning:接送人未填写', 'info:姓名已核对']);
+    expect(verdictOf()).toBe('得分 95 分，存在 1 项提醒');
+
+    act(() =>
+      fake.update({
+        snapshot: { ...fake.snapshot, data: { draft: { birthDate: '2026-05-12', pickup: '王秀兰' } } },
+      }),
+    );
+    expect(lines()).toEqual(['info:出生日期已填写', 'info:姓名已核对']);
+    expect(verdictOf()).toBe('得分 100 分，预检通过');
+  });
+
+  it('实时规则与结论声明形状不对时落成安全文本', () => {
+    expect(unknownText(mount([{ id: 'a', type: 'Issues', rules: [{ path: 'x', when: 'empty', severity: 'error', message: 'm' }] }]).container)).toBe('无法显示的内容');
+    expect(
+      unknownText(mount([{ id: 'a', type: 'Issues', bind: '/draft', rules: [{ when: 'empty', severity: 'error', message: '缺路径' }] }], { draft: {} }).container),
+    ).toBe('无法显示的内容');
+    expect(
+      unknownText(mount([{ id: 'a', type: 'Issues', bind: '/draft', rules: [], verdict: { blocked: 1 } }], { draft: {} }).container),
+    ).toBe('无法显示的内容');
   });
 
   it('问题清单形状不对时落成安全文本', () => {

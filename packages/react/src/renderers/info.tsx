@@ -4,8 +4,8 @@
  * 展示内容一律作为文本节点输出；绑定值只读。表格的行只来自两处：未绑定时取声明里的静态行，绑定后
  * 只取外壳交付的可信页（当前恒为空），组件自己的页码换不来行。图表用 SVG 画，并附一份等价数据表。
  */
-import { Fragment, useMemo, useState, type ReactElement, type ReactNode } from 'react';
-import { Unknown, isPlainObject, type DeepReadonly, type RendererDefinition } from '../catalog.js';
+import { Fragment, useContext, useMemo, useState, type ReactElement, type ReactNode } from 'react';
+import { HumanTouchedContext, Unknown, isPlainObject, type DeepReadonly, type RendererDefinition } from '../catalog.js';
 import {
   EMPTY,
   PushButton,
@@ -128,7 +128,10 @@ export const BADGE: RendererDefinition = {
   version: '1.0.0',
   validateProps: (props) => optionalText(props.text) && optionalPick(props.tone, BADGE_TONES),
   render: (props) => {
-    const label = isText(props.text) ? props.text : (props.label ?? '');
+    const touched = useContext(HumanTouchedContext);
+    const raw = isText(props.text) ? props.text : (props.label ?? '');
+    // {edited} 换成整卡当前人工修改路径数；没有上下文时保留声明原文。
+    const label = touched === undefined ? raw : raw.replaceAll('{edited}', String(touched.length));
     const tone = pick(props.tone, BADGE_TONES, 'neutral');
     const name = BADGE_NAME[tone];
     return (

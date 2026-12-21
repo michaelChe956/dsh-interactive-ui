@@ -41,6 +41,7 @@ import {
   type UISchemaElement,
 } from '@jsonforms/core';
 import {
+  HumanTouchedContext,
   Unknown,
   isPlainObject,
   type AddressSlice,
@@ -837,9 +838,17 @@ interface FormViewArgs {
   readonly addresses: readonly AddressSlice[];
 }
 
-function formHeader(props: Props, titleId: string): ReactNode {
+/** 表单绑定子树里的人工修改路径数；没有上下文时返回 undefined，保留声明原文。 */
+function editedCountOf(touched: readonly string[] | undefined, bind: Bind): number | undefined {
+  if (touched === undefined) return undefined;
+  if (bind === '') return touched.length;
+  return touched.filter((path) => path === bind || path.startsWith(`${bind}/`)).length;
+}
+
+function formHeader(props: Props, titleId: string, editedCount: number | undefined): ReactNode {
   const title = isText(props.label) && props.label !== '' ? props.label : undefined;
-  const badge = isText(props.badge) && props.badge !== '' ? props.badge : undefined;
+  const badgeRaw = isText(props.badge) && props.badge !== '' ? props.badge : undefined;
+  const badge = badgeRaw === undefined || editedCount === undefined ? badgeRaw : badgeRaw.replaceAll('{edited}', String(editedCount));
   const hint = isText(props.hint) && props.hint !== '' ? props.hint : undefined;
   if (title === undefined && badge === undefined && hint === undefined) {
     return null;
@@ -860,6 +869,8 @@ function formHeader(props: Props, titleId: string): ReactNode {
 function FormView({ props, ctx, addresses }: FormViewArgs): ReactElement {
   const bind: Bind = props.bind ?? '';
   const [sync, setSync] = useState(0);
+  const touched = useContext(HumanTouchedContext);
+  const editedCount = editedCountOf(touched, bind);
   const titleId = `${ctx.idPrefix}-title`;
   const index = useMemo(() => new Map(addresses.map((address) => [address.path, address] as const)), [addresses]);
   const metas = useMemo(() => new Map((props.fieldMeta ?? []).map((meta) => [meta.path, meta] as const)), [props.fieldMeta]);
@@ -914,7 +925,7 @@ function FormView({ props, ctx, addresses }: FormViewArgs): ReactElement {
   return (
     <FormContext.Provider value={bridge}>
       <div className={cx('iui-form', ctx.mode === 'fullscreen' && 'iui-form--wide')}>
-        {formHeader(props, titleId)}
+        {formHeader(props, titleId, editedCount)}
         {formIssues.length === 0 ? null : (
           <div className="iui-form__issues">
             {formIssues.map((issue, index) => (
@@ -952,9 +963,11 @@ function readonlyLabel(props: Props, path: string, meta: FieldMeta | undefined):
 function ReadonlyForm({ props, addresses }: FormViewArgs): ReactElement {
   const metas = new Map((props.fieldMeta ?? []).map((meta) => [meta.path, meta] as const));
   const titleId = `${props.id}-title`;
+  const touched = useContext(HumanTouchedContext);
+  const editedCount = editedCountOf(touched, props.bind ?? '');
   return (
     <div className="iui-form">
-      {formHeader(props, titleId)}
+      {formHeader(props, titleId, editedCount)}
       <div className="iui-form__body">
         <div className="iui-form__fields">
           {addresses.map((address) => {

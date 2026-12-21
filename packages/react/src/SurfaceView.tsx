@@ -547,7 +547,10 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
     // 全屏关闭：在全屏里交出的回调随之作废。
     epochs.revokeAll();
     controller.closeView();
-  }, [controller, epochs]);
+    // 通知宿主收起为内联视图：fullscreen 模式下外壳只渲染 Overlay，不通知宿主切回 inline 的话，
+    // 弹窗消失后整张卡片也会从会话里消失。宿主未接管本地动作时由 Overlay 自己关闭。
+    onLocalIntent?.('collapse');
+  }, [controller, epochs, onLocalIntent]);
   const fullscreen = mode === 'fullscreen';
   const resolved = useMemo(
     () => resolveTheme(theme, fullscreen ? 'iui-surface--fullscreen' : 'iui-surface--inline'),
