@@ -38,7 +38,7 @@ export interface RequestFrame {
   payload: Record<string, unknown>;
 }
 
-/** 回执帧（宿主 → 插件）：成功给卡片 ID 与版本，拒绝给错误码，不回传表单。 */
+/** 回执帧（宿主 → 插件）：成功给卡片 ID 与版本，拒绝给错误码与可读说明，不回传表单。 */
 export interface AckFrame {
   version: typeof IUI_CHANNEL_VERSION;
   generation: string;
@@ -47,6 +47,8 @@ export interface AckFrame {
   surfaceId: string;
   revision: number;
   code: string;
+  /** 拒绝时宿主给出的安全说明（单行、不含业务数据）；缺省为空串。 */
+  message: string;
 }
 
 export interface StudioChannelOptions {
@@ -102,8 +104,11 @@ function parseInitFrame(line: string): Result<string> {
   return { ok: true, value: raw.generation };
 }
 
+/** 拒绝说明的最大长度：给模型看的说明只留简短一行。 */
+const ACK_MESSAGE_MAX_CHARS = 240;
+
 /**
- * 归一化回执：只保留协议的七个字段，按状态校验必填项。
+ * 归一化回执：只保留协议的八个字段，按状态校验必填项。
  * requestId 与 generation 由调用方先行确认；其余字段在这里校验类型。
  */
 function normalizeAck(raw: {
@@ -113,12 +118,14 @@ function normalizeAck(raw: {
   surfaceId: unknown;
   revision: unknown;
   code: unknown;
+  message: unknown;
 }): Result<AckFrame> {
-  const { requestId, generation, status, surfaceId, revision, code } = raw;
+  const { requestId, generation, status, surfaceId, revision, code, message } = raw;
   const malformed = (message: string): Result<AckFrame> => ({ ok: false, error: failure('MALFORMED_FRAME', message) });
   if (typeof status !== 'string' || !ACK_STATUSES.includes(status)) return malformed('回执状态不在协议内');
   if (surfaceId !== undefined && typeof surfaceId !== 'string') return malformed('回执的 surfaceId 不是字符串');
   if (code !== undefined && typeof code !== 'string') return malformed('回执的 code 不是字符串');
+  if (message !== undefined && typeof message !== 'string') return malformed('回执的 message 不是字符串');
   if (revision !== undefined && !(typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0)) {
     return malformed('回执的 revision 不是非负安全整数');
   }
@@ -130,6 +137,7 @@ function normalizeAck(raw: {
     surfaceId: surfaceId ?? '',
     revision: revision ?? 0,
     code: code ?? '',
+    message: (message ?? '').slice(0, ACK_MESSAGE_MAX_CHARS),
   };
   if (status === 'ok' && ack.surfaceId === '') return malformed('成功回执缺少卡片 ID');
   if (status === 'rejected' && ack.code === '') return malformed('拒绝回执缺少错误码');
@@ -375,6 +383,7 @@ class ChannelSession implements FrameSink {
       surfaceId: raw.surfaceId,
       revision: raw.revision,
       code: raw.code,
+      message: raw.message,
     });
     // 不属于任何在途请求的回执（迟到或重复）在这里自然落空
     if (ack.ok) this.complete(raw.requestId, ack.value);
@@ -689,7 +698,7 @@ function outcomeOf(ack: AckFrame): StudioCommandOutcome {
     revision: 0,
     code: ack.code,
     needsReview: false,
-    message: '宿主拒绝了这次请求',
+    message: ack.message !== '' ? ack.message : '宿主拒绝了这次请求',
   };
 }
 

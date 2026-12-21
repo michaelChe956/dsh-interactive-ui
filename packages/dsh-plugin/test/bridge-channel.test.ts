@@ -118,6 +118,7 @@ function ackLine(fields: Partial<AckFrame> & { requestId: string }): string {
     surfaceId: '',
     revision: 0,
     code: '',
+    message: '',
     ...rest,
   };
   return `${JSON.stringify(ack)}\n`;
@@ -307,6 +308,7 @@ describe('StudioChannel.send', () => {
         surfaceId: 'sur_1',
         revision: 3,
         code: '',
+        message: '',
       },
     });
   });
@@ -441,6 +443,7 @@ describe('StudioChannel.send', () => {
       { status: 'rejected', code: '' },
       { requestId: '' },
       { surfaceId: 7 },
+      { message: 7 },
     ];
     for (const [index, patch] of badAcks.entries()) {
       const requestId = `req_${index}`;
@@ -450,11 +453,14 @@ describe('StudioChannel.send', () => {
       expect(await pending, JSON.stringify(patch)).toMatchObject({ ok: false, error: { code: 'MALFORMED_FRAME' } });
     }
 
-    // 宿主拒绝是回执而不是本地失败：带回执状态与错误码
+    // 宿主拒绝是回执而不是本地失败：带回执状态、错误码与拒绝说明
     const rejected = settle(channel.send(request({ requestId: 'req_rejected' })));
     await p.host.next();
-    p.toPlugin.write(ackLine({ requestId: 'req_rejected', status: 'rejected', code: 'DUPLICATE_CONFLICT' }));
-    expect(await rejected).toMatchObject({ ok: true, value: { status: 'rejected', code: 'DUPLICATE_CONFLICT' } });
+    p.toPlugin.write(ackLine({ requestId: 'req_rejected', status: 'rejected', code: 'DUPLICATE_CONFLICT', message: '同一调用号已受理过不同内容的请求' }));
+    expect(await rejected).toMatchObject({
+      ok: true,
+      value: { status: 'rejected', code: 'DUPLICATE_CONFLICT', message: '同一调用号已受理过不同内容的请求' },
+    });
 
     const pendingAck = settle(channel.send(request({ requestId: 'req_pending' })));
     await p.host.next();

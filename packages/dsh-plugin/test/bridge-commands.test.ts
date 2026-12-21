@@ -81,6 +81,7 @@ function ackLine(requestId: string, patch: Partial<AckFrame> = {}): string {
     surfaceId: 'sur_1',
     revision: 1,
     code: '',
+    message: '',
     ...patch,
   };
   return `${JSON.stringify(frame)}\n`;
@@ -253,15 +254,26 @@ describe('Studio 命令发送器', () => {
     expect(h.host.seen).toBe(0);
   });
 
-  it('宿主拒绝时给出协议逻辑码，且不重发', async () => {
+  it('宿主拒绝时给出协议逻辑码、拒绝说明，且不重发', async () => {
     const h = await harness();
     const pending = settle(h.sender.present(execContext()));
     await h.host.next();
-    h.toPlugin.write(ackLine('sess_root:call_1', { status: 'rejected', code: 'DUPLICATE_CONFLICT' }));
+    h.toPlugin.write(
+      ackLine('sess_root:call_1', {
+        status: 'rejected',
+        code: 'DUPLICATE_CONFLICT',
+        message: '同一调用号已受理过不同内容的请求',
+      }),
+    );
     const outcome = await pending;
     expect(outcome).toEqual({
       ok: true,
-      value: expect.objectContaining({ status: 'rejected', code: 'DUPLICATE_CONFLICT', needsReview: false }),
+      value: expect.objectContaining({
+        status: 'rejected',
+        code: 'DUPLICATE_CONFLICT',
+        needsReview: false,
+        message: '同一调用号已受理过不同内容的请求',
+      }),
     });
     expect(h.host.seen).toBe(1);
   });
