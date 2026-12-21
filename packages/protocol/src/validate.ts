@@ -127,6 +127,8 @@ export interface Component {
   actionId?: ActionId;
   writable?: Writable;
   fieldMeta?: FieldMeta[];
+  /** 只在列出的视图模式里显示；缺省时所有模式都显示。 */
+  showIn?: ViewMode[];
   [key: string]: unknown;
 }
 
@@ -1937,6 +1939,15 @@ function validateWritableScope(value: unknown, path: string): IUIError | null {
 
 /** 校验组件上的写权限、字段元数据与内嵌规则；模板、快照与内联入口共用。 */
 export function validateComponentRules(component: Component, path: string): IUIError | null {
+  if (component.showIn !== undefined) {
+    const showIn = component.showIn;
+    if (!Array.isArray(showIn) || showIn.length === 0) {
+      return fail('INVALID_FIELD', 'showIn 必须是非空数组', { path: `${path}/showIn` });
+    }
+    if (showIn.some((mode) => mode !== 'inline' && mode !== 'fullscreen')) {
+      return fail('INVALID_FIELD', 'showIn 只允许 inline 与 fullscreen', { path: `${path}/showIn` });
+    }
+  }
   if (component.writable !== undefined) {
     if (!WRITABLE_COMPONENT_TYPES.includes(component.type)) {
       return fail('INVALID_FIELD', `只有可绑定组件才能声明写权限：${component.type}`, {

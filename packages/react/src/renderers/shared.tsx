@@ -791,6 +791,9 @@ export function EditSpan({ field, id, labelId, slot, value, required, placeholde
   );
 }
 
+/** 选项组的外观；下拉只用于单选，多选仍是复选框组。 */
+export type ChoiceDisplay = 'radio' | 'select';
+
 interface ChoiceProps {
   readonly field: FieldBridge;
   readonly labelId: string;
@@ -799,10 +802,108 @@ interface ChoiceProps {
   readonly options: readonly Option[];
   readonly multi: boolean;
   readonly inline: boolean;
+  readonly display?: ChoiceDisplay | undefined;
 }
 
-/** 选项组：单选用单选框、多选用复选框；当前值不在选项内时照实说明，不替它选中任何一项。 */
-export function ChoiceControl({ field, labelId, slot, value, options, multi, inline }: ChoiceProps): ReactElement {
+/**
+ * 下拉选择：触发器按钮加一个 listbox 弹层，不用原生 select。
+ * 触发器保留焦点，方向键移动高亮、Enter 或空格选中的一项会写回，Esc 或点击别处收起。
+ */
+function SelectControl({
+  field,
+  labelId,
+  slot,
+  selected,
+  options,
+  unknown,
+}: {
+  readonly field: FieldBridge;
+  readonly labelId: string;
+  readonly slot: ControlSlot;
+  readonly selected: string | undefined;
+  readonly options: readonly Option[];
+  readonly unknown: readonly string[];
+}): ReactElement {
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
+  const current = options.find((option) => option.value === selected);
+  const pick = (option: Option): void => {
+    setOpen(false);
+    if (option.value !== selected) {
+      settle(field, field.emit({ type: 'edit', path: field.path, value: option.value }), null, () => undefined);
+    }
+  };
+  const show = (): void => {
+    const index = options.findIndex((option) => option.value === selected);
+    setActive(index < 0 ? 0 : index);
+    setOpen(true);
+  };
+  return (
+    <div className="iui-field__value">
+      <div className="iui-select" data-open={open ? 'true' : undefined}>
+        <button
+          type="button"
+          className="iui-select__trigger"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-labelledby={labelId}
+          aria-describedby={slot.describedBy}
+          aria-invalid={slot.invalid ? true : undefined}
+          onClick={() => (open ? setOpen(false) : show())}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && open) {
+              event.preventDefault();
+              setOpen(false);
+              return;
+            }
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+              event.preventDefault();
+              if (!open) {
+                show();
+                return;
+              }
+              const step = event.key === 'ArrowDown' ? 1 : -1;
+              setActive((index) => (index + step + options.length) % options.length);
+              return;
+            }
+            if ((event.key === 'Enter' || event.key === ' ') && open) {
+              event.preventDefault();
+              const option = options[active];
+              if (option !== undefined) pick(option);
+            }
+          }}
+        >
+          <span className={cx('iui-select__value', current === undefined && 'iui-select__value--placeholder')}>{current?.label ?? '请选择'}</span>
+          <span className="iui-select__arrow" aria-hidden="true">
+            ▾
+          </span>
+        </button>
+        {open ? (
+          <ul className="iui-select__list" role="listbox" aria-labelledby={labelId}>
+            {options.map((option, index) => (
+              <li
+                key={option.value}
+                role="option"
+                aria-selected={option.value === selected}
+                className={cx('iui-select__option', index === active && 'is-active', option.value === selected && 'is-selected')}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => pick(option)}
+              >
+                {option.label}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+      {unknown.length === 0 ? null : (
+        <div className="iui-field__issue iui-field__issue--warning">当前值不在可选项内：{unknown.join('、')}</div>
+      )}
+    </div>
+  );
+}
+
+/** 选项组：单选用单选框或下拉框、多选用复选框；当前值不在选项内时照实说明，不替它选中任何一项。 */
+export function ChoiceControl({ field, labelId, slot, value, options, multi, inline, display = 'radio' }: ChoiceProps): ReactElement {
   const values = multi
     ? Array.isArray(value)
       ? value.filter(isText)
@@ -820,6 +921,19 @@ export function ChoiceControl({ field, labelId, slot, value, options, multi, inl
     }
     settle(field, field.emit({ type: 'edit', path: field.path, value: option.value }), null, () => undefined);
   };
+  if (display === 'select' && !multi) {
+    const picked = values[0];
+    return (
+      <SelectControl
+        field={field}
+        labelId={labelId}
+        slot={slot}
+        selected={picked !== undefined && known.has(picked) ? picked : undefined}
+        options={options}
+        unknown={unknown}
+      />
+    );
+  }
   return (
     <div className="iui-field__value">
       <div

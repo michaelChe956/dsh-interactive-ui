@@ -46,10 +46,23 @@ export const STACK: RendererDefinition = {
   },
 };
 
+/** 列宽权重：正数数组，长度等于列数（未声明 columns 时按数组长度）。 */
+const isWidths = (value: unknown, columns: unknown): boolean => {
+  if (value === undefined) {
+    return true;
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    return false;
+  }
+  const count = isCount(columns, 1, GRID_COLUMNS) ? columns : value.length;
+  return value.length === count && value.every((weight) => typeof weight === 'number' && Number.isFinite(weight) && weight > 0);
+};
+
 export const GRID: RendererDefinition = {
   type: 'Grid',
   version: '1.0.0',
-  validateProps: (props) => (props.columns === undefined || isCount(props.columns, 1, GRID_COLUMNS)) && isGap(props.gap),
+  validateProps: (props) =>
+    (props.columns === undefined || isCount(props.columns, 1, GRID_COLUMNS)) && isGap(props.gap) && isWidths(props.widths, props.columns),
   render: (props) => {
     if (props.children === undefined || props.children.length === 0) {
       return null;

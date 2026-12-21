@@ -217,6 +217,37 @@ describe('Grid', () => {
   it('列数越界时落成安全文本', () => {
     expect(unknownText(mount([{ id: 'g', type: 'Grid', children: ['a'], columns: 7 }, text('a', '甲')]).container)).toBe('无法显示的内容');
   });
+
+  it('声明列宽权重时写到网格容器的模板列上；长度不符时落成安全文本', () => {
+    const { container } = mount([
+      { id: 'g', type: 'Grid', children: ['a', 'b'], columns: 2, widths: [3, 1] },
+      text('a', '左'),
+      text('b', '右'),
+    ]);
+    expect(nodeOf(container, 'g').style.gridTemplateColumns).toBe('minmax(0, 3fr) minmax(0, 1fr)');
+    cleanup();
+    expect(unknownText(mount([{ id: 'g', type: 'Grid', children: ['a'], columns: 2, widths: [1] }, text('a', '甲')]).container)).toBe('无法显示的内容');
+  });
+});
+
+describe('showIn', () => {
+  const card = (): Component[] => [
+    { id: 'main', type: 'Stack', children: ['both', 'inlineOnly', 'fsOnly'] },
+    text('both', '两种模式都显示'),
+    text('inlineOnly', '只在内嵌显示', { showIn: ['inline'] }),
+    text('fsOnly', '只在全屏显示', { showIn: ['fullscreen'] }),
+  ];
+
+  it('按视图模式只渲染对应的子树', () => {
+    const fake = new FakeSurfaceController(snapshot(card()), {});
+    const { rerender } = render(<SurfaceView controller={asController(fake)} mode="inline" />);
+    expect(document.body.textContent).toContain('两种模式都显示');
+    expect(document.body.textContent).toContain('只在内嵌显示');
+    expect(document.body.textContent).not.toContain('只在全屏显示');
+    rerender(<SurfaceView controller={asController(fake)} mode="fullscreen" />);
+    expect(document.body.textContent).toContain('只在全屏显示');
+    expect(document.body.textContent).not.toContain('只在内嵌显示');
+  });
 });
 
 describe('Group', () => {
@@ -644,6 +675,21 @@ describe('Choice', () => {
     cleanup();
     const readonly = mount([{ id: 'f', type: 'Choice', label: '范围', bind: '/kinds', options, multi: true, writable: 'none' }], { kinds: ['b', 'c', 'x'] }).container;
     expect(readonly.querySelector('.iui-field__value')?.textContent).toBe('乙、丙、x');
+  });
+
+  it('下拉显示：点开选项列表后选择写回；无值时显示“请选择”占位', () => {
+    const { fake } = mount([{ id: 'f', type: 'Choice', label: '类型', bind: '/kind', options, display: 'select' }], { kind: 'b' });
+    editable(fake);
+    const trigger = screen.getByRole('button', { name: /类型/ });
+    expect(trigger.textContent).toContain('乙');
+    fireEvent.click(trigger);
+    const list = screen.getByRole('listbox');
+    expect(within(list).getAllByRole('option').map((option) => option.textContent)).toEqual(['甲', '乙', '丙']);
+    fireEvent.click(within(list).getAllByRole('option')[2] as HTMLElement);
+    expect(fake.edit).toHaveBeenLastCalledWith('/kind', 'c');
+    cleanup();
+    const empty = mount([{ id: 'f', type: 'Choice', label: '类型', bind: '/kind', options, display: 'select' }], {}).container;
+    expect(empty.querySelector('.iui-select__value')?.textContent).toBe('请选择');
   });
 
   it('没有选项或选项值重复时落成安全文本', () => {

@@ -184,7 +184,11 @@ export const CHOICE: RendererDefinition = simpleInput({
   type: 'Choice',
   className: 'iui-choice',
   grouped: true,
-  validate: (props) => acceptCommon(props) && readOptions(props.options) !== null && optionalFlag(props.multi),
+  validate: (props) =>
+    acceptCommon(props) &&
+    readOptions(props.options) !== null &&
+    optionalFlag(props.multi) &&
+    optionalPick(props.display, ['radio', 'select']),
   readonlyText: choiceTextOf,
   control: ({ field, labelId, slot }, props, address) => (
     <ChoiceControl
@@ -195,6 +199,7 @@ export const CHOICE: RendererDefinition = simpleInput({
       options={optionsOf(props)}
       multi={multiOf(props)}
       inline={props.inline === true}
+      display={props.display === 'select' ? 'select' : 'radio'}
     />
   ),
 });

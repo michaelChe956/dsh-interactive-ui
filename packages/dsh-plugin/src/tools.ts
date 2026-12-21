@@ -197,6 +197,25 @@ function requireObject(args: Record<string, unknown>, key: string): Record<strin
   return value;
 }
 
+/* 参数原样透传给宿主：Studio 会核对命令载荷与模型工具调用逐字节一致，不能在这里改写参数。 */
+
+const VIEW_SCHEMA: JsonSchemaNode = {
+  type: 'object',
+  description: '内联视图（JSON 对象，不是字符串）：{ modes, root, components, actions }',
+  properties: {
+    modes: { type: 'array', items: { type: 'string' }, description: '视图模式：inline / fullscreen' },
+    root: { type: 'string', description: '根组件 ID' },
+    components: { type: 'array', items: { type: 'object' }, description: '组件数组' },
+    actions: { type: 'array', items: { type: 'object' }, description: '动作数组' },
+  },
+  required: ['modes', 'root', 'components', 'actions'],
+};
+
+const DATA_SCHEMA: JsonSchemaNode = {
+  type: 'object',
+  description: '初始数据对象（可选）',
+};
+
 async function dispatch(
   sink: CommandSink,
   exec: ToolRunContext,
@@ -245,14 +264,16 @@ const TOOL_SPECS: readonly ToolSpec[] = [
       + '这时直接调用本工具，不要用文字罗列选项让用户回复，也不要自己写界面代码。'
       + '参数：title（标题）、summary（一句话摘要）、view（组件树：root、components、actions、modes）、'
       + 'data（初始数据，可选）。只能描述展示意图，不能指定身份、路径或权限。'
+      + '常用展示属性：Grid 用 columns 与 widths（列宽权重数组）控制列数与列宽；'
+      + 'Choice 用 display: "select" 显示为下拉选择框；组件用 showIn: ["inline"] 或 ["fullscreen"] 只在对应视图模式显示。'
       + '卡片在本回合结束后仍保持开放；用户操作卡片并继续对话时保留这张卡片，不需要关闭。',
     parameters: {
       type: 'object',
       properties: {
         title: { type: 'string', description: '卡片标题，120 字符以内' },
         summary: { type: 'string', description: '一句话摘要，500 字符以内' },
-        view: { ...ANY_JSON, description: '内联视图：{ root, components, actions, modes }' },
-        data: { ...ANY_JSON, description: '初始数据对象（可选）' },
+        view: VIEW_SCHEMA,
+        data: DATA_SCHEMA,
       },
       required: ['title', 'summary', 'view'],
     },

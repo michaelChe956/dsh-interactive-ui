@@ -46,3 +46,20 @@ describe('工具描述', () => {
     }
   });
 });
+
+describe('参数 Schema', () => {
+  const propertiesOf = (parameters: unknown): Record<string, unknown> => {
+    if (typeof parameters !== 'object' || parameters === null || !('properties' in parameters)) return {};
+    const { properties } = parameters;
+    return typeof properties === 'object' && properties !== null ? Object.fromEntries(Object.entries(properties)) : {};
+  };
+  const typeOf = (schema: unknown): unknown => (typeof schema === 'object' && schema !== null && 'type' in schema ? schema.type : undefined);
+
+  it('view 与 data 声明为对象，避免模型把视图整体写成字符串', () => {
+    const properties = propertiesOf(definitions().ui_present?.parameters);
+    const view = properties['view'];
+    expect(typeOf(view)).toBe('object');
+    expect(typeof view === 'object' && view !== null && 'required' in view ? view.required : undefined).toEqual(['modes', 'root', 'components', 'actions']);
+    expect(typeOf(properties['data'])).toBe('object');
+  });
+});
