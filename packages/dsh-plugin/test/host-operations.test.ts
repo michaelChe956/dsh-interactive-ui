@@ -5,15 +5,20 @@
  * 覆盖：打开与关闭、Schema 版本、权限、符号链接、往返、版本 CAS、确认消费、主键冲突、
  * outbox 领取与完成、可恢复操作、事务回滚与嵌套、关闭后拒绝，以及配 @iui/core 的最小链路。
  */
+import { readFileSync } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
-import { canonicalize, sha256Hex } from '@iui/protocol';
+import { CanonicalizationError, canonicalize, sha256Hex } from '@iui/protocol';
 import type {
   ActionDescriptor,
+  Confirmation,
+  DispatchIntent,
+  HostEvent,
   Issue,
+  Limits,
   Mutation,
   OperationStatus,
   Result,
@@ -21,6 +26,7 @@ import type {
   SurfaceSnapshot,
   SurfaceStatus,
   ValidationState,
+  View,
 } from '@iui/protocol';
 import {
   buildDispatchIntent,
@@ -30,6 +36,7 @@ import {
   prepareOperation,
   requestDigest,
   validateExecute,
+  warningId,
   type ActionBinding,
 } from '@iui/core';
 import {
@@ -52,11 +59,22 @@ import {
   type OperationStore,
   type OperationTx,
 } from '../src/host/operations.js';
+import { HostError } from '../src/host/error.js';
+import { createProviderHost, type ProviderHost } from '../src/host/provider.js';
+import {
+  isVersionedAgentDigest,
+  scopeOf,
+  SurfaceService,
+  type ActionCommand,
+  type DeliveryMessage,
+} from '../src/host/service.js';
 
 const SCOPE: Scope = { tenantId: 'profile-私有', actorId: 'owner', sessionId: 'session-1' };
 const OTHER_SCOPE: Scope = { tenantId: 'profile-私有', actorId: 'owner', sessionId: 'session-2' };
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const LEASE = 60_000;
+/** 带版本摘要：`jcs-v1:` 加 43 个 Base64URL 字符；agent 投递的领取前提（版本门控）。 */
+const VERSIONED_DIGEST = `jcs-v1:${Buffer.alloc(32, 0).toString('base64url')}`;
 
 let dir = '';
 let counter = 0;
@@ -1170,7 +1188,7 @@ describe('配 @iui/core 的最小链路', () => {
       tx.putOperation(
         operation({
           baseRevision: saved.revision,
-          requestDigest: requestDigest(intent.value),
+          requestDigest: VERSIONED_DIGEST,
           params: approval.value.params as Record<string, unknown>,
           paramsDigest: prepared.value.paramsDigest,
           status: statusOf(nextOperationStatus('none', 'accept')),
@@ -1201,7 +1219,7 @@ describe('配 @iui/core 的最小链路', () => {
           1,
           operation({
             baseRevision: 2,
-            requestDigest: requestDigest(intent.value),
+            requestDigest: VERSIONED_DIGEST,
             params: approval.value.params as Record<string, unknown>,
             status: statusOf(nextOperationStatus('pending', 'succeeded')),
             statusVersion: 2,
@@ -1225,4 +1243,925 @@ describe('配 @iui/core 的最小链路', () => {
     expect((await read(store, (tx) => tx.getPrepare(SCOPE, 'sf_1', 'prep_1')))?.consumed).toBe(true);
     expect(store.listRecoverable(NOW + 10 * LEASE)).toEqual([]);
   });
+});
+
+describe('SurfaceService 受理：冻结与带版本摘要（P3a）', () => {
+  const SESSION = 'session-1';
+  const AGENT_SCOPE = scopeOf(SESSION);
+  const MAX_BYTES = 65_536;
+  // 仓库内的权威向量文件；只读取用例名与带版本存储值
+  const vector = JSON.parse(
+    readFileSync(new URL('../../../conformance/vectors/agent-action-digest.json', import.meta.url), 'utf8'),
+  ) as { cases: Array<{ name: string; digest?: string }> };
+  const vectorCases = vector.cases;
+
+  let store: HostStore;
+  let service: SurfaceService;
+  let events: HostEvent[];
+  let cardSeq = 0;
+
+  beforeEach(async () => {
+    store = await open({ file: storeFile() });
+    events = [];
+    service = serviceWith();
+  });
+
+  function serviceWith(options: { providers?: ProviderHost; limits?: Partial<Limits> } = {}): SurfaceService {
+    return new SurfaceService({
+      store,
+      providers: options.providers ?? createProviderHost(),
+      now: () => NOW,
+      notify: (notice) => events.push(notice.event),
+      ...(options.limits === undefined ? {} : { limits: options.limits }),
+    });
+  }
+
+  interface CardOptions {
+    data?: Record<string, unknown>;
+    read?: string[];
+    prepare?: 'none' | 'required';
+    executable?: boolean;
+    title?: string;
+    revision?: number;
+    issues?: Issue[];
+    action?: ActionDescriptor;
+    view?: View;
+    surfaceId?: string;
+  }
+
+  /** 直接落一张已发布的卡片（范围取自 scopeOf）与当前版本的有效预检；不经建卡流程。 */
+  async function publishCard(options: CardOptions = {}): Promise<string> {
+    const surfaceId = options.surfaceId ?? `sf_${(cardSeq += 1)}`;
+    const revision = options.revision ?? 1;
+    const action: ActionDescriptor = options.action ?? {
+      id: 'analyze',
+      kind: 'agent',
+      read: options.read ?? ['/period'],
+      prepare: options.prepare ?? 'required',
+      executable: options.executable ?? true,
+      terminal: false,
+    };
+    const data = options.data ?? { period: '7d' };
+    const snapshot: SurfaceSnapshot = {
+      protocol: 'iui/1.0',
+      catalog: 'base/1',
+      surfaceId,
+      revision,
+      status: 'open',
+      title: options.title ?? '选择对比范围',
+      summary: '选择时间范围后继续分析。',
+      view: options.view ?? {
+        modes: ['inline', 'fullscreen'],
+        root: 'main',
+        components: [{ id: 'go', type: 'Button', label: '继续分析', actionId: action.id }],
+        actions: [{ id: action.id, kind: action.kind, ...(action.read === undefined ? {} : { read: [...action.read] }) }],
+      },
+      data: structuredClone(data),
+      actions: [action],
+      origin: { templateFingerprint: 'tfp-1', sourceVersion: 'src-1' },
+    };
+    await write(store, async (tx) => {
+      tx.putSurface(
+        surface({
+          scope: AGENT_SCOPE,
+          surfaceId,
+          // 每张卡的创建调用号唯一：存储按创建调用号唯一
+          createCallId: `call-${surfaceId}`,
+          revision,
+          snapshot,
+          initialData: structuredClone(data),
+          expiresAt: NOW + 30 * 24 * 3600_000,
+        }),
+      );
+      tx.putValidation(validation({ scope: AGENT_SCOPE, surfaceId, dataRevision: revision, issues: options.issues ?? [] }));
+    });
+    return surfaceId;
+  }
+
+  async function currentRevision(surfaceId: string): Promise<number> {
+    const record = await store.getSurface(AGENT_SCOPE, surfaceId);
+    if (record === null) throw new Error(`卡片应当存在：${surfaceId}`);
+    return record.revision;
+  }
+
+  function prepare(surfaceId: string, actionId = 'analyze', input: Record<string, unknown> = {}): Promise<Confirmation> {
+    return currentRevision(surfaceId).then((baseRevision) => service.prepare(SESSION, surfaceId, { actionId, baseRevision, input }));
+  }
+
+  const operationOf = (surfaceId: string, operationId: string): Promise<OperationRecord | null> =>
+    read(store, (tx) => tx.getOperation(AGENT_SCOPE, surfaceId, operationId));
+  const outboxOf = (surfaceId: string, operationId: string) =>
+    read(store, (tx) => tx.getOutboxTask({ kind: 'execute', scope: AGENT_SCOPE, surfaceId, operationId }));
+  const prepareByRef = (surfaceId: string, confirmationRef: string) =>
+    read(store, (tx) => tx.getPrepareByConfirmation(AGENT_SCOPE, surfaceId, confirmationRef));
+
+  /** 断言 promise 以指定逻辑码的 HostError 失败，并返回它供进一步核对。 */
+  async function expectHost(promise: Promise<unknown>, code: string, check?: (error: HostError) => void): Promise<HostError> {
+    let caught: unknown = null;
+    await promise.then(
+      () => undefined,
+      (error: unknown) => {
+        caught = error;
+      },
+    );
+    if (!(caught instanceof HostError)) throw new Error(`应当抛 HostError(${code})，实际：${String(caught)}`);
+    expect(caught.code).toBe(code);
+    check?.(caught);
+    return caught;
+  }
+
+  /** 零 operation/outbox/事件副作用。 */
+  async function expectNoMutation(surfaceId: string): Promise<void> {
+    expect(await read(store, (tx) => tx.listOperations(AGENT_SCOPE, surfaceId))).toEqual([]);
+    expect(events).toEqual([]);
+  }
+
+  /** 新版摘要的独立复算：固定键材料经构建后的 @iui/core requestDigest 取十六进制，再转 32 字节 Base64URL。 */
+  function versioned(command: ActionCommand): string {
+    const material: DispatchIntent = {
+      phase: 'execute',
+      actionId: command.actionId,
+      baseRevision: command.baseRevision,
+      operationId: command.operationId,
+      input: command.input,
+    };
+    if (command.confirmationRef !== undefined) material.confirmationRef = command.confirmationRef;
+    if (command.acknowledgedWarningIds !== undefined) material.acknowledgedWarningIds = command.acknowledgedWarningIds;
+    return `jcs-v1:${Buffer.from(requestDigest(material), 'hex').toString('base64url')}`;
+  }
+
+  /** 旧算法的独立复算：不加 phase、可选项缺省省略、警告排序；即 card-material.ts::digestOf 的字节。 */
+  function legacy(command: ActionCommand): string {
+    return sha256Hex(
+      canonicalize({
+        operationId: command.operationId,
+        actionId: command.actionId,
+        baseRevision: command.baseRevision,
+        input: command.input,
+        ...(command.confirmationRef === undefined ? {} : { confirmationRef: command.confirmationRef }),
+        ...(command.acknowledgedWarningIds === undefined
+          ? {}
+          : { acknowledgedWarningIds: [...command.acknowledgedWarningIds].sort() }),
+      }),
+    );
+  }
+
+  /** 模型侧动作文本的独立复算：固定前缀、一个 LF 与五键对象的规范 JSON（@iui/protocol 的 canonicalize）。 */
+  function actionText(input: Record<string, unknown>): string {
+    return `IUI_AGENT_ACTION/1\n${canonicalize(input)}`;
+  }
+
+  function vectorDigest(fragment: string): string {
+    const found = vectorCases.find((entry) => entry.name.includes(fragment) && entry.digest !== undefined)?.digest;
+    if (found === undefined) throw new Error(`向量里没有：${fragment}`);
+    return found;
+  }
+
+  /** 卡片预检里的两条警告；准备记录要求确认它们的 ID。 */
+  const WARNINGS = [issue('warning', '第一条'), issue('warning', '第二条')];
+  /** 两条警告的 ID，升序（即 requiredWarningIds 的顺序）。 */
+  function sortedWarningIds(): [string, string] {
+    const [first, second] = WARNINGS.map(warningId).sort();
+    if (first === undefined || second === undefined) throw new Error('应当有两条警告');
+    return [first, second];
+  }
+
+  function deliveredText(operation: OperationRecord | null): string {
+    // 操作账里由 deliveryFor 冻结的投递消息；没有独立校验器，下面按块类型再核对一次
+    const message = operation?.delivery?.message as DeliveryMessage | undefined;
+    const block = message?.content[0];
+    if (block?.type !== 'text') throw new Error('操作应当冻结单文本投递消息');
+    return block.text;
+  }
+
+  it('isVersionedAgentDigest：合法 50 字符通过；无前缀、未知前缀、非法字符、长度不符、非法尾部比特、截断与损坏一律 false', () => {
+    const valid = vectorDigest('真实受理形状');
+    expect(valid).toHaveLength(50);
+    expect(isVersionedAgentDigest(valid)).toBe(true);
+    // 权威向量里全部带版本的存储值都通过
+    for (const entry of vectorCases) {
+      if (entry.digest !== undefined) expect(isVersionedAgentDigest(entry.digest)).toBe(true);
+    }
+    const body = valid.slice('jcs-v1:'.length);
+    const last = body.charCodeAt(42);
+    const illegalTail = String.fromCharCode(last + 1);
+    const rejected = [
+      '',
+      'jcs-v1:',
+      body,
+      sha256Hex('legacy'),
+      // 截断
+      'jcs-v1:' + body.slice(0, 42),
+      'jcs-v1:' + body.slice(0, 20),
+      // 未知前缀
+      'jcs-v2:' + body,
+      'JCS-V1:' + body,
+      'jcs-v1' + body,
+      'jcs-v1:' + body + '=',
+      // 非法字符
+      'jcs-v1:' + body.slice(0, 42) + '+',
+      'jcs-v1:' + body.slice(0, 42) + '/',
+      'jcs-v1:' + body.slice(0, 42) + ' ',
+      'jcs-v1:' + body + '\n',
+      // 长度不符：44 字符（33 字节）与 22 字符（16 字节）
+      'jcs-v1:' + body + 'A',
+      'jcs-v1:' + Buffer.alloc(33).toString('base64url'),
+      'jcs-v1:' + Buffer.alloc(16).toString('base64url'),
+      // 非法尾部比特：解码仍得 32 字节，但重编码与原文不同
+      'jcs-v1:' + body.slice(0, 42) + illegalTail,
+      'jcs-v1:' + body.slice(0, 42) + 'B',
+      // 整体损坏
+      'jcs-v1:***************************************************',
+      `jcs-v1:${body.slice(0, 10)}+/${body.slice(13)}`,
+    ];
+    for (const text of rejected) expect(isVersionedAgentDigest(text), text).toBe(false);
+  });
+
+  it('新 agent 操作写入 jcs-v1: 摘要，与权威向量逐字一致；缺省与显式 [] 可区分', async () => {
+    const descriptor: ActionDescriptor = {
+      id: 'confirm_registration',
+      kind: 'agent',
+      read: [],
+      prepare: 'required',
+      executable: true,
+      terminal: false,
+    };
+    const confirmationRef = 'confirm_0123456789abcdef01234567';
+    /** 向量用固定确认引用：按宿主方式经 prepareOperation 注入并落准备记录。 */
+    const cardWithRef = async (): Promise<string> => {
+      const surfaceId = await publishCard({ revision: 8, action: descriptor, data: {} });
+      const record = await store.getSurface(AGENT_SCOPE, surfaceId);
+      if (record === null) throw new Error('卡片应当存在');
+      const snapshot = await service.snapshotOf(record);
+      const binding = service.bindingOf(descriptor);
+      if (binding === null) throw new Error('agent 动作应当有绑定');
+      const prepared = prepareOperation({
+        scope: AGENT_SCOPE,
+        snapshot,
+        binding,
+        descriptor,
+        input: {},
+        validation: snapshot.validation,
+        now: NOW,
+        confirmationRef,
+      });
+      if (!prepared.ok) throw new Error(prepared.error.message);
+      await write(store, async (tx) => {
+        tx.putPrepare(
+          prepareRecordFrom(prepared.value, {
+            prepareId: `prep_${surfaceId}`,
+            frozenInput: {},
+            issues: [],
+            warnings: [],
+            createdAt: NOW,
+          }),
+        );
+      });
+      return surfaceId;
+    };
+    const base = { operationId: 'op_0123456789abcdef01234567', actionId: 'confirm_registration', baseRevision: 8, input: {}, confirmationRef };
+
+    const omitted = await cardWithRef();
+    const first = await service.accept(SESSION, omitted, base);
+    const firstRecord = await operationOf(omitted, base.operationId);
+    expect(firstRecord?.requestDigest).toBe(vectorDigest('缺省：acknowledgedWarningIds 缺省时键不出现'));
+    expect(firstRecord?.requestDigest).toBe('jcs-v1:vVdSVS_hUoLJHt2zOsMc69BU9hP9x_pBTevJ7395Q_8');
+    expect(isVersionedAgentDigest(firstRecord?.requestDigest ?? '')).toBe(true);
+    expect(firstRecord).toMatchObject({ kind: 'agent', baseRevision: 8, acknowledgedWarningIds: [] });
+    expect(deliveredText(firstRecord)).toBe(
+      actionText({
+        actionId: 'confirm_registration',
+        baseRevision: 8,
+        operationId: 'op_0123456789abcdef01234567',
+        projection: {},
+        surfaceId: omitted,
+      }),
+    );
+    expect(deliveredText(firstRecord)).toBe(
+      `IUI_AGENT_ACTION/1\n{"actionId":"confirm_registration","baseRevision":8,"operationId":"op_0123456789abcdef01234567","projection":{},"surfaceId":"${omitted}"}`,
+    );
+
+    const explicit = await cardWithRef();
+    await service.accept(SESSION, explicit, { ...base, acknowledgedWarningIds: [] });
+    const explicitRecord = await operationOf(explicit, base.operationId);
+    expect(explicitRecord?.requestDigest).toBe(vectorDigest('显式空数组：acknowledgedWarningIds 为 [] 与缺省不同'));
+    expect(explicitRecord?.requestDigest).toBe('jcs-v1:pBUyAt2Ma-jVyvZqHkB_55A5quAsG1h3yo3TedUsC5E');
+    expect(explicitRecord?.requestDigest).not.toBe(firstRecord?.requestDigest);
+    expect(explicitRecord?.acknowledgedWarningIds).toEqual([]);
+    expect(first.status).toBe('pending');
+  });
+
+  it('模型侧动作文本严格五键且与设计示例逐字一致：不含 input、确认凭据、警告或任何额外说明', async () => {
+    // 设计 Revision H §7.1 第三层的合成示例：卡片 ID、动作、版本、操作号与投影都按示例构造
+    const surfaceId = 'sf_0123456789abcdef01234567';
+    const confirmationRef = 'confirm_0123456789abcdef01234567';
+    const descriptor: ActionDescriptor = {
+      id: 'confirm_registration',
+      kind: 'agent',
+      read: ['/draft/childName', '/draft/class'],
+      prepare: 'required',
+      executable: true,
+      terminal: false,
+    };
+    await publishCard({
+      surfaceId,
+      revision: 8,
+      action: descriptor,
+      data: { draft: { childName: '示例儿童', class: '中班', secret: '不得外发' } },
+    });
+    const record = await store.getSurface(AGENT_SCOPE, surfaceId);
+    if (record === null) throw new Error('卡片应当存在');
+    const snapshot = await service.snapshotOf(record);
+    const binding = service.bindingOf(descriptor);
+    if (binding === null) throw new Error('agent 动作应当有绑定');
+    const prepared = prepareOperation({
+      scope: AGENT_SCOPE,
+      snapshot,
+      binding,
+      descriptor,
+      input: {},
+      validation: snapshot.validation,
+      now: NOW,
+      confirmationRef,
+    });
+    if (!prepared.ok) throw new Error(prepared.error.message);
+    await write(store, async (tx) => {
+      tx.putPrepare(
+        prepareRecordFrom(prepared.value, {
+          prepareId: 'prep_design',
+          frozenInput: {},
+          issues: [],
+          warnings: [],
+          createdAt: NOW,
+        }),
+      );
+    });
+    const command: ActionCommand = {
+      operationId: 'op_0123456789abcdef01234567',
+      actionId: 'confirm_registration',
+      baseRevision: 8,
+      input: {},
+      confirmationRef,
+    };
+    await service.accept(SESSION, surfaceId, command);
+    const text = deliveredText(await operationOf(surfaceId, command.operationId));
+    expect(text).toBe(
+      'IUI_AGENT_ACTION/1\n' +
+        '{"actionId":"confirm_registration","baseRevision":8,"operationId":"op_0123456789abcdef01234567",' +
+        '"projection":{"/draft/childName":"示例儿童","/draft/class":"中班"},"surfaceId":"sf_0123456789abcdef01234567"}',
+    );
+    // 严格五键、键序按 JCS、只含读白名单命中的字段
+    const [prefix, body] = text.split('\n');
+    expect(prefix).toBe('IUI_AGENT_ACTION/1');
+    expect(text.split('\n')).toHaveLength(2);
+    expect(Object.keys(JSON.parse(body ?? '') as Record<string, unknown>)).toEqual([
+      'actionId',
+      'baseRevision',
+      'operationId',
+      'projection',
+      'surfaceId',
+    ]);
+    expect(text).not.toContain('不得外发');
+    expect(text).not.toContain(confirmationRef);
+
+    // 哨兵：带警告与确认引用的真实受理，文本里不得出现 input、确认凭据或警告（ID 与文案都不出现）
+    const [w1, w2] = sortedWarningIds();
+    const warned = await publishCard({ issues: WARNINGS, data: { period: '7d' } });
+    const warningRef = (await prepare(warned)).confirmationRef ?? '';
+    await service.accept(SESSION, warned, {
+      operationId: 'op_sentinel',
+      actionId: 'analyze',
+      baseRevision: 1,
+      input: {},
+      confirmationRef: warningRef,
+      acknowledgedWarningIds: [w2, w1],
+    });
+    const sentinelText = deliveredText(await operationOf(warned, 'op_sentinel'));
+    for (const forbidden of ['"input"', 'confirmationRef', 'acknowledgedWarningIds', warningRef, w1, w2, '第一条', '第二条', '来自卡片']) {
+      expect(sentinelText, forbidden).not.toContain(forbidden);
+    }
+    expect(sentinelText).toBe(
+      actionText({ actionId: 'analyze', baseRevision: 1, operationId: 'op_sentinel', projection: { '/period': '7d' }, surfaceId: warned }),
+    );
+  });
+
+  it('同键同参只回放；换参、换确认引用、缺省换成显式 [] 都按 DUPLICATE_CONFLICT；回放零新 outbox、零重复消费', async () => {
+    const surfaceId = await publishCard();
+    const confirmation = await prepare(surfaceId);
+    const command: ActionCommand = {
+      operationId: 'op_1',
+      actionId: 'analyze',
+      baseRevision: 1,
+      input: {},
+      confirmationRef: confirmation.confirmationRef ?? '',
+    };
+    const first = await service.accept(SESSION, surfaceId, command);
+    const stored = await operationOf(surfaceId, 'op_1');
+    expect(stored?.requestDigest).toBe(versioned(command));
+    expect(isVersionedAgentDigest(stored?.requestDigest ?? '')).toBe(true);
+    expect(stored?.requestDigest).not.toBe(legacy(command));
+
+    const replay = await service.accept(SESSION, surfaceId, { ...command });
+    expect(replay).toEqual(first);
+    await expectHost(service.accept(SESSION, surfaceId, { ...command, input: { note: 'changed' } }), 'DUPLICATE_CONFLICT', (error) => {
+      expect(error.detail).toBe('operation_mismatch');
+    });
+    await expectHost(service.accept(SESSION, surfaceId, { ...command, baseRevision: 2 }), 'DUPLICATE_CONFLICT');
+    await expectHost(service.accept(SESSION, surfaceId, { ...command, confirmationRef: 'confirm_other' }), 'DUPLICATE_CONFLICT');
+    await expectHost(service.accept(SESSION, surfaceId, { ...command, acknowledgedWarningIds: [] }), 'DUPLICATE_CONFLICT');
+    await expectNoMutationAfterReplay(surfaceId);
+    expect((await read(store, (tx) => tx.listOperations(AGENT_SCOPE, surfaceId))).length).toBe(1);
+    expect((await prepareByRef(surfaceId, command.confirmationRef ?? ''))?.consumed).toBe(true);
+  });
+
+  /** 回放与冲突都不得新增 outbox 或事件；只有第一次受理留下的那一条。 */
+  async function expectNoMutationAfterReplay(surfaceId: string): Promise<void> {
+    expect(await read(store, (tx) => tx.listOperations(AGENT_SCOPE, surfaceId))).toHaveLength(1);
+    expect(events).toHaveLength(1);
+  }
+
+  it('查重先于摘要算法选择：已存 legacy 行只用旧 digestOf 比对并回放，警告重排仍匹配，绝不用新算法重算旧行', async () => {
+    const surfaceId = await publishCard();
+    const command: ActionCommand = {
+      operationId: 'op_legacy',
+      actionId: 'analyze',
+      baseRevision: 1,
+      input: {},
+      confirmationRef: 'confirm_legacy',
+      acknowledgedWarningIds: ['warn_b', 'warn_a'],
+    };
+    // 升级前落库的旧行：64 位十六进制、无前缀
+    await write(store, async (tx) => {
+      tx.putOperation(
+        operation({
+          scope: AGENT_SCOPE,
+          surfaceId,
+          operationId: command.operationId,
+          requestDigest: legacy(command),
+          acknowledgedWarningIds: [...(command.acknowledgedWarningIds ?? [])],
+          status: 'succeeded',
+          statusVersion: 2,
+          receipt: { delivered: true },
+        }),
+      );
+    });
+    expect(legacy(command)).toMatch(/^[0-9a-f]{64}$/);
+    expect(legacy(command)).not.toBe(versioned(command));
+
+    // 旧算法排序警告：换序的请求仍命中旧行并回放原回执（新算法会判冲突）
+    const replay = await service.accept(SESSION, surfaceId, { ...command, acknowledgedWarningIds: ['warn_a', 'warn_b'] });
+    expect(replay).toMatchObject({ operationId: 'op_legacy', status: 'succeeded', statusVersion: 2 });
+    expect(await service.accept(SESSION, surfaceId, { ...command })).toEqual(replay);
+    // 换参仍按旧算法判冲突
+    await expectHost(service.accept(SESSION, surfaceId, { ...command, input: { note: 'x' } }), 'DUPLICATE_CONFLICT');
+    await expectHost(service.accept(SESSION, surfaceId, { ...command, confirmationRef: 'confirm_other' }), 'DUPLICATE_CONFLICT');
+    // 旧行摘要未被回填或改写
+    expect((await operationOf(surfaceId, 'op_legacy'))?.requestDigest).toBe(legacy(command));
+    expect(await outboxOf(surfaceId, 'op_legacy')).toBeNull();
+    expect(events).toEqual([]);
+  });
+
+  it('已存 jcs-v1: 行只按新规则比对，失败不回退旧算法：警告重排即冲突', async () => {
+    const [w1, w2] = sortedWarningIds();
+    const surfaceId = await publishCard({ issues: WARNINGS });
+    const command: ActionCommand = {
+      operationId: 'op_order',
+      actionId: 'analyze',
+      baseRevision: 1,
+      input: {},
+      confirmationRef: (await prepare(surfaceId)).confirmationRef ?? '',
+      acknowledgedWarningIds: [w1, w2],
+    };
+    await service.accept(SESSION, surfaceId, command);
+    const stored = await operationOf(surfaceId, 'op_order');
+    expect(stored?.requestDigest).toBe(versioned(command));
+    // 旧算法会排序后匹配；新算法保持请求顺序，换序必须冲突
+    expect(legacy(command)).toBe(legacy({ ...command, acknowledgedWarningIds: [w2, w1] }));
+    await expectHost(
+      service.accept(SESSION, surfaceId, { ...command, acknowledgedWarningIds: [w2, w1] }),
+      'DUPLICATE_CONFLICT',
+    );
+    await expectHost(service.accept(SESSION, surfaceId, { ...command, acknowledgedWarningIds: [w1, w1, w2] }), 'DUPLICATE_CONFLICT');
+    expect((await operationOf(surfaceId, 'op_order'))?.requestDigest).toBe(stored?.requestDigest);
+  });
+
+  it('警告数组保持请求顺序：不排序、不去重，三种写法各自受理且摘要互不相同', async () => {
+    const [w1, w2] = sortedWarningIds();
+    const surfaceId = await publishCard({ issues: WARNINGS });
+    const variants: string[][] = [
+      [w1, w2],
+      [w2, w1],
+      [w2, w1, w2],
+    ];
+    const digests: string[] = [];
+    for (const [index, acknowledgedWarningIds] of variants.entries()) {
+      const confirmationRef = (await prepare(surfaceId)).confirmationRef ?? '';
+      const command: ActionCommand = { operationId: `op_w${index}`, actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef, acknowledgedWarningIds };
+      const receipt = await service.accept(SESSION, surfaceId, command);
+      const stored = await operationOf(surfaceId, command.operationId);
+      expect(receipt.status).toBe('pending');
+      expect(stored?.requestDigest).toBe(versioned(command));
+      expect(stored?.acknowledgedWarningIds).toEqual(acknowledgedWarningIds);
+      digests.push(stored?.requestDigest ?? '');
+    }
+    expect(new Set(digests).size).toBe(3);
+    // 排序后的材料得到不同摘要：证明没有排序
+    const sorted = versioned({ operationId: 'op_w0', actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef: 'confirm_x', acknowledgedWarningIds: [w1, w2] });
+    expect(sorted).not.toBe(digests[0]);
+  });
+
+  it('既有非 agent 动作沿用旧摘要契约：tool 操作仍写 64 位十六进制（警告排序），不写 jcs-v1:', async () => {
+    const binding: ActionBinding = {
+      actionId: 'commit',
+      kind: 'tool',
+      providerId: 'erp',
+      operation: 'commitOrder',
+      readPaths: ['/period'],
+      sideEffect: 'write',
+      terminal: false,
+      prepare: 'required',
+      idempotent: true,
+      reconcilable: true,
+      bindingVersion: 'commit-b1',
+    };
+    const providers = createProviderHost();
+    providers.registerProvider({
+      providerId: 'erp',
+      bindings: [binding],
+      port: {
+        async execute(context) {
+          return { status: 'succeeded', receipt: { key: context.downstreamRequestId } };
+        },
+        async reconcile() {
+          return { status: 'unknown' };
+        },
+      },
+    });
+    service = serviceWith({ providers });
+    const [w1, w2] = sortedWarningIds();
+    const surfaceId = await publishCard({
+      issues: WARNINGS,
+      action: { id: 'commit', kind: 'tool', read: ['/period'], prepare: 'required', executable: true, terminal: false },
+    });
+    const confirmationRef = (await prepare(surfaceId, 'commit')).confirmationRef ?? '';
+    const command: ActionCommand = { operationId: 'op_tool', actionId: 'commit', baseRevision: 1, input: {}, confirmationRef, acknowledgedWarningIds: [w2, w1] };
+    await service.accept(SESSION, surfaceId, command);
+    const stored = await operationOf(surfaceId, 'op_tool');
+    expect(stored?.kind).toBe('tool');
+    expect(stored?.requestDigest).toBe(legacy(command));
+    expect(stored?.requestDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(isVersionedAgentDigest(stored?.requestDigest ?? '')).toBe(false);
+    expect(stored?.requestDigest).not.toBe(versioned(command));
+    expect(stored?.delivery).toBeNull();
+    // 同键换序按旧算法（排序）仍回放
+    await service.accept(SESSION, surfaceId, { ...command, acknowledgedWarningIds: [w1, w2] });
+  });
+
+  it('回放先于当前动作/描述符检查：动作撤销、绑定不可执行后匹配重放仍返回原回执；新操作号按 ACTION_UNAVAILABLE 拒绝', async () => {
+    const surfaceId = await publishCard();
+    const command: ActionCommand = {
+      operationId: 'op_revoke',
+      actionId: 'analyze',
+      baseRevision: 1,
+      input: {},
+      confirmationRef: (await prepare(surfaceId)).confirmationRef ?? '',
+    };
+    const first = await service.accept(SESSION, surfaceId, command);
+    const revoke = async (actions: ActionDescriptor[]): Promise<void> => {
+      await write(store, async (tx) => {
+        const current = tx.getSurface(AGENT_SCOPE, surfaceId);
+        if (current === null) throw new Error('卡片应当存在');
+        expect(tx.updateSurface(AGENT_SCOPE, surfaceId, current.revision, { ...current, snapshot: { ...current.snapshot, actions } })).toBe(true);
+      });
+    };
+    // 动作撤销：描述符整个移除
+    await revoke([]);
+    expect(await service.accept(SESSION, surfaceId, command)).toEqual(first);
+    await expectHost(service.accept(SESSION, surfaceId, { ...command, operationId: 'op_new' }), 'ACTION_UNAVAILABLE');
+    await expectHost(prepare(surfaceId), 'ACTION_UNAVAILABLE');
+    // 动作回到卡片但不可执行
+    await revoke([
+      { id: 'analyze', kind: 'agent', read: ['/period'], prepare: 'required', executable: false, terminal: false },
+    ]);
+    expect(await service.accept(SESSION, surfaceId, command)).toEqual(first);
+    await expectHost(service.accept(SESSION, surfaceId, { ...command, operationId: 'op_new' }), 'ACTION_UNAVAILABLE');
+    await expectNoMutationAfterReplay(surfaceId);
+  });
+
+  it('权限正反例：卡片对其他会话不可见（回放也不泄露），本会话正常受理', async () => {
+    const surfaceId = await publishCard();
+    const command: ActionCommand = {
+      operationId: 'op_scope',
+      actionId: 'analyze',
+      baseRevision: 1,
+      input: {},
+      confirmationRef: (await prepare(surfaceId)).confirmationRef ?? '',
+    };
+    await expectHost(service.accept('session-2', surfaceId, command), 'ACCESS_DENIED', (error) => {
+      expect(error.detail).toBe('not_found');
+    });
+    await expectHost(service.prepare('session-2', surfaceId, { actionId: 'analyze', baseRevision: 1, input: {} }), 'ACCESS_DENIED');
+    await expectNoMutation(surfaceId);
+    const receipt = await service.accept(SESSION, surfaceId, command);
+    expect(receipt.status).toBe('pending');
+    expect((await operationOf(surfaceId, 'op_scope'))?.requestDigest).toBe(versioned(command));
+  });
+
+  it('typed canonical error 映射 INVALID_FIELD 且零 operation/outbox/确认消费；不落 HOST_UNAVAILABLE', async () => {
+    const surfaceId = await publishCard();
+    const confirmationRef = (await prepare(surfaceId)).confirmationRef ?? '';
+    const base: ActionCommand = { operationId: 'op_bad', actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef };
+    // P1a：requestDigest 对孤立代理项抛 typed error
+    expect(() => requestDigest({ phase: 'execute', actionId: 'analyze', baseRevision: 1, input: { s: '\ud800' } })).toThrow(CanonicalizationError);
+    const bad: ActionCommand[] = [
+      { ...base, input: { note: '\ud800' } },
+      { ...base, input: { note: '\udc00' } },
+      { ...base, confirmationRef: `${confirmationRef}\ud800` },
+      { ...base, acknowledgedWarningIds: ['warn_\ud800'] },
+    ];
+    for (const command of bad) {
+      const error = await expectHost(service.accept(SESSION, surfaceId, command), 'INVALID_FIELD');
+      expect(error.code).not.toBe('HOST_UNAVAILABLE');
+      expect(error.message).not.toContain('宿主内部失败');
+    }
+    await expectNoMutation(surfaceId);
+    expect((await prepareByRef(surfaceId, confirmationRef))?.consumed).toBe(false);
+    // 之后用合法请求仍可受理：确认未被失败的请求消费
+    const ok = await service.accept(SESSION, surfaceId, base);
+    expect(ok.status).toBe('pending');
+
+    // 回放路径同样只捕获 typed error：已存 jcs-v1: 行 + 不可规范化的重放请求
+    const replay = await expectHost(
+      service.accept(SESSION, surfaceId, { ...base, acknowledgedWarningIds: ['warn_\ud800'] }),
+      'INVALID_FIELD',
+    );
+    expect(replay.code).not.toBe('DUPLICATE_CONFLICT');
+    expect((await read(store, (tx) => tx.listOperations(AGENT_SCOPE, surfaceId))).length).toBe(1);
+  });
+
+  it('确认摘要用完整 JSON Pointer + JSON 类型 + 值：同名末段不合并，对象/数组完整展开，空投影显示「无字段」', async () => {
+    const surfaceId = await publishCard({
+      data: { a: { name: '甲' }, b: { name: '乙' }, items: [1, 2], meta: { k: 'v' }, flag: true, nothing: null },
+      read: ['/a/name', '/b/name', '/items', '/meta', '/flag', '/nothing'],
+    });
+    const confirmation = await prepare(surfaceId);
+    expect(confirmation.summary).toContain('以下字段将发回同一 Agent 并进入会话记录：');
+    for (const item of [
+      '/a/name（string）= "甲"',
+      '/b/name（string）= "乙"',
+      '/items（array）= [1,2]',
+      '/meta（object）= {"k":"v"}',
+      '/flag（boolean）= true',
+      '/nothing（null）= null',
+    ]) {
+      expect(confirmation.summary).toContain(item);
+    }
+    expect(confirmation.summary).toContain('动作：继续对话并发送');
+    // 旧格式只取末段：两个 name 会被合并成同一行
+    expect(confirmation.summary).not.toMatch(/(^|\n)name = /);
+    expect(confirmation.summary.match(/\/a\/name/g)).toHaveLength(1);
+    expect(confirmation.summary.match(/\/b\/name/g)).toHaveLength(1);
+
+    const empty = await publishCard({ read: ['/missing'] });
+    const emptyConfirmation = await prepare(empty);
+    expect(emptyConfirmation.summary).toContain('无字段');
+    expect(emptyConfirmation.confirmationRef).not.toBeNull();
+  });
+
+  it('投递文本取准备记录冻结字段：准备后改草稿再执行按 CONFIRMATION_STALE/REVISION_CONFLICT 拒绝，新草稿值不进消息；摘要、冻结字段与文本同源', async () => {
+    const view: View = {
+      modes: ['inline', 'fullscreen'],
+      root: 'main',
+      components: [
+        { id: 'main', type: 'Stack', children: ['period', 'go'] },
+        {
+          id: 'period',
+          type: 'Choice',
+          label: '时间范围',
+          bind: '/period',
+          writable: 'user',
+          options: [
+            { value: '7d', label: '近七天' },
+            { value: '30d', label: '近三十天' },
+          ],
+        },
+        { id: 'go', type: 'Button', label: '继续分析', actionId: 'analyze' },
+      ],
+      actions: [{ id: 'analyze', kind: 'agent', read: ['/period'] }],
+    };
+    const surfaceId = await publishCard({ view });
+    const first = await prepare(surfaceId);
+    expect(first.summary).toContain('/period（string）= "7d"');
+    const confirmationRef = first.confirmationRef ?? '';
+    await service.save(SESSION, surfaceId, {
+      baseRevision: 1,
+      mutationId: 'mut_1',
+      changes: [{ op: 'set', path: '/period', value: '30d' }],
+    });
+    expect(await currentRevision(surfaceId)).toBe(2);
+    events = [];
+    // 卡片版本已前进：旧确认引用对不上新版本，不得用新草稿重算投递
+    await expectHost(
+      service.accept(SESSION, surfaceId, { operationId: 'op_stale', actionId: 'analyze', baseRevision: 2, input: {}, confirmationRef }),
+      'CONFIRMATION_STALE',
+    );
+    // 请求版本落后：不以待当前版本覆盖请求版本
+    await expectHost(
+      service.accept(SESSION, surfaceId, { operationId: 'op_stale', actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef }),
+      'REVISION_CONFLICT',
+      (error) => expect(error.data).toEqual({ currentRevision: 2 }),
+    );
+    await expectNoMutation(surfaceId);
+    expect((await prepareByRef(surfaceId, confirmationRef))?.consumed).toBe(false);
+
+    const second = await prepare(surfaceId);
+    const secondRef = second.confirmationRef ?? '';
+    await service.accept(SESSION, surfaceId, { operationId: 'op_frozen', actionId: 'analyze', baseRevision: 2, input: {}, confirmationRef: secondRef });
+    const stored = await operationOf(surfaceId, 'op_frozen');
+    expect(deliveredText(stored)).toBe(
+      actionText({ actionId: 'analyze', baseRevision: 2, operationId: 'op_frozen', projection: { '/period': '30d' }, surfaceId }),
+    );
+    // 摘要、操作账里的冻结字段与动作文本是同一份投影
+    expect(second.summary).toContain('/period（string）= "30d"');
+    const prepareRecord = await read(store, (tx) => tx.getPrepare(AGENT_SCOPE, surfaceId, stored?.prepareId ?? ''));
+    expect(prepareRecord?.params.fields).toEqual({ '/period': '30d' });
+    expect(stored?.params.fields).toEqual(prepareRecord?.params.fields);
+    expect(deliveredText(stored)).toContain('"projection":{"/period":"30d"}');
+  });
+
+  it('卡片描述符声明 prepare:"none" 的 agent 动作仍强制 prepare+确认引用', async () => {
+    const surfaceId = await publishCard({ prepare: 'none' });
+    // 不带确认引用：没有准备记录，拒绝
+    await expectHost(
+      service.accept(SESSION, surfaceId, { operationId: 'op_none_1', actionId: 'analyze', baseRevision: 1, input: {} }),
+      'CONFIRMATION_STALE',
+    );
+    const confirmation = await prepare(surfaceId);
+    expect(confirmation.confirmationRef).toMatch(/^confirm_[0-9a-f]{24}$/);
+    const confirmationRef = confirmation.confirmationRef ?? '';
+    // 有准备记录但请求不带引用：不得走「免确认取最新准备」分支
+    await expectHost(
+      service.accept(SESSION, surfaceId, { operationId: 'op_none_1', actionId: 'analyze', baseRevision: 1, input: {} }),
+      'CONFIRMATION_STALE',
+    );
+    await expectHost(
+      service.accept(SESSION, surfaceId, { operationId: 'op_none_1', actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef: 'confirm_wrong' }),
+      'CONFIRMATION_STALE',
+    );
+    await expectNoMutation(surfaceId);
+    const receipt = await service.accept(SESSION, surfaceId, { operationId: 'op_none_1', actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef });
+    expect(receipt.status).toBe('pending');
+    expect((await operationOf(surfaceId, 'op_none_1'))?.prepareId).not.toBeNull();
+    expect(await outboxOf(surfaceId, 'op_none_1')).not.toBeNull();
+  });
+
+  it('投影路径项至多 500：500 受理，501 在任何准备记录写入前按 LIMIT_EXCEEDED(fields) 拒绝', async () => {
+    const data = Object.fromEntries(Array.from({ length: 501 }, (_, index) => [`f${index}`, index]));
+    const paths = Object.keys(data).map((key) => `/${key}`);
+    const ok = await publishCard({ data, read: paths.slice(0, 500) });
+    expect((await prepare(ok)).confirmationRef).not.toBeNull();
+    const tooMany = await publishCard({ data, read: paths });
+    await expectHost(prepare(tooMany), 'LIMIT_EXCEEDED', (error) => {
+      expect(error.data).toEqual({ limit: 'fields' });
+    });
+    expect(await read(store, (tx) => tx.latestPrepare(AGENT_SCOPE, tooMany, 'analyze'))).toBeNull();
+    // 宿主只能收紧
+    service = serviceWith({ limits: { fields: 3 } });
+    const tightened = await publishCard({ data, read: paths.slice(0, 4) });
+    await expectHost(prepare(tightened), 'LIMIT_EXCEEDED');
+  });
+
+  it('确认 summary UTF-8 等于 65,536 接受、65,537 拒绝；拒绝不签发引用、不写准备记录、不取代此前有效确认', async () => {
+    // 用探针量出固定开销，再构造恰好等于上限的 summary
+    const probe = await publishCard({ data: { pad: 'x' }, read: ['/pad'] });
+    const probeBytes = Buffer.byteLength((await prepare(probe)).summary, 'utf8');
+    const target = MAX_BYTES - probeBytes + 1;
+    const atCap = await publishCard({ data: { pad: 'x'.repeat(target) }, read: ['/pad'] });
+    const confirmation = await prepare(atCap);
+    expect(Buffer.byteLength(confirmation.summary, 'utf8')).toBe(MAX_BYTES);
+    expect(confirmation.confirmationRef).not.toBeNull();
+    expect(await prepareByRef(atCap, confirmation.confirmationRef ?? '')).not.toBeNull();
+
+    const overCap = await publishCard({ data: { pad: 'x'.repeat(target + 1) }, read: ['/pad'] });
+    await expectHost(prepare(overCap), 'LIMIT_EXCEEDED', (error) => {
+      expect(error.data).toEqual({ limit: 'summaryBytes' });
+    });
+    expect(await read(store, (tx) => tx.latestPrepare(AGENT_SCOPE, overCap, 'analyze'))).toBeNull();
+    expect(events).toEqual([]);
+
+    // 此前有效确认不被失败准备取代：投影含 /period 与 /pad，保存把 /pad 撑过上限
+    const kept = await publishCard({
+      view: userWritableView(['/period', '/pad']),
+      read: ['/period', '/pad'],
+      data: { period: '7d', pad: 'x' },
+    });
+    const earlier = await prepare(kept);
+    const earlierRef = earlier.confirmationRef ?? '';
+    await service.save(SESSION, kept, {
+      baseRevision: 1,
+      mutationId: 'mut_pad',
+      changes: [{ op: 'set', path: '/pad', value: 'x'.repeat(target + 1) }],
+    });
+    await expectHost(prepare(kept), 'LIMIT_EXCEEDED');
+    const still = await prepareByRef(kept, earlierRef);
+    expect(still?.superseded).toBe(false);
+    expect(still?.consumed).toBe(false);
+    expect((await read(store, (tx) => tx.latestPrepare(AGENT_SCOPE, kept, 'analyze')))?.confirmationRef).toBe(earlierRef);
+  });
+
+  it('投影 JCS UTF-8 等于 65,536 过投影门禁、65,537 按 LIMIT_EXCEEDED(projectionBytes) 拒绝', async () => {
+    // 规范文本 {"/pad":"xxx"}：固定部分 + 值的字符数
+    const fixed = Buffer.byteLength(canonicalize({ '/pad': 'xxx' }), 'utf8') - 3;
+    const target = MAX_BYTES - fixed;
+    expect(Buffer.byteLength(canonicalize({ '/pad': 'x'.repeat(target) }), 'utf8')).toBe(MAX_BYTES);
+    expect(Buffer.byteLength(canonicalize({ '/pad': 'x'.repeat(target + 1) }), 'utf8')).toBe(MAX_BYTES + 1);
+    // 恰等于上限：投影门禁放行（随后的摘要门禁因摘要必然更大而拒绝，但不是投影上限）
+    const atCap = await publishCard({ data: { pad: 'x'.repeat(target) }, read: ['/pad'] });
+    await expectHost(prepare(atCap), 'LIMIT_EXCEEDED', (error) => {
+      expect(error.data).toEqual({ limit: 'summaryBytes' });
+    });
+    const overCap = await publishCard({ data: { pad: 'x'.repeat(target + 1) }, read: ['/pad'] });
+    await expectHost(prepare(overCap), 'LIMIT_EXCEEDED', (error) => {
+      expect(error.data).toEqual({ limit: 'projectionBytes' });
+    });
+    expect(await read(store, (tx) => tx.latestPrepare(AGENT_SCOPE, overCap, 'analyze'))).toBeNull();
+  });
+
+  it('动作文本整段 UTF-8（含前缀与 LF）等于 65,536 受理、65,537 在写操作账/入待办/消费确认之前按 LIMIT_EXCEEDED(actionTextBytes) 拒绝；按字节而非字符计', async () => {
+    /** 受理一张 pad 卡片并返回落库的动作文本。 */
+    const acceptPad = async (surfaceId: string, operationId: string): Promise<string> => {
+      const confirmationRef = (await prepare(surfaceId)).confirmationRef ?? '';
+      const receipt = await service.accept(SESSION, surfaceId, { operationId, actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef });
+      expect(receipt.status).toBe('pending');
+      return deliveredText(await operationOf(surfaceId, operationId));
+    };
+    // 探针与各临界卡的卡片 ID、操作号分别等长：固定开销可以直接套用
+    const probeText = await acceptPad(await publishCard({ surfaceId: 'sf_text_0', data: { pad: 'x' }, read: ['/pad'] }), 'op_text00');
+    expect(probeText.startsWith('IUI_AGENT_ACTION/1\n')).toBe(true);
+    const target = MAX_BYTES - Buffer.byteLength(probeText, 'utf8') + 1;
+
+    // 恰等于上限（含前缀与 LF）：受理并进入 outbox
+    const atCapText = await acceptPad(
+      await publishCard({ surfaceId: 'sf_text_1', data: { pad: 'x'.repeat(target) }, read: ['/pad'] }),
+      'op_text01',
+    );
+    expect(Buffer.byteLength(atCapText, 'utf8')).toBe(MAX_BYTES);
+    expect(await outboxOf('sf_text_1', 'op_text01')).not.toBeNull();
+    // 多字节字符按 UTF-8 字节计：少 3 个 ASCII、多 1 个三字节字符，字节数不变、字符数更少
+    const cjkAtCap = await acceptPad(
+      await publishCard({ surfaceId: 'sf_text_2', data: { pad: 'x'.repeat(target - 3) + '长' }, read: ['/pad'] }),
+      'op_text02',
+    );
+    expect(Buffer.byteLength(cjkAtCap, 'utf8')).toBe(MAX_BYTES);
+
+    // 恰多 1 字节（65,537）：少 5 个 ASCII、多 2 个三字节字符；准备仍可通过（摘要未超限），受理在写操作账/入待办/消费确认之前拒绝
+    events = [];
+    const overPad = 'x'.repeat(target - 5) + '长长';
+    const overCap = await publishCard({ surfaceId: 'sf_text_3', data: { pad: overPad }, read: ['/pad'] });
+    // 超限文本不会被落库，用独立复算钉住它恰好是上限 + 1，而不是更多
+    expect(
+      Buffer.byteLength(
+        actionText({ actionId: 'analyze', baseRevision: 1, operationId: 'op_text03', projection: { '/pad': overPad }, surfaceId: 'sf_text_3' }),
+        'utf8',
+      ),
+    ).toBe(MAX_BYTES + 1);
+    const overConfirmation = await prepare(overCap);
+    expect(Buffer.byteLength(overConfirmation.summary, 'utf8')).toBeLessThanOrEqual(MAX_BYTES);
+    const overRef = overConfirmation.confirmationRef ?? '';
+    await expectHost(
+      service.accept(SESSION, overCap, { operationId: 'op_text03', actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef: overRef }),
+      'LIMIT_EXCEEDED',
+      (error) => {
+        expect(error.data).toEqual({ limit: 'actionTextBytes' });
+      },
+    );
+    await expectNoMutation(overCap);
+    expect(await outboxOf(overCap, 'op_text03')).toBeNull();
+    expect((await prepareByRef(overCap, overRef))?.consumed).toBe(false);
+  });
+
+  /** 用户可改 /period 与 /pad 的合法视图：保存草稿要走真实的 save 路径。 */
+  function userWritableView(read: string[]): View {
+    return {
+      modes: ['inline', 'fullscreen'],
+      root: 'main',
+      components: [
+        { id: 'main', type: 'Stack', children: ['period', 'pad', 'go'] },
+        {
+          id: 'period',
+          type: 'Choice',
+          label: '时间范围',
+          bind: '/period',
+          writable: 'user',
+          options: [
+            { value: '7d', label: '近七天' },
+            { value: '30d', label: '近三十天' },
+          ],
+        },
+        { id: 'pad', type: 'TextInput', bind: '/pad', label: '备注', writable: 'user' },
+        { id: 'go', type: 'Button', label: '继续分析', actionId: 'analyze' },
+      ],
+      actions: [{ id: 'analyze', kind: 'agent', read }],
+    };
+  }
 });

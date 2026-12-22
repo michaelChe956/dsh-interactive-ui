@@ -637,7 +637,11 @@ export function operationKey(scope: Scope, surfaceId: string, operationId: strin
   });
 }
 
-/** 请求摘要：规范化的 sha256，用于判定同一操作号是否带了不同内容；顶层 undefined 视同缺省。 */
+/**
+ * 请求摘要：规范化的 sha256，用于判定同一操作号是否带了不同内容；顶层 undefined 视同缺省。
+ * 请求不可规范化时原样抛出 `CanonicalizationError`（@iui/protocol）：不吞掉、不改写成别的错误，
+ * 调用方在写入任何状态之前按该类型拒绝。
+ */
 export function requestDigest(request: DispatchIntent): string {
   const material: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(request)) {

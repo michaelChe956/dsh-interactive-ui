@@ -21,6 +21,7 @@ import type {
   SurfaceStatus,
 } from '@iui/protocol';
 import type { ConfirmationRecord, PreparedOperation } from '@iui/core';
+import { isVersionedAgentDigest } from './service.js';
 
 /** 存储错误：带 IUI 逻辑码与可选细分，宿主用它把失败转成协议错误。 */
 export class HostStoreError extends Error {
@@ -1280,8 +1281,18 @@ export class RecordTables implements OperationTx {
 }
 
 /**
+ * 版本门控：agent 投递只有带版本摘要的记录可被领取。
+ * 判据是 service.ts 导出的唯一函数（严格解码恰为 32 字节），不合格的行不领取、不预留、不投递。
+ */
+function isGatedAgentRow(row: Row): boolean {
+  if (row.op_kind !== 'agent') return false;
+  return typeof row.op_digest !== 'string' || !isVersionedAgentDigest(row.op_digest);
+}
+
+/**
  * 领取未完成且租约空闲的任务，在同一事务里抬高 attempt 与 claim_epoch 并设置新租约。
  * 只能在事务里调用；返回解析后的任务，调用方据此执行。
+ * 候选不带 LIMIT：版本门控在领取之前判定，被拦下的行不占用领取名额。
  */
 export function claimOutboxRows(
   db: DatabaseSync,
@@ -1294,11 +1305,15 @@ export function claimOutboxRows(
   assertTimestamp(now, '当前时刻');
   const candidates = db
     .prepare(
-      `SELECT rowid FROM outbox
-       WHERE completed_at IS NULL AND (claim_until IS NULL OR claim_until <= ?)
-       ORDER BY created_at, rowid LIMIT ?`,
+      `SELECT b.rowid AS rowid, o.kind AS op_kind, o.request_digest AS op_digest
+       FROM outbox b
+       LEFT JOIN operations o
+         ON o.tenant_id = b.tenant_id AND o.actor_id = b.actor_id AND o.session_id = b.session_id
+        AND o.surface_id = b.surface_id AND o.operation_id = b.operation_id
+       WHERE b.completed_at IS NULL AND (b.claim_until IS NULL OR b.claim_until <= ?)
+       ORDER BY b.created_at, b.rowid`,
     )
-    .all(now, limit);
+    .all(now);
   const claim = db.prepare(
     `UPDATE outbox SET claim_owner = ?, claim_until = ?, claim_epoch = claim_epoch + 1, attempt = attempt + 1
      WHERE rowid = ? AND completed_at IS NULL AND (claim_until IS NULL OR claim_until <= ?)`,
@@ -1306,7 +1321,9 @@ export function claimOutboxRows(
   const claimed: OutboxTask[] = [];
   const readClaimed = db.prepare(`SELECT ${OUTBOX_COLUMNS} FROM outbox WHERE rowid = ?`);
   for (const candidate of candidates) {
+    if (claimed.length >= limit) break;
     if (!isPlainObject(candidate) || typeof candidate.rowid !== 'number') continue;
+    if (isGatedAgentRow(candidate)) continue;
     const rowid = candidate.rowid;
     const changes = claim.run(owner, now + leaseMs, rowid, now).changes;
     if (Number(changes) !== 1) continue;

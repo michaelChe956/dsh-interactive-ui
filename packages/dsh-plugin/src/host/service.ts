@@ -12,12 +12,16 @@
  */
 import { createHash } from 'node:crypto';
 import {
+  CanonicalizationError,
   aiWritablePaths,
+  canonicalize,
   userWritablePaths,
   type ActionDescriptor,
   type Capabilities,
   type Confirmation,
+  type DispatchIntent,
   type HostEvent,
+  type Issue,
   type Limits,
   type Mutation,
   type PresentIntent,
@@ -33,10 +37,10 @@ import {
   validateSnapshot,
 } from '@iui/protocol';
 import {
-  agentProjection,
   buildDispatchIntent,
   nextSurfaceStatus,
   prepareOperation,
+  requestDigest,
   validateExecute,
   type ActionBinding,
 } from '@iui/core';
@@ -59,6 +63,7 @@ import {
 import { AGENT_BINDING_VERSION, DRAFT_TTL_MS, NATIVE_ACTOR, NATIVE_TENANT } from './constants.js';
 import { HostError, hostError, toHostError } from './error.js';
 import {
+  isPlainObject,
   prepareRecordFrom,
   toConfirmationRecord,
   type AnchorRecord,
@@ -69,6 +74,21 @@ import {
   type ValidationRecord,
 } from './operations.js';
 import type { ProviderHost } from './provider.js';
+
+/**
+ * 投影（JCS）、确认摘要与模型侧动作文本各自的 UTF-8 上限：等于上限接受，多 1 字节拒绝。
+ * 超限在创建或取代确认、写操作账与入待办之前判定，不签发确认引用。
+ */
+const MAX_PROJECTION_BYTES = 65_536;
+const MAX_SUMMARY_BYTES = 65_536;
+const MAX_ACTION_TEXT_BYTES = 65_536;
+
+/** 模型侧动作文本的固定 ASCII 前缀；文本 = 前缀 + 一个 LF + 五键对象的规范 JSON。 */
+export const AGENT_ACTION_TEXT_PREFIX = 'IUI_AGENT_ACTION/1';
+
+/** 带版本摘要：`jcs-v1:` 加 43 个 Base64URL 字符，恰编码 32 字节。 */
+const VERSIONED_DIGEST_PREFIX = 'jcs-v1:';
+const VERSIONED_DIGEST_PATTERN = /^jcs-v1:([A-Za-z0-9_-]{43})$/;
 
 /** 浏览器读取卡片的信封：公开快照、不可变初值、宿主能力与当前规则版本。 */
 export interface SurfaceEnvelope {
@@ -145,6 +165,98 @@ export function deliveryMessageId(operationId: string): string {
   const hex = createHash('sha256').update(`iui-delivery:${operationId}`).digest('hex');
   const variant = ((parseInt(hex[16] ?? '8', 16) & 0x3) | 0x8).toString(16);
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * 带版本 Agent 摘要的唯一判据：`jcs-v1:` 加 43 个 Base64URL 字符，严格解码恰为 32 字节，
+ * 且解码后重编码与原文逐字相同（非法尾部比特因此不合格）。
+ * 受理写入、outbox 领取、恢复与对账的门控都只用这一个函数。
+ */
+export function isVersionedAgentDigest(text: string): boolean {
+  const match = VERSIONED_DIGEST_PATTERN.exec(text);
+  if (match === null) return false;
+  const body = match[1] ?? '';
+  const decoded = Buffer.from(body, 'base64url');
+  return decoded.length === 32 && decoded.toString('base64url') === body;
+}
+
+/** 旧算法的摘要材料：不加 phase、可选项缺省省略、警告排序；只用于旧行重放与既有非 agent 动作。 */
+function legacyDigest(command: ActionCommand): string {
+  return digestOf({
+    operationId: command.operationId,
+    actionId: command.actionId,
+    baseRevision: command.baseRevision,
+    input: command.input,
+    ...(command.confirmationRef === undefined ? {} : { confirmationRef: command.confirmationRef }),
+    ...(command.acknowledgedWarningIds === undefined
+      ? {}
+      : { acknowledgedWarningIds: [...command.acknowledgedWarningIds].sort() }),
+  });
+}
+
+/**
+ * 新版摘要：材料只从校验过的请求装配固定键集合（`phase:"execute"`、动作、版本、操作号、输入，
+ * 有值才含确认引用与警告确认），警告保持请求顺序，不含 surfaceId 与任何未声明字段；
+ * `requestDigest` 的十六进制转回 32 字节再做无填充 Base64URL。
+ */
+function versionedDigest(command: ActionCommand): string {
+  const material: DispatchIntent = {
+    phase: 'execute',
+    actionId: command.actionId,
+    baseRevision: command.baseRevision,
+    operationId: command.operationId,
+    input: command.input,
+  };
+  if (command.confirmationRef !== undefined) material.confirmationRef = command.confirmationRef;
+  if (command.acknowledgedWarningIds !== undefined) material.acknowledgedWarningIds = [...command.acknowledgedWarningIds];
+  return `${VERSIONED_DIGEST_PREFIX}${Buffer.from(requestDigest(material), 'hex').toString('base64url')}`;
+}
+
+/** 规范化失败只捕获 P1a 的 typed error 并映射 INVALID_FIELD（不泄露原值）；其他错误原样抛出，不做 blanket catch。 */
+function canonicalResult<T>(compute: () => T): T {
+  try {
+    return compute();
+  } catch (cause) {
+    if (cause instanceof CanonicalizationError) throw hostError('INVALID_FIELD', '请求不是可规范化的 JSON');
+    throw cause;
+  }
+}
+
+/** 参数快照里的字段投影；存量记录缺少或损坏时按 INVALID_FIELD 拒绝，不用当前草稿补齐。 */
+function fieldsOf(params: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const fields = params.fields;
+  if (!isPlainObject(fields)) throw hostError('INVALID_FIELD', '存量参数快照缺少字段投影', { path: '/params/fields' });
+  return fields;
+}
+
+/**
+ * 模型侧动作文本的材料：严格五键——定位原卡的标识、基线与投影。
+ * 与摘要材料是不同类型、不同函数：没有 input、确认凭据、警告或任何可执行指令。
+ */
+interface AgentActionText {
+  actionId: string;
+  baseRevision: number;
+  operationId: string;
+  projection: Record<string, unknown>;
+  surfaceId: string;
+}
+
+/** 模型侧动作文本：固定前缀、一个 LF 与五键对象的规范 JSON，无额外说明。 */
+function agentActionText(input: AgentActionText): string {
+  return `${AGENT_ACTION_TEXT_PREFIX}\n${canonicalize(input)}`;
+}
+
+/** agent 动作一律按 prepare=required 处理：描述符声明 none 不免除预览确认，新 agent 操作必须明确确认且一次消费。 */
+function effectiveDescriptor(descriptor: ActionDescriptor): ActionDescriptor {
+  return descriptor.kind === 'agent' && descriptor.prepare !== 'required' ? { ...descriptor, prepare: 'required' } : descriptor;
+}
+
+/** 投影逐项的展示行：完整 JSON Pointer、JSON 类型与值；对象与数组完整展开为 JSON 文本。 */
+function fieldLines(fields: Record<string, unknown>): string[] {
+  return Object.entries(fields).map(([pointer, value]) => {
+    const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+    return `${pointer}（${type}）= ${JSON.stringify(value)}`;
+  });
 }
 
 /** 操作记录的公开回执；回执正文只含宿主认可的脱敏字段。 */
@@ -527,6 +639,20 @@ export class SurfaceService {
     if (!prepared.ok) throw new HostError(prepared.error);
     const prepareId = newPrepareId();
     const warnings = (snapshot.validation?.issues ?? []).filter((issue) => issue.severity === 'warning');
+    // 字节与路径项上限在创建或取代确认之前判定：超限不签发确认引用，此前有效确认不被取代
+    const fields = fieldsOf(prepared.value.params);
+    const fieldLimit = this.context.limits?.fields ?? DEFAULT_LIMITS.fields;
+    if (Object.keys(fields).length > fieldLimit) {
+      throw hostError('LIMIT_EXCEEDED', `投影路径项超过上限 ${fieldLimit}`, { data: { limit: 'fields' } });
+    }
+    const projectionBytes = canonicalResult(() => Buffer.byteLength(canonicalize(fields), 'utf8'));
+    if (projectionBytes > MAX_PROJECTION_BYTES) {
+      throw hostError('LIMIT_EXCEEDED', `投影超过 ${MAX_PROJECTION_BYTES} 字节`, { data: { limit: 'projectionBytes' } });
+    }
+    const summary = this.confirmSummary(binding, fields, warnings);
+    if (Buffer.byteLength(summary, 'utf8') > MAX_SUMMARY_BYTES) {
+      throw hostError('LIMIT_EXCEEDED', `确认摘要超过 ${MAX_SUMMARY_BYTES} 字节`, { data: { limit: 'summaryBytes' } });
+    }
     await this.store.transaction(async (tx) => {
       // 重复准备使本动作旧的确认引用失效
       tx.supersedePrepares(scope, surfaceId, request.actionId, prepareId);
@@ -543,7 +669,7 @@ export class SurfaceService {
     return {
       actionId: request.actionId,
       revision: prepared.value.revision,
-      summary: this.confirmSummary(snapshot, binding),
+      summary,
       issues: [],
       warnings,
       confirmationRef: prepared.value.confirmationRef,
@@ -551,42 +677,43 @@ export class SurfaceService {
     };
   }
 
-  /** 确认文案：显示将发送或执行的内容，只含已授权字段的投影。 */
-  private confirmSummary(snapshot: SurfaceSnapshot, binding: ActionBinding): string {
-    const projection = agentProjection(snapshot, binding);
-    const fields = projection.ok
-      ? Object.entries(projection.value).map(
-          ([pointer, value]) => `${pointer.slice(pointer.lastIndexOf('/') + 1)} = ${JSON.stringify(value)}`,
-        )
-      : [];
+  /**
+   * 确认文案：agent 动作逐项显示将发回同一 Agent 的字段投影（与准备记录冻结的字段同源），
+   * 另列动作与警告，空投影明确显示“无字段”；业务动作只显示将执行的操作。
+   */
+  private confirmSummary(binding: ActionBinding, fields: Record<string, unknown>, warnings: readonly Issue[]): string {
     const action = binding.kind === 'agent' ? '继续对话并发送' : `执行 ${binding.providerId} · ${binding.operation}`;
-    return fields.length > 0 ? `${action}：${fields.join('；')}` : action;
+    if (binding.kind !== 'agent') return action;
+    const lines = fieldLines(fields);
+    const acknowledged = warnings.map((warning) => warning.message).join('；');
+    return [
+      '以下字段将发回同一 Agent 并进入会话记录：',
+      ...(lines.length > 0 ? lines : ['无字段']),
+      `动作：${action}`,
+      ...(acknowledged.length > 0 ? [`警告：${acknowledged}`] : []),
+    ].join('\n');
   }
 
   /**
-   * 受理一次操作：先按操作号查去重记录，再过门禁；通过后在事务里消费确认、写操作账并登记执行任务。
+   * 受理一次操作：先按操作号查去重记录，命中时只由已存摘要前缀选算法比对并回放；
+   * 未命中才装配摘要并过当前动作、绑定、版本与确认门禁，通过后在事务里消费确认、写操作账并登记执行任务。
    * 同一操作号重试返回同一操作，带了不同内容则冲突。外部调用在事务之外按操作号执行。
    */
   async accept(sessionId: string, surfaceId: string, command: ActionCommand): Promise<Receipt> {
     const scope = scopeOf(sessionId);
     const record = await this.visibleRecord(scope, surfaceId);
-    const digest = digestOf({
-      operationId: command.operationId,
-      actionId: command.actionId,
-      baseRevision: command.baseRevision,
-      input: command.input,
-      ...(command.confirmationRef === undefined ? {} : { confirmationRef: command.confirmationRef }),
-      ...(command.acknowledgedWarningIds === undefined
-        ? {}
-        : { acknowledgedWarningIds: [...command.acknowledgedWarningIds].sort() }),
-    });
+    // 查重先于一切当前动作、绑定、版本与确认检查：旧回执照常回放，不另做一次执行授权
     const existing = await this.store.getOperation(scope, surfaceId, command.operationId);
-    if (existing !== null) return this.sameOperation(existing, digest);
+    if (existing !== null) return this.sameOperation(existing, command);
 
     const snapshot = await this.snapshotOf(record);
     const descriptor = this.descriptorOf(snapshot, command.actionId);
+    // 新 agent 操作写带版本摘要，既有 tool/local 沿用旧摘要契约；不可规范化的请求在任何写入之前拒绝
+    const digest = this.requestDigestOf(command, descriptor.kind === 'agent');
     const binding = this.bindingOf(descriptor);
     if (binding === null) throw this.actionUnavailable(command.actionId);
+    // 请求版本、当前版本与准备版本三者一致；不以待当前版本覆盖请求版本
+    if (command.baseRevision !== snapshot.revision) throw this.revisionConflict(record);
     const intent = unwrap(
       buildDispatchIntent('execute', snapshot, command.actionId, command.input, {
         operationId: command.operationId,
@@ -608,6 +735,8 @@ export class SurfaceService {
       now: this.now(),
     });
     if (!approval.ok) throw new HostError(approval.error);
+    const delivery =
+      descriptor.kind === 'agent' ? this.deliveryFor(snapshot, approval.value.params, command) : null;
 
     const now = this.now();
     const operation: OperationRecord = {
@@ -623,7 +752,7 @@ export class SurfaceService {
       paramsDigest: prepared.paramsDigest,
       requiredWarningIds: [...approval.value.requiredWarningIds],
       acknowledgedWarningIds: [...(intent.acknowledgedWarningIds ?? [])],
-      delivery: this.deliveryFor(descriptor, snapshot, command.operationId),
+      delivery,
       prepareId: prepared.prepareId,
       status: 'pending',
       statusVersion: 1,
@@ -664,7 +793,7 @@ export class SurfaceService {
       }
       return null;
     });
-    if (raced !== null) return this.sameOperation(raced, digest);
+    if (raced !== null) return this.sameOperation(raced, command);
     this.emit(scope.sessionId, {
       type: 'ui_operation',
       surfaceId,
@@ -675,8 +804,14 @@ export class SurfaceService {
     return receiptOf(operation);
   }
 
-  private sameOperation(existing: OperationRecord, digest: string): Receipt {
-    if (existing.requestDigest !== digest) {
+  /** 请求摘要：versioned 为真按新版规则，否则按旧算法；规范化失败只捕获 typed error 并映射 INVALID_FIELD。 */
+  private requestDigestOf(command: ActionCommand, versioned: boolean): string {
+    return canonicalResult(() => (versioned ? versionedDigest(command) : legacyDigest(command)));
+  }
+
+  /** 同键匹配只回放原回执：算法由已存摘要前缀唯一选定，`jcs-v1:` 不回退旧算法，旧行不用新算法重算。 */
+  private sameOperation(existing: OperationRecord, command: ActionCommand): Receipt {
+    if (existing.requestDigest !== this.requestDigestOf(command, isVersionedAgentDigest(existing.requestDigest))) {
       throw hostError('DUPLICATE_CONFLICT', '同一操作号带了不同的内容', { detail: 'operation_mismatch' });
     }
     return receiptOf(existing);
@@ -798,7 +933,10 @@ export class SurfaceService {
     return updated;
   }
 
-  /** 当前公开快照：落库的视图与数据，加上仍然有效的预检和已知回执。 */
+  /**
+   * 当前公开快照：落库的视图与数据，加上仍然有效的预检和已知回执；
+   * agent 动作一律按 prepare=required 给出，准备、受理与浏览器看到同一份有效描述符。
+   */
   async snapshotOf(record: SurfaceRecord): Promise<SurfaceSnapshot> {
     const validation = await this.freshValidation(record);
     const operations = await this.store.listOperations(record.scope, record.surfaceId);
@@ -807,6 +945,7 @@ export class SurfaceService {
       revision: record.revision,
       status: record.status,
       protected: [...record.protectedPaths],
+      actions: record.snapshot.actions.map(effectiveDescriptor),
     };
     // 升级前落库的模板卡没有来源标记：按模板引用在读取结果里补上，下次写入随快照落库；这里不做迁移
     if (record.templateRef !== null && snapshot.origin?.actionSource === undefined) {
@@ -899,7 +1038,16 @@ export class SurfaceService {
       const found = await this.store.transaction((tx) =>
         Promise.resolve(tx.getPrepareByConfirmation(scope, surfaceId, ref)),
       );
-      if (found === null || found.actionId !== command.actionId || found.consumed || found.superseded) throw stale();
+      // 确认是对准备时的版本签发的：卡片版本已前进就不能再用，也不拿当前草稿补齐
+      if (
+        found === null ||
+        found.actionId !== command.actionId ||
+        found.consumed ||
+        found.superseded ||
+        found.revision !== record.revision
+      ) {
+        throw stale();
+      }
       return found;
     }
     const latest = await this.store.transaction((tx) =>
@@ -909,23 +1057,31 @@ export class SurfaceService {
     return latest;
   }
 
-  /** 受理时冻结 agent 投递的消息：只含已授权字段的投影，消息 ID 由操作号确定。 */
+  /**
+   * 受理时冻结 agent 投递的消息：模型侧动作文本只用执行门禁通过的冻结字段投影（不重读草稿），
+   * 消息 ID 由操作号确定；整段文本（含前缀与 LF）超过字节上限在写操作账与入待办之前拒绝，不截断。
+   */
   private deliveryFor(
-    descriptor: ActionDescriptor,
     snapshot: SurfaceSnapshot,
-    operationId: string,
-  ): Record<string, unknown> | null {
-    if (descriptor.kind !== 'agent') return null;
-    const binding = this.bindingOf(descriptor);
-    if (binding === null) return null;
-    const projection = agentProjection(snapshot, binding);
-    const fields = projection.ok ? Object.entries(projection.value) : [];
-    const text = [
-      `来自卡片「${snapshot.title}」的继续请求：`,
-      ...fields.map(([pointer, value]) => `- ${pointer.slice(pointer.lastIndexOf('/') + 1)}：${JSON.stringify(value)}`),
-    ].join('\n');
+    params: Readonly<Record<string, unknown>>,
+    command: Pick<ActionCommand, 'operationId' | 'actionId'>,
+  ): Record<string, unknown> {
+    const text = canonicalResult(() =>
+      agentActionText({
+        actionId: command.actionId,
+        baseRevision: snapshot.revision,
+        operationId: command.operationId,
+        projection: fieldsOf(params),
+        surfaceId: snapshot.surfaceId,
+      }),
+    );
+    if (Buffer.byteLength(text, 'utf8') > MAX_ACTION_TEXT_BYTES) {
+      throw hostError('LIMIT_EXCEEDED', `动作文本超过 ${MAX_ACTION_TEXT_BYTES} 字节`, {
+        data: { limit: 'actionTextBytes' },
+      });
+    }
     const message: DeliveryMessage = {
-      id: deliveryMessageId(operationId),
+      id: deliveryMessageId(command.operationId),
       role: 'user',
       source: { kind: 'user' },
       content: [{ type: 'text', text }],

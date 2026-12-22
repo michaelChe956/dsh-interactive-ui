@@ -410,7 +410,11 @@ function hasCountdown(records: Readonly<Record<string, ActionRecord>>): boolean 
   );
 }
 
-/** 固定动作出口 UI：确认面板和回执只展示安全字段，不展示宿主回执的任意内容。 */
+/**
+ * 固定动作出口 UI：确认面板和回执只展示安全字段，不展示宿主回执的任意内容。
+ * 确认摘要全文放在具名、可键盘聚焦的滚动区里（宿主上限 65,536 UTF-8 字节），不截断、不折叠；
+ * 确认与取消留在滚动区之外，始终可达。
+ */
 export function ActionOutletView({ records, hub, controller }: { records: Readonly<Record<string, ActionRecord>>; hub: ActionHub; controller: SurfaceController }): ReactElement | null {
   const [, setTick] = useState(0);
   const countdown = useMemo(() => hasCountdown(records), [records]);
@@ -448,7 +452,14 @@ export function ActionOutletView({ records, hub, controller }: { records: Readon
                   <span className="iui-action-outlet__countdown" role="timer" data-expired={expired ? 'true' : 'false'}>{remaining}</span>
                 )}
               </div>
-              <p className="iui-action-outlet__summary">{confirmation.summary}</p>
+              <p
+                className="iui-action-outlet__summary"
+                role="region"
+                aria-label={`${label}：确认摘要`}
+                tabIndex={0}
+              >
+                {confirmation.summary}
+              </p>
               <IssueList title="问题" issues={confirmation.issues} />
               {confirmation.warnings.length === 0 ? null : (
                 <div className="iui-action-outlet__warnings">

@@ -6,7 +6,7 @@
 export type { IUIError, IUIErrorCode, Result } from './errors.js';
 export { IUI_ERRORS, fromStudioError, toStudioError } from './errors.js';
 
-export { canonicalize, parseStrictJSON } from './canonical.js';
+export { CanonicalizationError, canonicalize, parseStrictJSON } from './canonical.js';
 
 export { sha256Hex } from './sha256.js';
 

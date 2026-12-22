@@ -5,12 +5,14 @@
  * 挂上同源 HTTP 宿主（卡片读写、动作受理与同源事件流）。存储打不开时三个工具都不登记：
  * 模型看不到工具，就不会产生无法落盘的卡片。
  */
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
 import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent';
 import type { ProfileContext } from '@deepseek-ai/dsh-app-boot';
+import type { SkillRegistration, SkillRegistry } from '@deepseek-ai/dsh-skill';
 import type { DeliveryTarget } from './host/service.js';
 import { mountWeb, type WebHost } from './host/web.js';
 import { openHostStore } from './host/sqlite.js';
@@ -41,6 +43,12 @@ export interface PluginConfig {
 const OUTBOX_INTERVAL_MS = 15_000;
 const CLEANUP_INTERVAL_MS = 10 * 60_000;
 
+/** 随包发行的通用 UI Skill：以入口文件为基准定位，装进 profile 后仍读到包内同一份文件。 */
+const UI_SKILL_URL = new URL('../skills/dsh-interactive-ui/SKILL.md', import.meta.url);
+
+/** 宿主没有 Skill 服务时的能力缺失说明：插件与三个 UI 工具照常工作。 */
+const NO_SKILL_SERVICE = '[interactive-ui] 宿主没有 Skill 服务，通用 UI Skill 未登记；三个 UI 工具不受影响';
+
 /** 把一个活着的 Agent 适配成卡片所属会话的投递目标；消息按受理时冻结的原样投递，标识不变。 */
 export function deliveryTargetOf(agent: Agent | undefined): DeliveryTarget | undefined {
   if (agent === undefined) return undefined;
@@ -67,6 +75,62 @@ export function scheduleMaintenance(host: WebHost): () => void {
   return () => {
     for (const timer of timers) clearInterval(timer);
   };
+}
+
+/**
+ * 解析 SKILL.md：frontmatter 给出 name 与 description，其余正文是给模型看的指令。
+ * 与宿主文件系统 provider 一致：正文是去掉 frontmatter 之后的 trim 结果。
+ */
+function parseSkillDocument(raw: string): { name: string; description: string; content: string } {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(raw);
+  if (match === null) throw new Error('SKILL.md 缺少 frontmatter');
+  const frontmatter = match[1] ?? '';
+  const name = frontmatterField(frontmatter, 'name');
+  const description = frontmatterField(frontmatter, 'description');
+  if (name === undefined || description === undefined) {
+    throw new Error('SKILL.md 的 frontmatter 缺少 name 或 description');
+  }
+  const content = raw.slice(match[0].length).trim();
+  if (content.length === 0) throw new Error('SKILL.md 正文为空');
+  return { name, description, content };
+}
+
+/** 取 frontmatter 里的一个字段；续行（YAML 折叠写法）拼回同一字段。 */
+function frontmatterField(frontmatter: string, key: string): string | undefined {
+  const lines = frontmatter.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const matched = new RegExp(`^${key}:[ \t]*(.*)$`).exec(lines[index] ?? '');
+    if (matched === null) continue;
+    const parts = [(matched[1] ?? '').trim()];
+    while (index + 1 < lines.length && /^[ \t]+\S/.test(lines[index + 1] ?? '')) {
+      index += 1;
+      parts.push((lines[index] ?? '').trim());
+    }
+    const value = parts.filter((part) => part.length > 0).join(' ').trim();
+    return value.length > 0 ? value : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * 把随包发行的通用 UI Skill 登记进宿主的 Skill 服务。
+ * 宿主没有这个可选服务、或登记失败时都只影响这一项能力：插件与三个 UI 工具照常工作。
+ */
+async function mountUiSkill(ctx: Context): Promise<(() => void) | undefined> {
+  try {
+    const skills = ctx.get('skills') as SkillRegistry | undefined;
+    if (skills === undefined) {
+      console.warn(NO_SKILL_SERVICE);
+      return undefined;
+    }
+    const file = fileURLToPath(UI_SKILL_URL);
+    const { name, description, content } = parseSkillDocument(await readFile(file, 'utf8'));
+    const registration: SkillRegistration = { name, description, content, source: 'runtime', path: file };
+    return skills.register(registration);
+  } catch (cause) {
+    console.error('[interactive-ui] 通用 UI Skill 登记失败，三个 UI 工具不受影响', cause);
+    return undefined;
+  }
 }
 
 export function apply(ctx: Context, config: PluginConfig = {}): void {
@@ -117,6 +181,15 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
     const host = created;
     const stopMaintenance = scheduleMaintenance(host);
     const unregister = registerTools(ctx, host.sink);
+    let unregisterSkill: (() => void) | undefined;
+    // 拆卸句柄在挂载可选能力之前就备好：插件在挂载途中被释放时，工具与存储照样收干净
+    teardown = async () => {
+      stopMaintenance();
+      unregisterSkill?.();
+      unregister();
+      unmount();
+      await store.close();
+    };
     // 一行 JSON 作为「已激活」的证据：只有工具数与存储路径，没有任何凭据
     console.info(
       JSON.stringify({ plugin: 'interactive-ui', event: 'native_started', tools: SURFACE_TOOLS.length, store: file }),
@@ -127,11 +200,14 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
       .catch(() => undefined)
       .then(() => host.lifecycle.runOutbox())
       .catch(() => undefined);
-    teardown = async () => {
-      stopMaintenance();
-      unregister();
-      unmount();
-      await store.close();
-    };
+    // 通用 UI Skill 是可选能力：独立挂载，不阻塞工具登记与启动恢复；服务缺席时只记一条能力缺失
+    void mountUiSkill(ctx).then((disposer) => {
+      if (disposed) {
+        // 插件在挂载途中被释放：撤销刚登记的 Skill
+        disposer?.();
+        return;
+      }
+      unregisterSkill = disposer;
+    });
   }
 }

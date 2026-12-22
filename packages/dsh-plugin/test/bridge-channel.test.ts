@@ -207,6 +207,46 @@ describe('openStudioChannel 握手', () => {
     }
   });
 
+  it('openStudioChannel 对含转义孤立代理项或非法 UTF-8 的初始化帧报错 MALFORMED_FRAME', async () => {
+    // 转义解出的孤立代理项不是合法 Unicode：不能带着它完成握手
+    const badLines = [
+      '{"version":"iui/1.0","generation":"gen_\\ud83d"}\n',
+      '{"version":"iui/1.0","generation":"gen_\\ude00"}\n',
+      '{"version":"iui/1.0","generation":"gen_a","note":"\\ud83d\\ude00\\ud83d"}\n',
+    ];
+    for (const line of badLines) {
+      const p = pipes();
+      const opening = settle(openStudioChannel(bootstrap(p)));
+      p.toPlugin.write(line);
+      expect(await opening, line).toMatchObject({ ok: false, error: { code: 'MALFORMED_FRAME' } });
+      await expectReleased(p);
+    }
+
+    // 原始字节不是合法 UTF-8（CESU-8 编码的孤立代理项）：在逐行读入器的字节入口拒收，不会被替换成 U+FFFD 后放行
+    const invalid = pipes();
+    const invalidOpening = settle(openStudioChannel(bootstrap(invalid)));
+    invalid.toPlugin.write(
+      Buffer.concat([
+        Buffer.from('{"version":"iui/1.0","generation":"gen_', 'utf8'),
+        Buffer.from([0xed, 0xa0, 0xbd]),
+        Buffer.from('"}\n', 'utf8'),
+      ]),
+    );
+    expect(await invalidOpening).toMatchObject({ ok: false, error: { code: 'MALFORMED_FRAME' } });
+    await expectReleased(invalid);
+
+    // 合法的转义代理对照常通过：解出的码点就是代次的一部分
+    const paired = pipes();
+    const pairedOpening = openStudioChannel(bootstrap(paired));
+    paired.toPlugin.write('{"version":"iui/1.0","generation":"gen_\\ud83d\\ude00"}\n');
+    const channel = await pairedOpening;
+    channels.push(channel);
+    const pending = settle(channel.send(request({ generation: 'gen_😀' })));
+    await paired.host.next();
+    paired.toPlugin.write(ackLine({ requestId: 'req_1', generation: 'gen_😀', surfaceId: 'sur_1', revision: 1 }));
+    expect(await pending).toMatchObject({ ok: true, value: { surfaceId: 'sur_1' } });
+  });
+
   it('openStudioChannel 在 initTimeoutMs 内没有首帧时拒绝 TIMEOUT', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const p = pipes();
@@ -380,6 +420,35 @@ describe('StudioChannel.send', () => {
     expect(p.host.seen).toBe(1);
   });
 
+  it('含转义孤立代理项的回执帧被拒绝 MALFORMED_FRAME，合法的转义代理对照常接受', async () => {
+    const p = pipes();
+    const channel = open(p);
+    const head = '{"version":"iui/1.0","generation":"' + GENERATION + '","requestId":"';
+    const loneBodies = [
+      '"status":"ok","surfaceId":"sur_1","revision":1,"code":"","message":"\\ud83d"',
+      '"status":"rejected","surfaceId":"","revision":0,"code":"INVALID\\ude00FIELD"',
+      '"status":"ok","surfaceId":"sur\\ud83d","revision":1,"code":""',
+      '"status":"ok","surfaceId":"sur_1","revision":1,"code":"","message":"\\ud83d\\ude00\\ude00"',
+    ];
+    for (const [index, body] of loneBodies.entries()) {
+      const requestId = `req_lone_${index}`;
+      const pending = settle(channel.send(request({ requestId })));
+      await p.host.next();
+      p.toPlugin.write(`${head}${requestId}",${body}}\n`);
+      expect(await pending, body).toMatchObject({ ok: false, error: { code: 'MALFORMED_FRAME' } });
+    }
+    // 被拒的帧没有完成任何请求，通道上也没有补发
+    await flush();
+    expect(p.host.seen).toBe(loneBodies.length);
+
+    // 合法的转义代理对照常接受：解出的码点原样进入拒绝说明
+    const paired = settle(channel.send(request({ requestId: 'req_pair' })));
+    await p.host.next();
+    p.toPlugin.write(`${head}req_pair","status":"rejected","surfaceId":"","revision":0,"code":"INVALID_FIELD","message":"\\ud83d\\ude00"}\n`);
+    expect(await paired).toEqual({ ok: true, value: expect.objectContaining({ status: 'rejected', message: '😀' }) });
+    expect(p.host.seen).toBe(loneBodies.length + 1);
+  });
+
   it('并发请求按 requestId 各自匹配，乱序与未知编号的回执不串单', async () => {
     const p = pipes();
     const channel = open(p);
@@ -489,6 +558,31 @@ describe('StudioChannel.send', () => {
     await p.host.next();
     p.toPlugin.write(ackLine({ requestId: 'req_d', surfaceId: 'sur_d', revision: 1 }));
     expect(await after).toMatchObject({ ok: true, value: { surfaceId: 'sur_d' } });
+  });
+
+  it('不是合法 UTF-8 的入站帧在字节入口被拒绝 MALFORMED_FRAME，之后通道继续可用', async () => {
+    const p = pipes();
+    const channel = open(p);
+    const pending = settle(channel.send(request()));
+    await p.host.next();
+    // CESU-8 编码的孤立代理项：按字节看不是合法 UTF-8，读入器不得把它替换成 U+FFFD 再当合法回执
+    p.toPlugin.write(
+      Buffer.concat([
+        Buffer.from(`{"version":"iui/1.0","generation":"${GENERATION}","requestId":"req_1","status":"ok","surfaceId":"sur_`, 'utf8'),
+        Buffer.from([0xed, 0xa0, 0xbd]),
+        Buffer.from('","revision":1,"code":""}\n', 'utf8'),
+      ]),
+    );
+    expect(await pending).toMatchObject({ ok: false, error: { code: 'MALFORMED_FRAME' } });
+    await flush();
+    expect(p.host.seen).toBe(1);
+
+    // 坏字节之后的完整帧照常处理
+    const after = settle(channel.send(request({ requestId: 'req_2' })));
+    await p.host.next();
+    p.toPlugin.write(ackLine({ requestId: 'req_2', surfaceId: 'sur_2', revision: 1 }));
+    expect(await after).toMatchObject({ ok: true, value: { surfaceId: 'sur_2' } });
+    expect(p.host.seen).toBe(2);
   });
 
   it('本地拒收的请求帧不写出', async () => {

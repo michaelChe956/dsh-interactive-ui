@@ -1699,7 +1699,12 @@
   color: var(--red);
 }
 
+/* 确认摘要：具名、可键盘聚焦的滚动区，宿主给的全文（≤ 65,536 UTF-8 字节）逐字保留并按宿主的换行显示。
+   短内容沿用原布局；超过可视区时以无装饰边框的滚动区呈现，不用固定高度、line-clamp、ellipsis 或 overflow:hidden。 */
 .iui-action-outlet__summary {
+  max-height: 50vh;
+  overflow: auto;
+  white-space: pre-wrap;
   color: var(--ink);
   font-size: 12.5px;
   font-weight: 600;
