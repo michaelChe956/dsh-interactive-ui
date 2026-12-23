@@ -1,10 +1,11 @@
 import { readFile, realpath } from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { createRequire, findPackageJSON } from 'node:module';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 const LOCK = { node: '24.17.0', dsh: '0.2.2-rc.3', piAi: '1.10.0', openai: '7.59.0' };
+const CASE_DEADLINE_MS = 4000;
 const PROVIDER = 'fixture';
 const MODEL_ID = 'ui-present-fixture';
 const API = 'openai-completions';
@@ -36,30 +37,31 @@ async function checkedPath(root, path) {
   return actual;
 }
 
-async function checkVersion(root, directory, name, version) {
-  const path = await checkedPath(root, join(directory, 'package.json'));
+async function checkVersion(root, manifestPath, name, version) {
+  const path = await checkedPath(root, manifestPath);
   const manifest = JSON.parse(await readFile(path, 'utf8'));
   check(manifest.name === name && manifest.version === version, 'RUNTIME_VERSION');
+  return dirname(path);
 }
 
 async function loadRuntime(root) {
   check(process.versions.node === LOCK.node, 'NODE_VERSION');
   const runtimeRoot = await realpath(root);
-  const modules = join(runtimeRoot, 'node_modules');
   const adapterName = '@deepseek-ai/dsh-llm-pi-ai';
   const llmName = '@deepseek-ai/dsh-llm';
   const piAiName = '@earendil-works/pi-ai';
   const fromRoot = createRequire(join(runtimeRoot, 'package.json'));
   const adapter = await checkedPath(runtimeRoot, fromRoot.resolve(adapterName));
   const llm = await checkedPath(runtimeRoot, createRequire(adapter).resolve(llmName));
-  const piAiDir = join(modules, piAiName);
+  await checkVersion(runtimeRoot, join(dirname(dirname(adapter)), 'package.json'), adapterName, LOCK.dsh);
+  await checkVersion(runtimeRoot, join(dirname(dirname(llm)), 'package.json'), llmName, LOCK.dsh);
+  // 从适配器实际使用的导入位置查找包，不能用运行时根的同名包替代嵌套副本。
+  const piAiManifest = findPackageJSON(`${piAiName}/providers/all`, pathToFileURL(adapter));
+  const piAiDir = await checkVersion(runtimeRoot, piAiManifest, piAiName, LOCK.piAi);
   const protocol = await checkedPath(runtimeRoot, join(piAiDir, 'dist/api/openai-completions.js'));
   // OpenAI SDK 不公开 package.json，从真实协议模块的位置解析其入口。
   const sdk = await checkedPath(runtimeRoot, createRequire(protocol).resolve('openai'));
-  await checkVersion(runtimeRoot, dirname(dirname(adapter)), adapterName, LOCK.dsh);
-  await checkVersion(runtimeRoot, dirname(dirname(llm)), llmName, LOCK.dsh);
-  await checkVersion(runtimeRoot, piAiDir, piAiName, LOCK.piAi);
-  await checkVersion(runtimeRoot, dirname(sdk), 'openai', LOCK.openai);
+  await checkVersion(runtimeRoot, join(dirname(sdk), 'package.json'), 'openai', LOCK.openai);
 
   const { PiAiAdapter } = await import(pathToFileURL(adapter));
   const { BlockAssembler, AssistantStreamAccumulator, LlmError, resolveRetryPolicy } = await import(pathToFileURL(llm));
@@ -256,7 +258,7 @@ function makeAdapter(runtime, caseSpec, trace) {
   });
 }
 
-function checkDeltas(caseSpec, provider, dsh) {
+function checkDeltas(caseSpec, provider, dsh, completed) {
   check(provider.size === caseSpec.tools.length && dsh.size === provider.size, 'DELTA_COUNT');
   const dshById = new Map(Array.from(dsh.values(), ({ id, args }) => [id, args]));
   const expected = new Map();
@@ -266,6 +268,9 @@ function checkDeltas(caseSpec, provider, dsh) {
   for (const [index, wire] of provider) {
     const planned = expected.get(index);
     check(planned?.id === wire.id && planned.args === wire.args && dshById.get(wire.id) === wire.args, 'DELTA_CONTENT');
+  }
+  for (const [index, block] of completed) {
+    check(dsh.get(index)?.id === block.id, 'BLOCK_END_INDEX');
   }
 }
 
@@ -277,14 +282,13 @@ function errorHasCanary(error) {
   return false;
 }
 
-async function runCase(runtime, caseSpec) {
-  const abort = new AbortController();
+async function runCase(runtime, caseSpec, abort) {
   const trace = { requests: 0, accepted: 0, released: false, provider: new Map() };
   const adapter = makeAdapter(runtime, caseSpec, trace);
   const assembler = new runtime.BlockAssembler();
   const accumulator = new runtime.AssistantStreamAccumulator();
   const dsh = new Map();
-  const completed = [];
+  const completed = new Map();
   let time = 0;
   let finish;
   let thrown;
@@ -303,7 +307,8 @@ async function runCase(runtime, caseSpec) {
         appendDelta(dsh, chunk.index, chunk.id, chunk.argumentsDelta);
         if (caseSpec.stall === 'cancel' && dsh.size === 1 && !abort.signal.aborted) abort.abort();
       } else if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
-        completed.push(chunk.block);
+        check(!completed.has(chunk.index), 'BLOCK_END_INDEX');
+        completed.set(chunk.index, chunk.block);
       } else if (chunk.type === 'finish') {
         check(finish === undefined, 'TERMINAL_COUNT');
         finish = chunk.reason;
@@ -319,18 +324,20 @@ async function runCase(runtime, caseSpec) {
 
   check(trace.requests === 1 && trace.accepted === 1, 'TRANSPORT_COUNT');
   if (caseSpec.stall) check(trace.released, 'TRANSPORT_RELEASE');
-  checkDeltas(caseSpec, trace.provider, dsh);
+  checkDeltas(caseSpec, trace.provider, dsh, completed);
   check((finish === undefined) !== (thrown === undefined), 'TERMINAL_COUNT');
-  const outcome = thrown?.code ?? (finish?.kind === 'aborted' ? 'ABORTED' : finish?.failure?.code ?? finish?.kind);
+  if (caseSpec.stall === 'cancel' && finish) check(finish.kind === 'aborted', 'TERMINAL_OUTCOME');
+  const outcome = thrown ? thrown.code : finish.failure?.code ?? finish.kind;
   check(outcome === caseSpec.outcome, 'TERMINAL_OUTCOME');
 
   const summary = { case: caseSpec.id, status: 'pass', outcome, exit: thrown ? 'throw' : 'finish' };
   // 只有工具调用成功终态才视为批次完成；异常前可能已经收到合法块。
   if (outcome === 'tool-calls') {
     const expected = caseSpec.tools.map((tool, i) => ({ ...tool, arguments: caseSpec.args[i] }));
-    const actual = completed.map(({ id, name, arguments: args }) => ({ id, name, arguments: JSON.parse(args) }));
+    const blocks = [...completed.values()];
+    const actual = blocks.map(({ id, name, arguments: args }) => ({ id, name, arguments: JSON.parse(args) }));
     check(isDeepStrictEqual(actual, expected), 'CALL_ARGUMENTS');
-    check(isDeepStrictEqual(assembler.blocks().filter((block) => block.type === 'tool-call'), completed), 'ASSEMBLER_CALLS');
+    check(isDeepStrictEqual(assembler.blocks().filter((block) => block.type === 'tool-call'), blocks), 'ASSEMBLER_CALLS');
   } else {
     if (outcome === 'max-tokens') {
       check(!assembler.blocks().some((block) => block.type === 'tool-call'), 'TRUNCATED_CALL_RETAINED');
@@ -340,6 +347,23 @@ async function runCase(runtime, caseSpec) {
     summary.accumulatorContainsCanary = JSON.stringify(accumulator.snapshot()).includes(CANARY);
   }
   return summary;
+}
+
+async function runCaseWithDeadline(runtime, caseSpec) {
+  const abort = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      // 先报告诊断超时，再取消传输；这不属于适配器的预期 TIMEOUT。
+      reject(new CheckError('CASE_DEADLINE'));
+      abort.abort();
+    }, CASE_DEADLINE_MS);
+  });
+  try {
+    return await Promise.race([runCase(runtime, caseSpec, abort), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function summarize(results) {
@@ -377,7 +401,7 @@ async function main(args) {
   for (const caseSpec of makeCases()) {
     networkAttempted = false;
     try {
-      const result = await runCase(runtime, caseSpec);
+      const result = await runCaseWithDeadline(runtime, caseSpec);
       check(!networkAttempted, 'NETWORK_BLOCKED');
       results.push(result);
     } catch (error) {
