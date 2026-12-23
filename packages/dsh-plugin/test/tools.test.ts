@@ -70,7 +70,7 @@ describe('工具描述', () => {
     if (!result.ok) throw new Error(result.error.message);
     if (result.value.kind !== 'present') throw new Error('示例必须生成建卡意图');
     const { view, data } = result.value;
-    if (!('components' in view)) throw new Error('建卡示例必须使用内联组件');
+    if (view.template !== undefined) throw new Error('建卡示例必须使用内联组件');
 
     const component = (id: string) => view.components.find((item) => item.id === id);
     expect(view.root).toBe('main');
