@@ -17,41 +17,33 @@ description: 用 ui_present、ui_update、ui_close 在会话里创建、更新�
 
 参数：`title`、`summary`、`view`（`{ modes, root, components, actions }`，是 JSON 对象而不是字符串）、`data`（可选的初始数据）。
 
+- 每次调用只提交一个 JSON 对象，不使用代码围栏。`view` 和 `data`（如提供）直接传对象，不要字符串化；最外层对象闭合后不追加任何字符。
 - `components` 里的组件用 `id` 互相引用，`root` 指向根组件；`modes` 取 `inline`、`fullscreen` 或两者。
 - 可写字段组件是 `Choice`、`TextInput`、`NumberInput`、`DateInput` 和 `Form`：简单输入用 `bind` 绑定数据路径，`Form` 用 `fieldMeta` 声明字段；`writable` 说明谁能改这个值（`user`、`ai`、`both`、`none`）。`bind` 绑定的路径要在 `data` 里给出初值。
 - 需要用户把卡片里的输入交回给你时，声明 `kind: "agent"` 的动作，用 `read` 列出要带回的字段路径，只列下一步需要的最少字段。`local` 动作只有宿主白名单内的 id 可执行，由卡片自己处理，不会回到你这里；`tool` 类业务动作不能在模型内联里声明。
 - 需要由你回写的值，建卡时就把对应字段的 `writable` 设为 `ai` 或 `both`，给结果留出位置。
 - 回执里有 `surfaceId` 和 `revision`，之后的 `ui_update`、`ui_close` 都要用。
 
-示例（只演示通用组件的形状，不是任何业务的模板）：
+示例（仅演示通用组件；代码围栏只用于文档展示，不属于工具参数）：
 
 ```json
 {
   "title": "确认处理方式",
-  "summary": "请选择一种处理方式后继续。",
+  "summary": "选择后继续。",
   "view": {
     "modes": ["inline"],
     "root": "main",
     "components": [
       { "id": "main", "type": "Stack", "children": ["intro", "option", "go", "result"] },
       { "id": "intro", "type": "Text", "bind": "/intro" },
-      {
-        "id": "option",
-        "type": "Choice",
-        "label": "处理方式",
-        "bind": "/option",
-        "writable": "user",
-        "options": [
-          { "value": "a", "label": "方式 A" },
-          { "value": "b", "label": "方式 B" }
-        ]
-      },
+      { "id": "option", "type": "Choice", "label": "处理方式", "bind": "/option", "writable": "user",
+        "options": [{ "value": "a", "label": "方式 A" }, { "value": "b", "label": "方式 B" }] },
       { "id": "go", "type": "Button", "label": "继续", "actionId": "proceed" },
       { "id": "result", "type": "TextInput", "label": "处理结果", "bind": "/result", "writable": "ai" }
     ],
     "actions": [{ "id": "proceed", "kind": "agent", "read": ["/option"] }]
   },
-  "data": { "intro": "两种方式都会先给出预计耗时。", "option": "a", "result": "" }
+  "data": { "intro": "两种方式均先给出预计耗时。", "option": "a", "result": "" }
 }
 ```
 
