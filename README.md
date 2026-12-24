@@ -2,6 +2,9 @@
 
 本仓库提供通用交互卡片插件（`ui_present` / `ui_update` / `ui_close`）与随包发行的通用 UI Skill `dsh-interactive-ui`。本指南说明怎样把**通用 UI Skill、业务 Skills、业务 MCP 工具**装到**同一个 Agent**，以及怎样证明模型在本轮确实读取、调用了它们。
 
+- [Harness Studio 标准使用手册](docs/harness-studio-guide.md)：通过 npm 安装 `@iui/dsh-plugin`，装配幼儿园三功能案例。
+- [官方 DSH 原生使用手册](docs/dsh-guide.md)：在 DSH `0.2.2-rc.3` Web profile 中安装 npm 插件并运行幼儿园案例。
+
 | 标记 | 含义 |
 |---|---|
 | **[实测]** | 在锁版 `@deepseek-ai/dsh@0.2.2-rc.3` 的真实 Web profile 里跑通（P0 / P2a / P2b 证据，见 §7） |
@@ -65,7 +68,7 @@ dsh --profile <ui-profile> --dump-config | grep -n -A1 'id: interactive-ui'
 
 - `dsh plugin add` 退出码 0，输出 `+ @iui/dsh-plugin 0.1.0`。其中的 `Packages awaiting approval: @iui/dsh-plugin (tarball) skills` 与 `Run "pnpm approve" …` 只是 pnpm 12 的提示，不需要执行 `pnpm approve`。
 - stderr 没有 `skipping profile bundle` / `incompatible with dsh`；`--dump-config` 里 `interactive-ui` 顶层行恰好 1 个，且位于 `# == @iui/dsh-plugin` 层。
-- 已安装目录 `$DSH_HOME/profiles/<ui-profile>/node_modules/@iui/dsh-plugin/` 下有 `skills/dsh-interactive-ui/SKILL.md`，其 SHA-256 为 `1b5d8d66330651a6607b0dafbde94c674111e900a7ad24e023eb05748988eba8`。
+- 已安装目录 `$DSH_HOME/profiles/<ui-profile>/node_modules/@iui/dsh-plugin/` 下有 `skills/dsh-interactive-ui/SKILL.md`，其 SHA-256 为 `cc8af14ae7400255c6e51638e67985696ba676322d1e848092dbb011b4f0e09b`。
 
 `engines.dsh` 必须是精确字面量 `"0.2.2-rc.3"`（包内已如此声明）。rc.3 的兼容性判定 **[实测]**：
 
@@ -92,10 +95,10 @@ dsh --profile <ui-profile> --dump-config | grep -n -A1 'id: interactive-ui'
 ```sh
 dsh --profile <ui-profile>          # stdout 应有 {"plugin":"interactive-ui","event":"native_started","tools":3,…}；Skill 登记在其后异步完成
 F=$DSH_HOME/profiles/<ui-profile>/node_modules/@iui/dsh-plugin/skills/dsh-interactive-ui/SKILL.md
-sha256sum "$F"                      # 1b5d8d66…（原始字节）
+sha256sum "$F"                      # cc8af14a…（原始字节，5884 字节）
 # 正文 = 去掉 frontmatter 后 trim()，与宿主登记的 content 同规则
 node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8").replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/,"").trim();console.log(require("crypto").createHash("sha256").update(s).digest("hex"), s.length)' "$F"
-# a89fbf490efdfcdf3671477504736fb04e0046b47623ab0ebf2b68ca7c2d2ba4 3171
+# 685eeff9e1c1cc20488b46a9633467f1999557ac770e127ff35c51888b645057 3172
 ```
 
 在目标 Agent 的 scope 核对（用一个只读观察插件：`inject` 只声明 `tools`，其余服务一律 `ctx.get()`；P0 / P2b 的做法见其报告）。先轮询到 `skills.get` 返回非 `undefined`，再做下表检查：
@@ -103,7 +106,7 @@ node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8").replace(/^--
 | 检查 | 期望 |
 |---|---|
 | `skills.get('dsh-interactive-ui', { scope: agent })` | `source === 'runtime'`、`provider === 'runtime'`，`path` 指向已安装包内文件 |
-| 返回的 `content` 的 SHA-256 | `a89fbf49…`，与上面算出的正文哈希相同 |
+| 返回的 `content` 的 SHA-256 | `685eeff9…`，与上面算出的正文哈希相同 |
 | 工具清单 | 含 `ui_present`、`ui_update`、`ui_close` 与 `skill` |
 
 `source` 若是 `project-dsh`，说明被项目根同名 Skill 遮蔽（见 §2.7）。
@@ -216,7 +219,7 @@ grep -n -A3 'id: mcp-<biz>' dump.final.yml                  # 应只出现在目
 | 目标 Agent 的 Skill 目录 **[实测]** | `dsh-interactive-ui`（runtime/runtime）与业务 Skill（project-dsh/filesystem）；目录只含 `name` 与 `description` |
 | 另一预设的 Agent（同一工作目录）**[实测]** | 有 UI 工具与 Skill，**没有**业务 MCP 工具 |
 | 会话轨迹 **[实测]** | `skill-catalog` 目录消息 → `tool/call skill {"name":"dsh-interactive-ui"}` → `tool/call skill {"name":"<business-skill>"}` → `tool/call ui_present` → `tool/call mcp__<biz>__<tool>`（带 `request_id`）→ 对应 `tool/result` |
-| `skill` 工具返回的正文 **[实测]** | 两份 Skill 的内嵌正文哈希分别等于登记正文与项目文件正文（通用 UI Skill 为 `a89fbf49…`） |
+| `skill` 工具返回的正文 **[实测]** | 两份 Skill 的内嵌正文哈希分别等于登记正文与项目文件正文（通用 UI Skill 为 `685eeff9…`） |
 | 卡片点击续接 **[契约]** | 同一会话内新增一个回合，续接文本是 §4 的 `IUI_AGENT_ACTION/1` 五键文本，业务 MCP 收到的 `request_id` 等于其中的 `operationId` |
 
 **卡片点击续接依赖 §4 的动作契约**，即原生 P3a/P3b、Studio P4a/P5a 落地之后的构建才成立。在那之前的构建里：
@@ -258,11 +261,11 @@ grep -n -A3 'id: mcp-<biz>' dump.final.yml                  # 应只出现在目
 
 Studio 不安装 Web profile。流程是：平台管理员部署插件产物并放行运行时 → 开发者导入 Skills → 登记业务 MCP 连接器 → 把三者分给同一个预设 → 在该预设的对话里逐轮核对。接口字段与路由均为 **[源码]**；优先使用工作台的 Skills 管理、MCP 连接器管理与预设管理页面。
 
-### 3.1 部署插件产物（平台管理员）
+### 3.1 通过 npm 安装插件产物（平台管理员）
 
-- 构建产物：`packages/dsh-plugin/dist/studio-entry.mjs`（包内导出名 `./studio-entry`；同字节的另一份输出为 `dist/studio/bridge.mjs`）与 `dist/studio-entry.manifest.json`（含 `name`、`version`、`artifact`、`bytes`、`sha256`）。
-- 把固定版本的入口文件与同版清单放进受管运行时镜像。只有管理员可部署，租户不能上传 Node 可执行插件。工作台使用同版协议、共享渲染器与 Studio 适配包，不加载原生 Web client。
-- 本地 5273 栈：`.podman-dev/compose.yaml` 以只读卷把 `packages/dsh-plugin/dist/studio` 挂到 `/opt/harness-studio/dsh-bridge/iui`，服务读取 `/cfg/harness-server.yaml`（宿主文件 `.podman-dev/config/harness-server.yaml`）。Go 侧与共享前端的改动须经镜像重建才进入 5273。
+- 插件发布为 npm 包 `@iui/dsh-plugin`；构建产物包含 `dist/studio-entry.mjs`（包内导出名 `./studio-entry`；同字节的另一份输出为 `dist/studio/bridge.mjs`）与 `dist/studio-entry.manifest.json`（含 `name`、`version`、`artifact`、`bytes`、`sha256`）。
+- 平台管理员在镜像构建时通过 npm 安装固定版本，例如 `IUI_PLUGIN_PACKAGE=@iui/dsh-plugin@0.1.0`；`server/Dockerfile.all-in-one` 与 `server/Dockerfile.runtime` 的 `iui-plugin` 阶段会把包内 `studio-entry.mjs` 安装到 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`，把清单安装到同目录。只有管理员可部署，租户不能上传 Node 可执行插件。工作台使用同版协议、共享渲染器与 Studio 适配包，不加载原生 Web client。
+- 不要把插件源码目录 bind mount 进容器。本地 5273 栈由镜像构建参数 `IUI_PLUGIN_PACKAGE` 选择 npm registry 包或本地 tarball；服务读取 `/cfg/harness-server.yaml`（宿主文件 `.podman-dev/config/harness-server.yaml`）。Go 侧与共享前端的改动须经镜像重建才进入 5273。完整步骤见 [`docs/harness-studio-guide.md`](docs/harness-studio-guide.md)。
 
 ### 3.2 导入通用 UI Skill 与业务 Skills
 

@@ -49,7 +49,7 @@ try {
       './cordis.patch.yml': pkg.exports['./cordis.patch.yml'],
       './package.json': pkg.exports['./package.json'],
     },
-    files: pkg.files,
+    files: ['dist', 'cordis.patch.yml', 'skills/'],
     engines: pkg.engines,
     dsh: pkg.dsh,
   };

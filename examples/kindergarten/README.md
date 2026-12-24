@@ -38,6 +38,11 @@ examples/kindergarten/
 
 当前查看功能依赖原登记 `request_id`：同一会话中可以直接查看；跨会话查看时，用户需要提供原登记 `request_id`。如果以后需要按 `enrollment_id` 查询或列出登记记录，需要在这个 MCP 示例中新增只读工具，并同步更新 Studio connector 的工具策略。
 
+完整装配步骤见仓库手册：
+
+- [Harness Studio 标准使用手册](../../docs/harness-studio-guide.md)：镜像通过 npm 安装 `@iui/dsh-plugin` 后的配置和验收。
+- [官方 DSH 原生使用手册](../../docs/dsh-guide.md)：原生 Web profile 中通过 `dsh plugin add` 安装 npm 包后的配置和验收。
+
 ## 运行示例 MCP
 
 示例服务要求 bearer token 文件和本地状态文件，二者都不要放进仓库：
