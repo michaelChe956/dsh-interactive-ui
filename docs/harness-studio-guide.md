@@ -1,8 +1,8 @@
-# Harness Studio 使用手册：接入 `@iui/dsh-plugin`
+# Harness Studio 使用手册：接入 `@cadence-aria/dsh-iu-plugin`
 
 本文是 Harness Studio 的标准接入流程。示例统一使用 [`examples/kindergarten/`](../examples/kindergarten/README.md) 的幼儿园三功能案例：**幼儿入园登记（全组件卡片）→ 入园登记信息查看（只读）→ 家长通知**。
 
-> 正式环境和测试环境从 npm registry 安装插件包（`@iui/dsh-plugin`），不要把 `dsh-interactive-ui` 源码目录 bind mount 进 Studio 容器。Harness Studio 只需要插件包内的 `dist/studio-entry.mjs` 与 `dist/studio-entry.manifest.json`。本地开发/HMR 才允许使用本地构建产物挂载，见 §3.1。
+> 正式环境和测试环境从 npm registry 安装插件包（`@cadence-aria/dsh-iu-plugin`），不要把 `dsh-interactive-ui` 源码目录 bind mount 进 Studio 容器。Harness Studio 只需要插件包内的 `dist/studio-entry.mjs` 与 `dist/studio-entry.manifest.json`。本地开发/HMR 才允许使用本地构建产物挂载，见 §3.1。
 
 ## 1. 前提
 
@@ -26,7 +26,7 @@ cd packages/dsh-plugin
 npm pack --pack-destination /tmp/iui-npm
 ```
 
-产物是 `iui-dsh-plugin-0.1.0.tgz`，其中包含：
+产物是 `cadence-aria-dsh-iu-plugin-0.1.0.tgz`，其中包含：
 
 ```text
 dist/studio-entry.mjs
@@ -50,7 +50,7 @@ npm publish --access public
 仓库已提供与 `cadence-aria` 相同的 GitHub Actions 发布流程 `.github/workflows/release.yml`：
 
 1. 在 GitHub 仓库 `Settings → Secrets and variables → Actions` 新建 `NPM_TOKEN`，值使用有目标 scope 发布权限的 npm token（不要提交到仓库）；
-2. 确认 `@iui/dsh-plugin` 的 `@iui` scope 归你的 npm 账号/组织所有；若不属于，需要先调整包名到自有 scope 并同步修改镜像和手册；
+2. 确认 `@cadence-aria/dsh-iu-plugin` 的 `@cadence-aria` scope 归你的 npm 账号/组织所有；若不属于，需要先调整包名到自有 scope 并同步修改镜像和手册；
 3. 发布版本必须与 `packages/dsh-plugin/package.json` 的 `version` 一致，然后推送 tag：
 
 ```sh
@@ -63,15 +63,15 @@ git push origin v0.1.0
 本地验证 npm 包可以独立安装（仅用于本地验证，不作为正式/测试环境构建来源）：
 
 ```sh
-npm install --prefix /tmp/iui-install /tmp/iui-npm/iui-dsh-plugin-0.1.0.tgz
-node -p "require.resolve('/tmp/iui-install/node_modules/@iui/dsh-plugin/studio-entry')"
+npm install --prefix /tmp/iui-install /tmp/iui-npm/cadence-aria-dsh-iu-plugin-0.1.0.tgz
+node -p "require.resolve('/tmp/iui-install/node_modules/@cadence-aria/dsh-iu-plugin/studio-entry')"
 ```
 
 ## 3. Harness Studio 镜像通过 npm 安装插件
 
 `harness-studio/server/Dockerfile.all-in-one` 和 `Dockerfile.runtime` 已提供 `iui-plugin` 构建阶段：
 
-- 默认执行 `npm install @iui/dsh-plugin@0.1.0`；
+- 默认执行 `npm install @cadence-aria/dsh-iu-plugin@0.1.0`；
 - 把包内 `dist/studio-entry.mjs` 复制为镜像中的 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`；
 - 把 `dist/studio-entry.manifest.json` 复制到同目录；
 - 可通过构建参数覆盖包规格（例如私有 registry 包或不同版本）；本地 tarball 仅用于本地验证：
@@ -80,7 +80,7 @@ node -p "require.resolve('/tmp/iui-install/node_modules/@iui/dsh-plugin/studio-e
 # 正式/测试环境：从 npm registry 拉取固定版本
 make -C harness-studio build-images \
   IMAGE_REGISTRY=registry.example.com/harness-studio \
-  IUI_PLUGIN_PACKAGE=@iui/dsh-plugin@0.1.0
+  IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.0
 
 # 使用私有 scoped registry 时，通过 npm/pnpm 的认证配置提供凭据（不要把 token 写进 Dockerfile）
 ```
@@ -91,11 +91,11 @@ make -C harness-studio build-images \
 
 本地开发需要改插件代码并立即看效果时，可以不重建镜像：
 
-- 保持 `packages/dsh-plugin` 构建输出更新（如 `node scripts/build-studio.mjs` / `pnpm --filter @iui/dsh-plugin build`）；
+- 保持 `packages/dsh-plugin` 构建输出更新（如 `node scripts/build-studio.mjs` / `pnpm --filter @cadence-aria/dsh-iu-plugin build`）；
 - 仅在本地开发 compose 中把 `packages/dsh-plugin/dist/studio` 只读挂载到 `/opt/harness-studio/dsh-bridge/iui`（仓库当前 `.podman-dev/compose.yaml` 的本地开发栈就是这种模式）；
 - 或把本地 `npm pack` 的 tarball 作为本地开发依赖安装。
 
-这种本地挂载/本地 tarball **不能用于正式环境或测试环境的构建产物**；正式/测试必须使用 registry 中可追溯版本的 `@iui/dsh-plugin`。
+这种本地挂载/本地 tarball **不能用于正式环境或测试环境的构建产物**；正式/测试必须使用 registry 中可追溯版本的 `@cadence-aria/dsh-iu-plugin`。
 
 ## 4. 配置 Harness Studio 的 IUI bridge
 
@@ -128,7 +128,7 @@ runtime:
 
 进入 Studio 的 Skills 管理页（或 `POST /api/v1/admin/skills/import`），分别导入并启用四份 Skill：
 
-1. **通用 UI Skill**：从已安装 npm 包读取 `node_modules/@iui/dsh-plugin/skills/dsh-interactive-ui/SKILL.md`；
+1. **通用 UI Skill**：从已安装 npm 包读取 `node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md`；
 2. `examples/kindergarten/skills/kindergarten-enrollment/SKILL.md`；
 3. `examples/kindergarten/skills/kindergarten-enrollment-view/SKILL.md`；
 4. `examples/kindergarten/skills/kindergarten-parent-notice/SKILL.md`。

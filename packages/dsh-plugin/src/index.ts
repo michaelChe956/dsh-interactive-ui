@@ -1,5 +1,5 @@
 /**
- * @iui/dsh-plugin 公共出口与 DSH 插件入口（Node 半侧）。
+ * @cadence-aria/dsh-iu-plugin 公共出口与 DSH 插件入口（Node 半侧）。
  *
  * 入口按顺序做三件事：打开私有 profile 的 SQLite 存储，登记 ui_present / ui_update / ui_close，
  * 挂上同源 HTTP 宿主（卡片读写、动作受理与同源事件流）。存储打不开时三个工具都不登记：

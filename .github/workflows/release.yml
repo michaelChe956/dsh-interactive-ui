@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   publish:
-    name: build and publish @iui/dsh-plugin
+    name: build and publish @cadence-aria/dsh-iu-plugin
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,7 +33,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           pkg_version="$(node -p "require('./packages/dsh-plugin/package.json').version")"
           if [ "$version" != "$pkg_version" ]; then
-            echo "::error::tag version (${version}) does not match @iui/dsh-plugin package version (${pkg_version})"
+            echo "::error::tag version (${version}) does not match @cadence-aria/dsh-iu-plugin package version (${pkg_version})"
             exit 1
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
@@ -49,7 +49,7 @@ jobs:
           pnpm -r build
 
       - name: Test plugin
-        run: pnpm --filter @iui/dsh-plugin test
+        run: pnpm --filter @cadence-aria/dsh-iu-plugin test
 
       - name: Verify npm package
         run: |

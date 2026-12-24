@@ -1,5 +1,5 @@
 {
-  "name": "@iui/dsh-plugin",
+  "name": "@cadence-aria/dsh-iu-plugin",
   "version": "0.1.0",
   "description": "DSH 插件：原生 Web 宿主（工具、SQLite 存储与会话正文卡片）与 Studio 受管进程通道客户端",
   "type": "module",

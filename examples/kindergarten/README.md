@@ -40,7 +40,7 @@ examples/kindergarten/
 
 完整装配步骤见仓库手册：
 
-- [Harness Studio 标准使用手册](../../docs/harness-studio-guide.md)：镜像通过 npm 安装 `@iui/dsh-plugin` 后的配置和验收。
+- [Harness Studio 标准使用手册](../../docs/harness-studio-guide.md)：镜像通过 npm 安装 `@cadence-aria/dsh-iu-plugin` 后的配置和验收。
 - [官方 DSH 原生使用手册](../../docs/dsh-guide.md)：原生 Web profile 中通过 `dsh plugin add` 安装 npm 包后的配置和验收。
 
 ## 运行示例 MCP

@@ -2,7 +2,7 @@
 
 本仓库提供通用交互卡片插件（`ui_present` / `ui_update` / `ui_close`）与随包发行的通用 UI Skill `dsh-interactive-ui`。本指南说明怎样把**通用 UI Skill、业务 Skills、业务 MCP 工具**装到**同一个 Agent**，以及怎样证明模型在本轮确实读取、调用了它们。
 
-- [Harness Studio 标准使用手册](docs/harness-studio-guide.md)：通过 npm 安装 `@iui/dsh-plugin`，装配幼儿园三功能案例。
+- [Harness Studio 标准使用手册](docs/harness-studio-guide.md)：通过 npm 安装 `@cadence-aria/dsh-iu-plugin`，装配幼儿园三功能案例。
 - [官方 DSH 原生使用手册](docs/dsh-guide.md)：在 DSH `0.2.2-rc.3` Web profile 中安装 npm 插件并运行幼儿园案例。
 
 | 标记 | 含义 |
@@ -55,20 +55,20 @@ dsh --profile <ui-profile> --from-default-profile web --dump-config > dump.initi
 pnpm install --frozen-lockfile && pnpm -r build
 cd packages/dsh-plugin
 pnpm run build            # tsc + host + client + studio 四步
-pnpm run pack:plugin      # → dist/iui-dsh-plugin-0.1.0.tgz
-tar -tzf dist/iui-dsh-plugin-0.1.0.tgz             # 恰 6 个条目，含 package/skills/dsh-interactive-ui/SKILL.md
-tar -xzOf dist/iui-dsh-plugin-0.1.0.tgz package/package.json | jq -c '{engines, files}'
+pnpm run pack:plugin      # → dist/cadence-aria-dsh-iu-plugin-0.1.0.tgz
+tar -tzf dist/cadence-aria-dsh-iu-plugin-0.1.0.tgz             # 恰 6 个条目，含 package/skills/dsh-interactive-ui/SKILL.md
+tar -xzOf dist/cadence-aria-dsh-iu-plugin-0.1.0.tgz package/package.json | jq -c '{engines, files}'
 # {"engines":{"dsh":"0.2.2-rc.3"},"files":["dist","cordis.patch.yml","skills/"]}
-sha256sum dist/iui-dsh-plugin-0.1.0.tgz             # 与交付记录核对
-dsh plugin --profile <ui-profile> add /绝对路径/iui-dsh-plugin-0.1.0.tgz
+sha256sum dist/cadence-aria-dsh-iu-plugin-0.1.0.tgz             # 与交付记录核对
+dsh plugin --profile <ui-profile> add /绝对路径/cadence-aria-dsh-iu-plugin-0.1.0.tgz
 dsh --profile <ui-profile> --dump-config | grep -n -A1 'id: interactive-ui'
 ```
 
 安装后的判据 **[实测]**：
 
-- `dsh plugin add` 退出码 0，输出 `+ @iui/dsh-plugin 0.1.0`。其中的 `Packages awaiting approval: @iui/dsh-plugin (tarball) skills` 与 `Run "pnpm approve" …` 只是 pnpm 12 的提示，不需要执行 `pnpm approve`。
-- stderr 没有 `skipping profile bundle` / `incompatible with dsh`；`--dump-config` 里 `interactive-ui` 顶层行恰好 1 个，且位于 `# == @iui/dsh-plugin` 层。
-- 已安装目录 `$DSH_HOME/profiles/<ui-profile>/node_modules/@iui/dsh-plugin/` 下有 `skills/dsh-interactive-ui/SKILL.md`，其 SHA-256 为 `cc8af14ae7400255c6e51638e67985696ba676322d1e848092dbb011b4f0e09b`。
+- `dsh plugin add` 退出码 0，输出 `+ @cadence-aria/dsh-iu-plugin 0.1.0`。其中的 `Packages awaiting approval: @cadence-aria/dsh-iu-plugin (tarball) skills` 与 `Run "pnpm approve" …` 只是 pnpm 12 的提示，不需要执行 `pnpm approve`。
+- stderr 没有 `skipping profile bundle` / `incompatible with dsh`；`--dump-config` 里 `interactive-ui` 顶层行恰好 1 个，且位于 `# == @cadence-aria/dsh-iu-plugin` 层。
+- 已安装目录 `$DSH_HOME/profiles/<ui-profile>/node_modules/@cadence-aria/dsh-iu-plugin/` 下有 `skills/dsh-interactive-ui/SKILL.md`，其 SHA-256 为 `cc8af14ae7400255c6e51638e67985696ba676322d1e848092dbb011b4f0e09b`。
 
 `engines.dsh` 必须是精确字面量 `"0.2.2-rc.3"`（包内已如此声明）。rc.3 的兼容性判定 **[实测]**：
 
@@ -79,7 +79,7 @@ dsh --profile <ui-profile> --dump-config | grep -n -A1 'id: interactive-ui'
 | `"~0.2.2-rc.3"`、`">=0.2.0 <0.3.0"` | 会放行 rc.5，不能用 |
 | 无 `engines.dsh`、无 peer | 不做任何检查（旧发行物的状态） |
 
-不满足时：安装阶段 `exit=1`，stderr 为 `dsh: installation rejected: Plugin … is incompatible with dsh 0.2.2-rc.3: requirements {"engines.dsh":"…"}`；启动阶段 stderr 为 `skipping profile bundle "@iui/dsh-plugin"`，**整个 bundle 层被跳过**（没有工具、没有 Skill、没有客户端），其余照常启动。不要用 `dsh plugin … allow-version --accept-risk` 例外。
+不满足时：安装阶段 `exit=1`，stderr 为 `dsh: installation rejected: Plugin … is incompatible with dsh 0.2.2-rc.3: requirements {"engines.dsh":"…"}`；启动阶段 stderr 为 `skipping profile bundle "@cadence-aria/dsh-iu-plugin"`，**整个 bundle 层被跳过**（没有工具、没有 Skill、没有客户端），其余照常启动。不要用 `dsh plugin … allow-version --accept-risk` 例外。
 
 ### 2.3 确认通用 UI Skill 已进入目标 Agent
 
@@ -94,7 +94,7 @@ dsh --profile <ui-profile> --dump-config | grep -n -A1 'id: interactive-ui'
 
 ```sh
 dsh --profile <ui-profile>          # stdout 应有 {"plugin":"interactive-ui","event":"native_started","tools":3,…}；Skill 登记在其后异步完成
-F=$DSH_HOME/profiles/<ui-profile>/node_modules/@iui/dsh-plugin/skills/dsh-interactive-ui/SKILL.md
+F=$DSH_HOME/profiles/<ui-profile>/node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md
 sha256sum "$F"                      # cc8af14a…（原始字节，5884 字节）
 # 正文 = 去掉 frontmatter 后 trim()，与宿主登记的 content 同规则
 node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8").replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/,"").trim();console.log(require("crypto").createHash("sha256").update(s).digest("hex"), s.length)' "$F"
@@ -263,8 +263,8 @@ Studio 不安装 Web profile。流程是：平台管理员部署插件产物并�
 
 ### 3.1 通过 npm 安装插件产物（平台管理员）
 
-- 插件发布为 npm 包 `@iui/dsh-plugin`；构建产物包含 `dist/studio-entry.mjs`（包内导出名 `./studio-entry`；同字节的另一份输出为 `dist/studio/bridge.mjs`）与 `dist/studio-entry.manifest.json`（含 `name`、`version`、`artifact`、`bytes`、`sha256`）。
-- 平台管理员在镜像构建时通过 npm 安装固定版本，例如 `IUI_PLUGIN_PACKAGE=@iui/dsh-plugin@0.1.0`；`server/Dockerfile.all-in-one` 与 `server/Dockerfile.runtime` 的 `iui-plugin` 阶段会把包内 `studio-entry.mjs` 安装到 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`，把清单安装到同目录。只有管理员可部署，租户不能上传 Node 可执行插件。工作台使用同版协议、共享渲染器与 Studio 适配包，不加载原生 Web client。
+- 插件发布为 npm 包 `@cadence-aria/dsh-iu-plugin`；构建产物包含 `dist/studio-entry.mjs`（包内导出名 `./studio-entry`；同字节的另一份输出为 `dist/studio/bridge.mjs`）与 `dist/studio-entry.manifest.json`（含 `name`、`version`、`artifact`、`bytes`、`sha256`）。
+- 平台管理员在镜像构建时通过 npm 安装固定版本，例如 `IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.0`；`server/Dockerfile.all-in-one` 与 `server/Dockerfile.runtime` 的 `iui-plugin` 阶段会把包内 `studio-entry.mjs` 安装到 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`，把清单安装到同目录。只有管理员可部署，租户不能上传 Node 可执行插件。工作台使用同版协议、共享渲染器与 Studio 适配包，不加载原生 Web client。
 - 不要把插件源码目录 bind mount 进容器。本地 5273 栈由镜像构建参数 `IUI_PLUGIN_PACKAGE` 选择 npm registry 包或本地 tarball；服务读取 `/cfg/harness-server.yaml`（宿主文件 `.podman-dev/config/harness-server.yaml`）。Go 侧与共享前端的改动须经镜像重建才进入 5273。完整步骤见 [`docs/harness-studio-guide.md`](docs/harness-studio-guide.md)。
 
 ### 3.2 导入通用 UI Skill 与业务 Skills

@@ -1,6 +1,6 @@
-# DSH 原生使用手册：`@iui/dsh-plugin` + 幼儿园案例
+# DSH 原生使用手册：`@cadence-aria/dsh-iu-plugin` + 幼儿园案例
 
-本手册描述在**官方 DSH** `@deepseek-ai/dsh@0.2.2-rc.3` 原生 Web profile 中使用 `@iui/dsh-plugin`，示例统一使用 [`examples/kindergarten/`](../examples/kindergarten/README.md) 的三功能幼儿园案例。
+本手册描述在**官方 DSH** `@deepseek-ai/dsh@0.2.2-rc.3` 原生 Web profile 中使用 `@cadence-aria/dsh-iu-plugin`，示例统一使用 [`examples/kindergarten/`](../examples/kindergarten/README.md) 的三功能幼儿园案例。
 
 > 只使用官方 DSH 的插件、Skills、MCP 和 Profile 机制；不要 fork、修改 DSH 源码、子包或编译产物。需要修改 DSH 本身时，向 DSH 上游提交 issue/PR。DSH 版本可以保持当前版本或跟随官方升级，但插件需重新验证兼容性。
 
@@ -24,10 +24,10 @@ dsh --profile kindergarten-demo --from-default-profile web --dump-config
 
 ## 2. 通过 npm 安装 UI 插件
 
-插件包名是 `@iui/dsh-plugin`。**正式/测试环境从 npm registry 安装固定版本：**
+插件包名是 `@cadence-aria/dsh-iu-plugin`。**正式/测试环境从 npm registry 安装固定版本：**
 
 ```sh
-dsh plugin --profile kindergarten-demo add @iui/dsh-plugin@0.1.0
+dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.0
 ```
 
 本地开发、HMR 迭代或验证尚未发布的版本时，可以打包本地 tarball 安装（仅用于本地开发，不要把该路径写进正式/测试环境配置）：
@@ -38,13 +38,13 @@ pnpm install --frozen-lockfile
 pnpm -r build
 cd packages/dsh-plugin
 npm pack --pack-destination /tmp/iui-npm
-dsh plugin --profile kindergarten-demo add /绝对路径/iui-dsh-plugin-0.1.0.tgz
+dsh plugin --profile kindergarten-demo add /绝对路径/cadence-aria-dsh-iu-plugin-0.1.0.tgz
 ```
 
 检查安装结果：
 
 ```sh
-# 应看到 @iui/dsh-plugin 0.1.0，且没有 incompatible / skipping profile bundle
+# 应看到 @cadence-aria/dsh-iu-plugin 0.1.0，且没有 incompatible / skipping profile bundle
 dsh --profile kindergarten-demo --dump-config | grep -n -A2 'id: interactive-ui'
 ```
 
