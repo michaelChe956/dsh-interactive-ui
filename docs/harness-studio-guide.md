@@ -47,6 +47,19 @@ npm publish --access public
 
 发布前确认 `packages/dsh-plugin/package.json` 的 `version`、包名和 registry 权限；发布新版本时同步更新镜像里的 `IUI_PLUGIN_PACKAGE` 以及 Harness Studio 配置中的 `version`、`sha256`。仓库本身不保存 npm token。
 
+仓库已提供与 `cadence-aria` 相同的 GitHub Actions 发布流程 `.github/workflows/release.yml`：
+
+1. 在 GitHub 仓库 `Settings → Secrets and variables → Actions` 新建 `NPM_TOKEN`，值使用有目标 scope 发布权限的 npm token（不要提交到仓库）；
+2. 确认 `@iui/dsh-plugin` 的 `@iui` scope 归你的 npm 账号/组织所有；若不属于，需要先调整包名到自有 scope 并同步修改镜像和手册；
+3. 发布版本必须与 `packages/dsh-plugin/package.json` 的 `version` 一致，然后推送 tag：
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+工作流会执行 `pnpm install --frozen-lockfile`、`pnpm -r build`、插件测试、`npm pack --dry-run`，最后执行 `npm publish --access public`；预发布版本（版本含 `-`）自动使用 `next` dist-tag，正式版本使用 `latest`。发布后再由 Harness Studio 的 `make build-images` / Docker 构建从 registry 拉取。
+
 本地验证 npm 包可以独立安装（仅用于本地验证，不作为正式/测试环境构建来源）：
 
 ```sh

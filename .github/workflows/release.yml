@@ -1,0 +1,77 @@
+name: Release npm
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: build and publish @iui/dsh-plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.18.0"
+
+      - name: Resolve version and dist-tag
+        id: ver
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          pkg_version="$(node -p "require('./packages/dsh-plugin/package.json').version")"
+          if [ "$version" != "$pkg_version" ]; then
+            echo "::error::tag version (${version}) does not match @iui/dsh-plugin package version (${pkg_version})"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [[ "$version" == *-* ]]; then
+            echo "tag=next" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install and build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm -r build
+
+      - name: Test plugin
+        run: pnpm --filter @iui/dsh-plugin test
+
+      - name: Verify npm package
+        run: |
+          set -euo pipefail
+          cd packages/dsh-plugin
+          npm pack --dry-run
+          test -f dist/studio-entry.mjs
+          test -f dist/studio-entry.manifest.json
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd packages/dsh-plugin
+          npm publish --access public --tag "${{ steps.ver.outputs.tag }}"
+
+      - name: Verify published version
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd packages/dsh-plugin
+          pkg="$(node -p "require('./package.json').name")"
+          npm view "${pkg}@${GITHUB_REF_NAME#v}" version dist.shasum
