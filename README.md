@@ -26,6 +26,8 @@
 
 主链固定为 `DispatchIntent → 同一 Agent → 业务 Skill → MCP`。UIProvider 直达只保留既有固定绑定，不作主链兜底（见 §5）。
 
+非核心端到端案例见 [`examples/kindergarten/`](examples/kindergarten/README.md)：它包含幼儿园登记、登记信息查看、家长通知三份业务 Skills 和一个本地合成测试 MCP，用于演示上述装配方式，不属于核心包。
+
 ## 2. DSH 原生（`0.2.2-rc.3`）
 
 原生有三层配置，不要混称为"profile 插件已启用"：profile 顶层的 `interactive-ui` 行提供 Web 宿主、三个 UI 工具与通用 UI Skill；业务 Skill 由目标 Agent 的 Skill scope 提供；业务 MCP 行放在目标预设。**UI 插件装在 profile 层，不等于业务 Skill 与 MCP 已挂到目标 Agent。**
