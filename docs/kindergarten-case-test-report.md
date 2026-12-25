@@ -2,6 +2,8 @@
 
 本报告记录 `@cadence-aria/dsh-iu-plugin@0.1.0` 发布到 npm 后，使用 `examples/kindergarten/` 在 Harness Studio 和官方 DSH 原生 Web 中完成的真实三功能测试。测试数据全部为本地合成数据；不包含真实儿童/监护人信息、API 密钥或 MCP bearer token。
 
+**版本边界**：本报告对应已发布的 npm `0.1.0`。合入 `main` 时追加的原生会话恢复对账与预检超限重试修复不包含在该发布物中。
+
 ## 1. 被测发布物
 
 | 项 | 值 |
@@ -23,7 +25,7 @@
 - 本地验收入口为 5273，Studio 以 `all-in-one` 模式运行，健康检查通过。
 - 服务端通过 `server/Dockerfile.all-in-one` 的 npm 安装阶段获取 `@cadence-aria/dsh-iu-plugin@0.1.0`。本次构建仅替换了最终阶段的 Debian 软件源，未替换插件来源。
 - 容器未挂载本地插件目录；从镜像中读取的 bridge 摘要与 npm 清单一致。
-- 切换脚本验证：`dev` 模式下容器增加本地 `dsh-interactive-ui/packages/dsh-plugin/dist/studio` 挂载；`npm` 模式下该挂载不存在。两种模式均可正常启动服务并通过摘要校验。
+- 切换脚本验证：`dev` 模式下容器增加本地 `dsh-interactive-ui/packages/dsh-plugin/dist/studio` 挂载；`npm` 模式下该挂载不存在。两种模式均可正常启动服务并通过摘要校验。 三项业务实测使用 `npm` 模式；`dev` 只核对了启动、挂载和摘要。Studio Web 使用独立的 `web/vendor/iui` 渲染包。
 - 预设 `kindergarten_collector` v16：模型 `tenant/MiniMax-M3.1-Flash`；`required_skills` 为 `dsh-interactive-ui@1.0.1`、`kindergarten-enrollment@1.1.0`、`kindergarten-parent-notice@1.0.0`、`kindergarten-enrollment-view@1.0.0`；`default_mcp_ids` 引用本次测试的幼儿园连接器。
 - 连接器：`http://kindergarten-mcp:8080/mcp`，`streamable_http`，健康状态 `healthy`，白名单为 `student_enroll`、`parent_notice_send`、`request_status`。
 
@@ -52,7 +54,7 @@ MCP 持久状态与只读验证：
 - 查看操作前后：`requests=15`、`enrollments=9`、`inbox=6`（完全不变）。
 - 通知发送后：`requests=16`、`enrollments=9`、`inbox=7`（仅通知正向写入 +1）。
 - 登记卡确认产生了真实登记记录；最终状态累计为 `requests=18`、`enrollments=10`、`inbox=8`（包含随后 DSH 测试的 1 次登记和 1 次通知）。
-- 会话事件中 `submit` 与 `send` 均有 `ui_receipt` `succeeded` 记录。
+- 会话事件中 `submit` 与 `send` 均有 `ui_receipt` `succeeded` 记录。 这证明续接回合已受理，业务结果另以 MCP 返回及上述持久记录验证。
 
 ### 2.3 观测
 
