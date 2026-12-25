@@ -200,14 +200,11 @@ DSH 原生模式不使用 Harness Studio 的 REST API，而是由插件包内的
 
 ## 8. 实测结果（2026-12-25）
 
-2026-12-25 使用官方 `@deepseek-ai/dsh@0.2.2-rc.3` 和隔离 profile 实测本手册流程：
+官方 `@deepseek-ai/dsh@0.2.2-rc.3` 的隔离 Web profile 已通过 npm 安装 `@cadence-aria/dsh-iu-plugin@0.1.1`。默认 DeepSeek 路由缺少凭据时，安装成功也不能调用模型。按 §4.1 配好实际网关与凭据后再创建会话。本次使用真实 DeepSeek Flash 和幼儿园 MCP。
 
-- 通过 `dsh plugin --profile npm-e2e add @cadence-aria/dsh-iu-plugin@0.1.0` 从 npm registry 安装；profile bundle 与 `interactive-ui` 配置生效，插件启动日志 `native_started`、`tools: 3`；
-- 真实模型 DeepSeek Flash（`deepseek-flash-gateway`，`openai-completions`）；真实 MCP 服务 `http://kindergarten-mcp:8080/mcp`（`serverName: kindergarten`）；
-- 同一会话 5 个 turn 全部 `completed`：模型通过 `skill` 读取 `kindergarten-enrollment`、`dsh-interactive-ui`、`kindergarten-enrollment-view`、`kindergarten-parent-notice`，依次真实调用 `mcp__kindergarten__student_enroll`、`mcp__kindergarten__request_status`、`mcp__kindergarten__parent_notice_send`；
-- 会话生成 5 张卡片：全组件登记卡（41 个组件、22 类组件、`inline+fullscreen`）、登记回执（3/3）、只读查看卡（13/10）、通知确认卡（11/8）、通知回执（4/4）；
-- 查看操作前后 MCP 状态计数不变；登记与通知各写入 1 次，状态计数最终为 `requests=18`、`enrollments=10`、`inbox=8`；
-- 测试中模型有一次 `ui_present` 因给不可绑定 `Text` 声明写权限被严格拒绝，收到错误后重试成功，未产生业务写入；DSH 源码未做任何修改。
+- 同一会话读取通用 UI Skill 和三份业务 Skill，5 个回合完成。用户确认后才调用写工具；`student_enroll`、`request_status` 和 `parent_notice_send` 各调用一次。
+- 登记卡包含 41 个组件、22 类组件。全屏按 Esc 返回仍可编辑；超限后缩短内容能重新预检。查看不增加记录，通知只写入本地收件箱。
+- 模型在通知后额外尝试改写用户字段 `/body`，插件按权限拒绝；随后正常建回执卡，未重复发通知。刷新页面和重启 DSH 后，5 张卡片仍在。
 
 完整环境、卡片结构、工具轨迹与 Studio 对照见 [`kindergarten-case-test-report.md`](kindergarten-case-test-report.md)。
 
