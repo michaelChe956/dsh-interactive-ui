@@ -89,12 +89,27 @@ export class OperationLifecycle {
     this.emit(evidence.sessionId, { type: 'ui_created', surfaceId: anchor.surfaceId, revision: 1 });
   }
 
-  /** 会话在本进程里变活跃时，用它已加载的日志给该会话的待核对创建对账；没有证据的保持待核对。 */
+  /**
+   * 会话在本进程里变活跃时，用它已加载的日志给该会话的待核对创建对账；没有证据的保持待核对。
+   * 同时核对本会话里结果未知的 agent 投递：日志里出现受理时冻结的那条 user/message，
+   * 就是投递已经发生的证据，命中即按成功结算；核对不到就保持待核。
+   * 这条路径只读日志、只结算不投递，也不跨会话、不碰业务动作。
+   */
   async reconcileSession(session: { id: string; events(): readonly { seq: number; type: string; data: unknown }[] }): Promise<void> {
     const pending = (await this.store.transaction((tx) => Promise.resolve(tx.listAnchors('pending')))).filter(
       (anchor) => anchor.scope.sessionId === session.id,
     );
-    if (pending.length === 0) return;
+    // 结果未知的 agent 投递：只有受理时冻结了投递消息的记录才可能被日志证据结算
+    const deliveries: Array<{ operation: OperationRecord; message: DeliveryMessage }> = [];
+    for (const item of this.store.listRecoverable(this.context.now())) {
+      if (item.scope.sessionId !== session.id) continue;
+      const operation = await this.store.getOperation(item.scope, item.surfaceId, item.operationId);
+      if (operation === null || operation.kind !== 'agent' || operation.status !== 'unknown') continue;
+      const message = deliveryMessageOf(operation);
+      if (message === null) continue;
+      deliveries.push({ operation, message });
+    }
+    if (pending.length === 0 && deliveries.length === 0) return;
     const events = session.events();
     for (const anchor of pending) {
       // 证据必须同时匹配会话、工具名与调用号：先找到同调用号的 tool/call 且工具名一致，再找它的结果
@@ -112,6 +127,17 @@ export class OperationLifecycle {
         toolName: anchor.createToolName,
         isError: toolResultFailed(hit.data),
       });
+    }
+    if (deliveries.length === 0) return;
+    // 日志里出现过的 user/message 消息 ID：受理时冻结的那条在其中就是投递证据
+    const logged = new Set<string>();
+    for (const event of events) {
+      if (event.type !== 'user/message' || !isPlainObject(event.data)) continue;
+      if (typeof event.data.id === 'string') logged.add(event.data.id);
+    }
+    for (const { operation, message } of deliveries) {
+      if (!logged.has(message.id)) continue;
+      await this.settle(operation, { status: 'succeeded', receipt: { delivered: true, messageId: message.id } }, null);
     }
   }
 

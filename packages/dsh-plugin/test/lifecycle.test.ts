@@ -106,7 +106,10 @@ interface Harness {
   events: HostEvent[];
 }
 
-async function setup(result: ProviderResult = { status: 'succeeded', receipt: { ok: true } }): Promise<Harness> {
+async function setup(
+  result: ProviderResult = { status: 'succeeded', receipt: { ok: true } },
+  options: { agentOnline?: boolean } = {},
+): Promise<Harness> {
   store = await openHostStore({ file: join(dir, `store-${(sequence += 1)}.sqlite`) });
   const executed: string[] = [];
   const reconciled: string[] = [];
@@ -130,7 +133,7 @@ async function setup(result: ProviderResult = { status: 'succeeded', receipt: { 
     providers,
     now: () => clock,
     notify: (notice) => events.push(notice.event),
-    deliveryTarget: (sessionId) => (sessionId === SESSION ? agent : undefined),
+    deliveryTarget: (sessionId) => (options.agentOnline !== false && sessionId === SESSION ? agent : undefined),
   });
   return { host, agent, executed, reconciled, events };
 }
@@ -318,6 +321,58 @@ describe('崩溃恢复', () => {
     await nowhere.host.lifecycle.reconcile();
     expect(nowhere.agent.delivered).toBe(0);
     expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+  });
+
+  it('预留投递后崩溃且启动时没有活 Agent：会话日志里的那条 user/message 才是结算证据', async () => {
+    const h = await setup(undefined, { agentOnline: false });
+    const pendingOperation = 'op_000000000000000000000002';
+    // 崩溃时的状态：预留已完成、outbox 已完成、操作停在 unknown
+    await seed(surface('open'), operation('analyze', 'unknown', { message: MESSAGE }, VERSIONED_DIGEST), { ...task(null), completedAt: NOW });
+    // 启动时没有活 Agent，也没有待核对的建卡：恢复既不投递也不结算
+    await h.host.lifecycle.reconcile();
+    expect(h.agent.attempts).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+
+    // 离线期间受理的另一条记录：它的消息 ID 不在日志里，对账不能把它当成已投递
+    if (store === null) throw new Error('存储未打开');
+    await store.transaction(async (tx) => {
+      tx.putOperation({
+        ...operation('analyze', 'pending', { message: { ...MESSAGE, id: deliveryMessageId(pendingOperation) } }, VERSIONED_DIGEST),
+        operationId: pendingOperation,
+      });
+    });
+
+    const wrongMessage = { seq: 1, type: 'user/message', data: { id: 'msg-not-ours', role: 'user', content: [{ type: 'text', text: '继续' }] } };
+    const ourMessage = { seq: 2, type: 'user/message', data: { id: MESSAGE.id, role: 'user', content: [{ type: 'text', text: '继续' }] } };
+
+    // 日志里只有别的消息 ID：不是证据，保持待核
+    await h.host.lifecycle.reconcileSession({ id: SESSION, events: () => [wrongMessage] });
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+
+    // 别的会话带着同一条日志过来：不跨会话结算
+    await h.host.lifecycle.reconcileSession({ id: 'session-other', events: () => [wrongMessage, ourMessage] });
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+
+    // 本会话的日志里出现受理时冻结的那条 user/message：结算成功
+    await h.host.lifecycle.reconcileSession({ id: SESSION, events: () => [wrongMessage, ourMessage] });
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'succeeded',
+      statusVersion: 3,
+      receipt: { delivered: true, messageId: MESSAGE.id },
+    });
+
+    // 重复通知：不再结算一次
+    await h.host.lifecycle.reconcileSession({ id: SESSION, events: () => [wrongMessage, ourMessage] });
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'succeeded', statusVersion: 3 });
+    // 未匹配的 pending 记录：不投递也不结算
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', pendingOperation))).toMatchObject({ status: 'pending', statusVersion: 1 });
+    expect(h.agent.attempts).toBe(0);
+    expect(h.agent.delivered).toBe(0);
+    expect(h.executed).toEqual([]);
+    expect(h.reconciled).toEqual([]);
+    expect(h.events).toEqual([
+      { type: 'ui_operation', surfaceId: 'sf_1', revision: 2, operationId: OPERATION, statusVersion: 3 },
+    ]);
   });
 
   it('受理时没有冻结投递消息的 agent 操作按失败处理', async () => {
