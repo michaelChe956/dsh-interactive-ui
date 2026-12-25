@@ -56,8 +56,10 @@ function ActionButton({ ctx, actionId, payload, description, disabled, loading, 
   const outlet = useContext(ActionOutletContext);
   const state: ActionState = actionId === undefined || outlet === null ? { phase: 'idle' } : outlet.stateOf(actionId);
   const unavailable = state.phase === 'unavailable';
-  // 预检被数据阻断（必填项缺失、取值不符）不是永久不可用：用户补齐字段后应能再次触发动作。
-  const recoverable = unavailable && (state.code === 'VALIDATION_BLOCKED' || state.code === 'INVALID_FIELD');
+  // 预检被数据阻断（必填项缺失、取值不符）或数据超出宿主限额都不是永久不可用：用户改完数据后应能再次触发动作。
+  const recoverable =
+    unavailable &&
+    (state.code === 'VALIDATION_BLOCKED' || state.code === 'INVALID_FIELD' || state.code === 'LIMIT_EXCEEDED');
   const busy = state.phase === 'preparing' || state.phase === 'executing';
   const awaiting = state.phase === 'awaiting-confirmation';
   const reason = unavailable

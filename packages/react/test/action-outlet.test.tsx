@@ -557,6 +557,50 @@ describe('确认摘要的完整可见区', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  it('宿主按限额拒绝预检后按钮不永久禁用：调小数据可再次预检，预检通过才弹确认', async () => {
+    const fake = new FakeSurfaceController(snapshot());
+    const harness = fakeClient();
+    harness.prepare.mockResolvedValueOnce({
+      ok: false as const,
+      error: { code: 'LIMIT_EXCEEDED', message: '超出宿主限额: projectionBytes' },
+    });
+    render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    const button = screen.getByRole('button', { name: '发送摘要' }) as HTMLButtonElement;
+
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.getAllByText(/超出宿主限额: projectionBytes/).length).toBeGreaterThan(0));
+    // 限额只拒绝这一次预检，不是永久不可用：按钮仍能再次触发预检，也不会自动执行。
+    expect(button.disabled).toBe(false);
+    expect(screen.queryByRole('button', { name: '确认并执行' })).toBeNull();
+    expect(harness.execute).not.toHaveBeenCalled();
+
+    fireEvent.click(button);
+    await waitFor(() => expect(harness.prepare).toHaveBeenCalledTimes(2));
+    // 预检通过才弹确认，确认之前不发出执行。
+    await waitFor(() => expect(screen.getByText('将发送已脱敏的摘要字段')).toBeTruthy());
+    expect(harness.execute).not.toHaveBeenCalled();
+    expect(screen.queryAllByText(/超出宿主限额: projectionBytes/)).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: '确认并执行' }));
+    await waitFor(() => expect(harness.execute).toHaveBeenCalledTimes(1));
+  });
+
+  it('宿主按停写拒绝预检时按钮仍禁用：终止类错误不随限额一起放开', async () => {
+    const fake = new FakeSurfaceController(snapshot());
+    const harness = fakeClient();
+    harness.prepare.mockResolvedValueOnce({
+      ok: false as const,
+      error: { code: 'SURFACE_READONLY', message: '交互卡片当前已停写，仅可查看' },
+    });
+    render(<SurfaceView controller={asController(fake)} mode="inline" actionClient={harness.client} />);
+    const button = screen.getByRole('button', { name: '发送摘要' }) as HTMLButtonElement;
+
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.getAllByText(/交互卡片当前已停写/).length).toBeGreaterThan(0));
+    expect(button.disabled).toBe(true);
+    expect(harness.prepare).toHaveBeenCalledTimes(1);
+  });
+
   it('短摘要沿用既有结构：同一段落留在面板原位，不为滚动区另加包裹层', async () => {
     const { container } = await renderConfirmation('将发送已脱敏的摘要字段');
     const panel = container.querySelector('.iui-action-outlet__confirm') as HTMLElement;
