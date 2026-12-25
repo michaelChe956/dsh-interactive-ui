@@ -28,7 +28,7 @@ dsh --profile kindergarten-demo --from-default-profile web --dump-config > "$DSH
 插件包名是 `@cadence-aria/dsh-iu-plugin`。**正式/测试环境从 npm registry 安装固定版本：**
 
 ```sh
-dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.0
+dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.1
 ```
 
 只做本地开发时，可**改用**原生专用打包命令。在 DIU 仓库根目录执行以下命令；这是安装快照，不是热更新。每次改动后都要重建、重装并重启该 profile。
@@ -39,7 +39,7 @@ pnpm -r build
 (
   cd packages/dsh-plugin
   pnpm run pack:plugin
-  dsh plugin --profile kindergarten-demo add "$PWD/dist/cadence-aria-dsh-iu-plugin-0.1.0.tgz"
+  dsh plugin --profile kindergarten-demo add "$PWD/dist/cadence-aria-dsh-iu-plugin-0.1.1.tgz"
 )
 ```
 
