@@ -42,7 +42,7 @@ for (const line of summaryText.split(/\r?\n/)) {
   if (!linkMatch) continue;
   const rel = linkMatch[2].split('#')[0];
   if (!rel.endsWith('.md')) continue;
-  const page = { label: linkMatch[1], rel, path: join(sourceRoot, rel) };
+  const page = { label: linkMatch[1], rel, path: join(sourceRoot, rel), section: currentSection?.title ?? '' };
   pages.push(page);
   currentSection?.pages.push(page);
 }
@@ -73,6 +73,51 @@ for (const rel of allMarkdown) {
 
 const examples = new Map();
 const md = new MarkdownIt({ html: false, linkify: false, typographer: false });
+const homeHero = () => {
+  const marquee = Array.from({ length: 2 }, () => COMPONENT_TYPES.map((type) => `<span>${esc(type.toUpperCase())}</span><i></i>`).join('')).join('');
+  return `<section class="book-hero">
+  <div class="book-hero-copy">
+    <div class="book-eyebrow"><span class="book-pulse"></span>DIU <span class="book-eyebrow-sep">/</span> 0.1.1 <span class="book-eyebrow-sep">/</span> INTERACTIVE SURFACE</div>
+    <h1>让 Agent 的回答<br><span class="book-gradient-text">可以操作。</span></h1>
+    <p class="book-hero-lead">让用户选择、填写、核对再提交。Agent 只把确认过的值交给业务 Skill 和 MCP，卡片与回执在官方 DSH 和 Harness Studio 两端无缝呈现。</p>
+    <div class="book-hero-actions">
+      <a class="book-btn book-btn-primary" href="./quickstart.html">开始构建第一张卡 <span aria-hidden="true">→</span></a>
+      <a class="book-btn" href="./components/Choice.html">浏览 22 类组件</a>
+      <a class="book-btn" href="https://github.com/michaelChe956/dsh-interactive-ui" rel="noreferrer">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+    <div class="book-hero-stats">
+      <div><strong>22</strong><span>类可组合组件</span></div>
+      <div><strong>2</strong><span>个官方宿主入口</span></div>
+      <div><strong>1</strong><span>套声明式协议</span></div>
+    </div>
+  </div>
+  <div class="book-hero-art" aria-hidden="true">
+    <div class="book-orb book-orb-one"></div>
+    <div class="book-orb book-orb-two"></div>
+    <div class="book-orb book-orb-three"></div>
+    <div class="book-hero-window">
+      <div class="book-hero-window-bar">
+        <span class="book-window-dots"><i></i><i></i><i></i></span>
+        <span class="book-hero-window-name">ui_present · 新生入园登记</span>
+        <span class="book-live-chip"><b></b> LIVE</span>
+      </div>
+      <div class="book-hero-window-body">
+        <div class="book-hero-line"><span class="tok-key">"title"</span><span class="tok-punct">:</span> <span class="tok-string">"新生入园登记"</span></div>
+        <div class="book-hero-line"><span class="tok-key">"modes"</span><span class="tok-punct">:</span> [<span class="tok-string">"inline"</span>, <span class="tok-string">"fullscreen"</span>]</div>
+        <div class="book-hero-line"><span class="tok-key">"components"</span><span class="tok-punct">:</span> <span class="tok-number">41</span> <span class="tok-comment">// 22 types</span></div>
+        <div class="book-hero-divider"></div>
+        <div class="book-hero-field-row"><span class="book-hero-label">幼儿姓名</span><span class="book-hero-input">林小满</span></div>
+        <div class="book-hero-field-row"><span class="book-hero-label">出生日期</span><span class="book-hero-input">2022-08-20</span></div>
+        <div class="book-hero-submit">确认提交 <span aria-hidden="true">→</span></div>
+      </div>
+    </div>
+    <div class="book-float-chip book-chip-one">ui_receipt: succeeded</div>
+    <div class="book-float-chip book-chip-two">MCP: student_enroll</div>
+    <div class="book-float-chip book-chip-three">fullscreen / inline</div>
+  </div>
+</section>
+<div class="book-marquee" aria-hidden="true"><div class="book-marquee-track">${marquee}</div></div>`;
+};
 const defaultFence = md.renderer.rules.fence ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
 const fence = (tokens, idx, options, env, self) => {
   const token = tokens[idx];
@@ -97,7 +142,7 @@ const fence = (tokens, idx, options, env, self) => {
     }
   }
   const rendered = defaultFence(tokens, idx, options, env, self);
-  return `${prefix}<div class="book-shiki"><button type="button" class="book-copy">复制</button>${rendered}</div>`;
+  return `${prefix}<div class="book-shiki" data-lang="${esc(info || 'text')}"><div class="book-code-bar"><span class="book-window-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="book-code-lang">${esc(info || 'text')}</span><button type="button" class="book-copy">复制代码</button></div>${rendered}</div>`;
 };
 md.renderer.rules.fence = fence;
 const defaultLink = md.renderer.rules.link_open ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
@@ -125,6 +170,18 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
 };
 md.renderer.rules.table_open = (tokens, idx, options, _env, self) => {
   tokens[idx].attrSet('class', 'book-table');
+  return `<div class="book-table-wrap">${self.renderToken(tokens, idx, options)}`;
+};
+md.renderer.rules.table_close = (tokens, idx, options, _env, self) => `${self.renderToken(tokens, idx, options)}</div>`;
+md.renderer.rules.heading_open = (tokens, idx, options, env, self) => {
+  const token = tokens[idx];
+  if (env.page && (token.tag === 'h2' || token.tag === 'h3')) {
+    const raw = tokens[idx + 1]?.content?.replace(/<[^>]*>/g, '').replace(/`/g, '').trim() ?? '';
+    const id = `section-${(env.page.headings?.length ?? 0) + 1}`;
+    token.attrSet('id', id);
+    env.page.headings ??= [];
+    env.page.headings.push({ level: Number(token.tag.slice(1)), text: raw || 'section', id });
+  }
   return self.renderToken(tokens, idx, options);
 };
 
@@ -132,11 +189,12 @@ for (const page of pages) {
   if (!existsSync(page.path)) continue;
   const content = read(page.path);
   const outRel = page.rel === 'README.md' ? 'index.html' : page.rel.replace(/\.md$/, '.html');
-  const pageEnv = { rel: page.rel, path: page.path, outRel, examples: [], demoUsed: false };
+  const pageEnv = { rel: page.rel, path: page.path, outRel, examples: [], demoUsed: false, headings: [] };
   const rendered = md.render(content, { page: pageEnv });
   page.outRel = outRel;
   page.title = /^#\s+(.+)$/m.exec(content)?.[1]?.trim() ?? page.label;
-  page.rendered = rendered;
+  page.rendered = page.rel === 'README.md' ? homeHero() + rendered.replace(/^<h1>[\s\S]*?<\/h1>\s*<p>[\s\S]*?<\/p>\s*<p>[\s\S]*?<\/p>\s*/, '') : rendered;
+  page.headings = pageEnv.headings ?? [];
   page.examples = pageEnv.examples;
   if (page.rel.startsWith('components/')) {
     const first = /```json\s*\n([\s\S]*?)\n```/.exec(content);
@@ -199,42 +257,72 @@ const sidebarFor = (currentRel) => {
 };
 const search = pages.map((page) => ({
   title: page.title,
+  section: page.section ?? '',
   url: page.outRel,
   text: read(page.path).replace(/```[\s\S]*?```/g, ' ').replace(/`([^`]+)`/g, '$1').replace(/[#>*_|]/g, ' ').replace(/\s+/g, ' ').slice(0, 1200),
 }));
 writeFileSync(join(distRoot, 'assets/search.json'), JSON.stringify(search));
 for (const [index, page] of pages.entries()) {
   const rootPrefix = rootPrefixFor(page.outRel);
+  const isHome = page.rel === 'README.md';
   const prev = pages[index - 1];
   const next = pages[index + 1];
-  const pager = `${prev ? `<a href="${rootPrefix}${rootHref(prev.rel)}">← ${esc(prev.label)}</a>` : '<span></span>'}${next ? `<a href="${rootPrefix}${rootHref(next.rel)}">${esc(next.label)} →</a>` : '<span></span>'}`;
+  const pager = `${prev ? `<a href="${rootPrefix}${rootHref(prev.rel)}"><small>上一页</small><strong><span aria-hidden="true">←</span> ${esc(prev.label)}</strong></a>` : '<span></span>'}${next ? `<a href="${rootPrefix}${rootHref(next.rel)}"><small>下一页</small><strong>${esc(next.label)} <span aria-hidden="true">→</span></strong></a>` : '<span></span>'}`;
+  const toc = isHome ? [] : page.headings.filter((heading) => heading.level === 2 || heading.level === 3);
+  const tocHtml = toc.length === 0 ? '' : `<aside class="book-toc" aria-label="本页目录"><div class="book-toc-title">On this page</div><ul>${toc.map((heading) => `<li class="toc-depth-${heading.level}"><a href="#${heading.id}">${esc(heading.text)}</a></li>`).join('')}</ul></aside>`;
+  const kicker = isHome ? '' : `<div class="book-page-kicker">${esc(page.section || 'Manual')} <span>/</span> ${esc(page.label)}</div>`;
+  const ariaCurrent = (when) => (when ? ' aria-current="page"' : '');
   const html = `<!doctype html>
 <html lang="zh-CN" data-root="${rootPrefix}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#05070f">
   <meta name="description" content="DIU 交互卡片插件、DSH、Harness Studio 与幼儿园案例使用手册">
   <title>${esc(page.title)} · DIU 手册</title>
   <link rel="stylesheet" href="${rootPrefix}assets/iui-theme.css">
   <link rel="stylesheet" href="${rootPrefix}assets/book.css">
 </head>
-<body>
+<body class="book-page ${isHome ? 'book-home-main' : ''}" data-page="${isHome ? 'home' : page.rel.startsWith('components/') ? 'component' : 'guide'}">
+  <a class="book-skip" href="#main">跳到正文</a>
   <header class="book-topbar">
-    <button type="button" class="book-nav-toggle" id="book-nav-toggle" aria-expanded="false" aria-controls="book-sidebar">目录</button>
-    <a class="book-brand" href="${rootPrefix}${rootHref('README.md')}">DIU 手册</a>
-    <div class="book-search-wrap">
-      <input class="book-search" id="book-search" type="search" placeholder="搜索手册…" aria-label="搜索手册">
-      <div class="book-search-results" id="book-search-results"></div>
+    <div class="book-topbar-inner">
+      <button type="button" class="book-nav-toggle" id="book-nav-toggle" aria-expanded="false" aria-controls="book-sidebar">目录</button>
+      <a class="book-brand" href="${rootPrefix}${rootHref('README.md')}" aria-label="DIU 手册首页">
+        <span class="book-brand-mark" aria-hidden="true"></span>
+        <span class="book-brand-copy"><span class="book-brand-name">DIU</span><span class="book-brand-sub">Interactive UI</span></span>
+        <span class="book-version">v0.1.1</span>
+      </a>
+      <nav class="book-topnav" aria-label="快捷导航">
+        <a href="${rootPrefix}${rootHref('README.md')}"${ariaCurrent(isHome)}>手册</a>
+        <a href="${rootPrefix}${rootHref('components/Choice.md')}"${ariaCurrent(page.rel.startsWith('components/'))}>组件</a>
+        <a href="${rootPrefix}${rootHref('dsh.md')}"${ariaCurrent(page.rel === 'dsh.md')}>DSH</a>
+        <a href="${rootPrefix}${rootHref('studio.md')}"${ariaCurrent(page.rel === 'studio.md')}>Studio</a>
+      </nav>
+      <div class="book-search-wrap">
+        <input class="book-search" id="book-search" type="search" placeholder="搜索手册、组件…" aria-label="搜索手册" autocomplete="off">
+        <span class="book-search-hint" aria-hidden="true">/</span>
+        <div class="book-search-results" id="book-search-results"></div>
+      </div>
+      <a class="book-repo" href="https://github.com/michaelChe956/dsh-interactive-ui" rel="noreferrer">GitHub <span aria-hidden="true">↗</span></a>
     </div>
-    <a class="book-repo" href="https://github.com/michaelChe956/dsh-interactive-ui" rel="noreferrer">GitHub ↗</a>
+    <div class="book-progress" aria-hidden="true"><div class="book-progress-bar" id="book-progress-bar"></div></div>
   </header>
   <div class="book-layout">
-    <aside class="book-sidebar" id="book-sidebar"><nav aria-label="手册目录">${sidebarFor(page.rel)}</nav></aside>
-    <main class="book-main">
-      <article class="book-content">${page.rendered}</article>
+    <aside class="book-sidebar" id="book-sidebar">
+      <div class="book-sidebar-head"><span class="book-sidebar-title">Manual</span><span class="book-sidebar-count">${pages.length} pages</span></div>
+      <nav aria-label="手册目录">${sidebarFor(page.rel)}</nav>
+      <div class="book-sidebar-foot"><strong>DIU · v0.1.1</strong>Declarative surface for agents.<br>Build once, render everywhere.</div>
+    </aside>
+    <main class="book-main" id="main">
+      <div class="book-main-inner${tocHtml ? '' : ' book-main-inner--solo'}">
+        <article class="book-content${isHome ? ' book-home' : ''}">${kicker}${page.rendered}</article>
+        ${tocHtml}
+      </div>
       <nav class="book-pager" aria-label="上一页和下一页">${pager}</nav>
     </main>
   </div>
+  <div class="book-backdrop" id="book-backdrop" aria-hidden="true"></div>
   <script type="module" src="${rootPrefix}assets/book.js"></script>
 </body>
 </html>`;
