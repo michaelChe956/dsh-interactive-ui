@@ -1,0 +1,4 @@
+root: ./readmes/
+structure:
+  readme: README.md
+  summary: SUMMARY.md
