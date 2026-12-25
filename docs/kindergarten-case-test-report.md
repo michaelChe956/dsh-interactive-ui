@@ -21,7 +21,7 @@
 ### 2.1 环境与装配
 
 - 5273 本地栈：`http://127.0.0.1:5273/`，`14051/healthz` 返回 `{"mode":"all-in-one","status":"ok"}`。
-- 镜像 `localhost/harness-studio/server-all-in-one:0.1.0` 通过仓库 Dockerfile 的 `npm install --omit=dev @cadence-aria/dsh-iu-plugin@0.1.0` 阶段构建；镜像 ID `6bdb44a576c5…`。
+- 镜像 `localhost/harness-studio/server-all-in-one:0.1.0` 通过仓库 Dockerfile 的 `npm install --omit=dev @cadence-aria/dsh-iu-plugin@0.1.0` 阶段构建；镜像 ID `6bdb44a576c5…`。本次本机网络访问 `deb.debian.org` 过慢，仅临时把 final 阶段的 apt 软件源替换为清华镜像（其余构建步骤、npm 插件安装阶段与仓库 Dockerfile 相同），用于本地验收镜像。
 - 运行容器 `podman-dev_harness-api_1` 的挂载表只包含 `/cfg` 和 `/var/lib/harness-studio/workspaces`，**没有 `/opt/harness-studio/dsh-bridge/iui` 本地 bind mount**；容器内 bridge 从 npm 安装产物读取，摘要与 manifest 一致。
 - 切换脚本验证：`dev` 模式下容器增加本地 `dsh-interactive-ui/packages/dsh-plugin/dist/studio` 挂载；`npm` 模式下该挂载不存在。两种模式均可正常启动服务并通过摘要校验。
 - 预设 `kindergarten_collector` v16：模型 `tenant/MiniMax-M3.1-Flash`；`required_skills` 为 `dsh-interactive-ui@1.0.1`、`kindergarten-enrollment@1.1.0`、`kindergarten-parent-notice@1.0.0`、`kindergarten-enrollment-view@1.0.0`；`default_mcp_ids` 引用 connector `mcp_6d5228d2bbc6608d22c2523c` revision 2。
