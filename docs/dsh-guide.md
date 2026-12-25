@@ -12,15 +12,16 @@ npm install -g @deepseek-ai/dsh@0.2.2-rc.3
 dsh --version   # 应显示 0.2.2-rc.3
 ```
 
-为独立的测试环境创建 Web profile：
+在新目录内创建 Web profile。以下命令在同一个终端执行。**只执行一次**：`--from-default-profile web` 会替换整个同名 profile，包括插件、配置和默认卡片库。已有环境请设置原来的 `DSH_HOME` 并省略初始化。
 
 ```sh
-export DSH_HOME=/tmp/dsh-kindergarten-demo
-
-dsh --profile kindergarten-demo --from-default-profile web --dump-config
+umask 077
+DSH_HOME=$(mktemp -d)
+export DSH_HOME
+dsh --profile kindergarten-demo --from-default-profile web --dump-config > "$DSH_HOME/initial.yml"
 ```
 
-`--from-default-profile web` 会生成一个 disposable profile；不要操作真实用户的 `~/.dsh`，除非你明确要在个人 profile 中使用。
+这是可丢弃的测试环境。长期使用请改用持久目录；后续终端须指向同一目录。
 
 ## 2. 通过 npm 安装 UI 插件
 
@@ -30,22 +31,26 @@ dsh --profile kindergarten-demo --from-default-profile web --dump-config
 dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.0
 ```
 
-本地开发、HMR 迭代或验证尚未发布的版本时，可以打包本地 tarball 安装（仅用于本地开发，不要把该路径写进正式/测试环境配置）：
+只做本地开发时，可**改用**原生专用打包命令。在 DIU 仓库根目录执行以下命令；这是安装快照，不是热更新。每次改动后都要重建、重装并重启该 profile。
 
 ```sh
-cd dsh-interactive-ui
 pnpm install --frozen-lockfile
 pnpm -r build
-cd packages/dsh-plugin
-npm pack --pack-destination /tmp/iui-npm
-dsh plugin --profile kindergarten-demo add /绝对路径/cadence-aria-dsh-iu-plugin-0.1.0.tgz
+(
+  cd packages/dsh-plugin
+  pnpm run pack:plugin
+  dsh plugin --profile kindergarten-demo add "$PWD/dist/cadence-aria-dsh-iu-plugin-0.1.0.tgz"
+)
 ```
+
+此精简包不含 Studio 入口，不能用于 Studio 镜像或作为正式发布物。
 
 检查安装结果：
 
 ```sh
-# 应看到 @cadence-aria/dsh-iu-plugin 0.1.0，且没有 incompatible / skipping profile bundle
-dsh --profile kindergarten-demo --dump-config | grep -n -A2 'id: interactive-ui'
+# 分别核对已安装的版本与生效的配置行
+node -p "require(process.env.DSH_HOME + '/profiles/kindergarten-demo/node_modules/@cadence-aria/dsh-iu-plugin/package.json').version"
+dsh --profile kindergarten-demo --dump-config | grep -A1 "^- id: interactive-ui"
 ```
 
 说明：
@@ -77,7 +82,7 @@ examples/kindergarten/skills/
 
 ## 4. 配置真实模型与 MCP
 
-编辑 disposable profile 的 `cordis.patch.yml`。不要将真实密钥写进配置文件、命令行参数或日志。
+编辑 `$DSH_HOME/profiles/kindergarten-demo/cordis.patch.yml`。先按[案例的 MCP 启动说明](../examples/kindergarten/README.md)运行测试服务。下面假定 DSH 与 MCP 在同一台主机运行；不要把密钥值写进补丁、命令行或日志。
 
 ### 4.1 模型 provider
 
@@ -91,7 +96,7 @@ examples/kindergarten/skills/
         apiKeyEnv: DEEPSEEK_FLASH_API_KEY
         displayName: DeepSeek Flash Gateway
         api: openai-completions
-        baseURL: http://<gateway-host>/v1
+        baseURL: https://<gateway-host>/v1
         models:
           - id: deepseek-flash
             name: deepseek-flash
@@ -108,7 +113,7 @@ examples/kindergarten/skills/
 
 ### 4.2 幼儿园 MCP
 
-在**目标 preset**（通常为 `preset-standard`）的 `config.plugins` 中加入 `@deepseek-ai/dsh-mcp-client` 行。rc.3 拒绝对 preset 行做局部 `insert`，应重述该 preset 的完整配置，并在末尾加入：
+在**目标预设**（通常为 `preset-standard`）的 `config.plugins` 中增加 `@deepseek-ai/dsh-mcp-client`。先按 [README §2.5](../README.md#25-把业务-mcp-挂到目标预设) 导出并保留预设原有配置和插件行。rc.3 不能对预设行直接做 `insert`；以下是追加到插件列表末尾的片段，不能单独替换整份补丁：
 
 ```yaml
       - id: mcp-kindergarten
@@ -116,29 +121,29 @@ examples/kindergarten/skills/
         config:
           transport: streamable-http
           serverName: kindergarten
-          url: http://kindergarten-mcp:8080/mcp
+          url: http://127.0.0.1:18080/mcp
           headers:
-            Authorization: !!js '`Bearer ${process.getBuiltinModule("node:fs").readFileSync("/run/secrets/kg-mcp-token", "utf8").trim()}`'
+            Authorization: !!js '`Bearer ${process.getBuiltinModule("node:fs").readFileSync(process.env.KGMCP_TOKEN_FILE, "utf8").trim()}`'
           expandTemplates: false
           toolCallTimeoutMs: 20000
           closeTimeoutMs: 5000
           failOnStartupError: true
 ```
 
-这是 rc.3 实测可用的配置形式：
+本机示例在下方启动命令中传入凭据文件**路径**。容器实测使用相同的文件读取方式，地址与路径按部署环境调整：
 
 - 测试环境中 preset scope 使用 `${credential:...}` + `expandTemplates: true` 会报 `MCP credential templates require a credentials provider`；因此这里使用 `expandTemplates: false`，并让运行时从 0600 token 文件读取 Authorization。
-- `/run/secrets/kg-mcp-token` 换成你的实际只读 secret 文件路径；不要把 token 写入 `cordis.patch.yml`、报告或仓库。
+- DSH 和 MCP 分属不同容器时，`127.0.0.1` 指向 DSH 自己。改用共享网络上的服务地址（实测为 `http://kindergarten-mcp:8080/mcp`），让 DSH 以只读方式访问相同凭据，`KGMCP_TOKEN_FILE` 指向容器内的实际路径。
 - 如果目标部署提供 preset scope 可见的 credentials provider，可以改用 `${credential:...}` + `expandTemplates: true`，但仍不要把值写进配置。
-- 本案例 MCP 服务代码和启动说明见 `examples/kindergarten/mcp/`；工具白名单应包含 `student_enroll`、`request_status`、`parent_notice_send`。
+- 在目标会话确认发现了 `student_enroll`、`request_status`、`parent_notice_send`。Studio 的连接器白名单不是原生预设配置项。
 
 ## 5. 启动并验证原生会话
 
-在目标项目工作目录启动（DSH 拒绝 wildcard bind，需指定具体本机 IP）：
+进入第 3 节已放置业务 Skills 的项目根，确保 5273 空闲。若本机已有 Studio 在 5273 运行，不要同时启动两个宿主。以下命令与本机 MCP 示例使用同一凭据文件；如果你改了示例目录，须同步修改该路径。
 
 ```sh
-cd <项目根>
-dsh --profile kindergarten-demo web --host 127.0.0.1 --port 5273 --no-open
+export KGMCP_TOKEN_FILE="$HOME/.local/share/diu-kindergarten/token"
+test -s "$KGMCP_TOKEN_FILE" && dsh --profile kindergarten-demo --host 127.0.0.1 --port 5273 --no-open
 ```
 
 打开终端打印的带 token URL，选择项目工作目录作为 workspace。检查会话工具清单应包含：
@@ -149,23 +154,23 @@ dsh --profile kindergarten-demo web --host 127.0.0.1 --port 5273 --no-open
 - `mcp__kindergarten__request_status`
 - `mcp__kindergarten__parent_notice_send`
 
-如果端口/宿主名不同，按实际地址使用；不要在生产网络暴露无 token 的 Web 端口。
+只在本机使用终端打印的登录地址，不要把含令牌的地址复制到聊天、截图或报告。
 
 ## 6. 幼儿园三功能验收
 
-在同一个原生会话按顺序发送：
+只使用合成数据，例如「测试小沐、2022-08-20、小班、测试家长」。在同一个原生会话按顺序发送：
 
 ```text
 你好，我想登记一名新生入园小朋友的信息
 ```
 
-确认卡片后检查真实登记回执；然后继续：
+在卡片中填写登记字段，点击提交，检查确认面板中的字段，勾选适用警告并确认执行。等 MCP 返回实际登记和收件人编号后，在同一会话发送：
 
 ```text
 请查看刚才的入园登记信息
 ```
 
-确认只读查看卡，执行轨迹应使用原登记 `request_id` 调用 `mcp__kindergarten__request_status`；然后：
+查看卡只读，无需点击确认。核对轨迹是否使用原登记 `request_id` 调用了 `mcp__kindergarten__request_status`；然后发送：
 
 ```text
 给刚登记孩子的家长发一条入园提醒，先生成通知确认卡片，不要直接发送。
@@ -179,7 +184,7 @@ dsh --profile kindergarten-demo web --host 127.0.0.1 --port 5273 --no-open
 - 登记卡和回执卡保留在同一会话；
 - `request_status` 是只读查询，不重新登记；
 - 通知确认前不调用发送工具；
-- 所有字段/ID 来自真实 MCP 返回，测试只用合成数据。
+- 登记输入来自合成数据；业务编号与写入结果必须来自真实 MCP 回执。UI 操作成功只说明续接消息已投递。
 
 ## 7. 原生 Web 中的交互与接口边界
 

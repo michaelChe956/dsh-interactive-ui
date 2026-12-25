@@ -6,66 +6,39 @@
 
 ## 1. 前提
 
-- Harness Studio 服务端（`all-in-one` 或 `runtime` 模式），DSH 运行时为 `@deepseek-ai/dsh@0.2.2-rc.3`。
-- Node.js ≥ 24，用于构建和发布插件 npm 包。
-- 一个可访问的 npm registry（公共 npm、公司私有 registry 或本地 npm tarball 均可）。
-- 幼儿园案例 MCP 已启动；本文用 `http://kindergarten-mcp:8080/mcp` 或本地等价地址作为示例。
+- 已具备 Harness Studio 部署环境、运行时 `@deepseek-ai/dsh@0.2.2-rc.3` 和一个可用的模型。可选 `all-in-one` 或配对的 `api` + `runtime`。
+- 镜像构建器能访问 npm registry。使用公共发行版**不需要发布权限**。
+- 幼儿园案例的三份业务 Skill 和 MCP 来自 [DIU 仓库](../examples/kindergarten/README.md)，不是从 npm 安装。MCP 地址必须从 Studio 服务端可达。
+- 管理员需按操作具备 `skill:manage`、`mcp:manage`、`preset:manage` 权限；管理系统级资产另需 `system:manage`。
+
+推荐顺序：按 §3 准备镜像，按 §5–7 配置业务并拿到实际预设 ID，再按 §4 放行、重启，最后按 §8 验收。
 
 不修改 DSH 源码，也不在 Studio 容器里修改插件源码。
 
-## 2. 构建并发布 npm 包
+## 2. 安装与发布是两件事
 
-在 `dsh-interactive-ui` 仓库执行：
+**使用者**可直接进入 §3。若要在本地提取通用 UI Skill 并核对 Studio 入口，可在一个空目录执行：
 
 ```sh
-cd dsh-interactive-ui
+npm install --omit=dev --ignore-scripts --no-save @cadence-aria/dsh-iu-plugin@0.1.0
+node -p "require.resolve('@cadence-aria/dsh-iu-plugin/studio-entry')"
+node -p "require('@cadence-aria/dsh-iu-plugin/studio-entry.manifest').sha256"
+```
+
+第一个导出解析到 `dist/studio-entry.mjs`，第二个是 `dist/studio-entry.manifest.json`。在这个安装目录下读取 §5 的 Skill 文件，不要到最终 Studio 镜像里找完整的 npm 包。
+
+**只有维护者发布新版本时**才需构建 DIU 源码。使用 Node.js 24 和仓库指定的 pnpm，在 DIU 根目录执行：
+
+```sh
 pnpm install --frozen-lockfile
 pnpm -r build
-
-cd packages/dsh-plugin
-npm pack --pack-destination /tmp/iui-npm
+pnpm --filter @cadence-aria/dsh-iu-plugin test
+(cd packages/dsh-plugin && npm pack --dry-run)
 ```
 
-产物是 `cadence-aria-dsh-iu-plugin-0.1.0.tgz`，其中包含：
+公开发行由 [Release npm 工作流](../.github/workflows/release.yml) 负责。维护者在 GitHub Actions 配置对应 scope 的 `NPM_TOKEN`，确认 `packages/dsh-plugin/package.json` 是尚未发布的新版本，推送与之匹配的 `v<版本>` 标签。正式版使用 `latest`，预发布版使用 `next`。不要重新推送已发布的 `v0.1.0`，也不要对同版本同时手工发布。npm 新包可能有传播延迟，先核对 registry，再判断是否需要重跑。
 
-```text
-dist/studio-entry.mjs
-dist/studio-entry.manifest.json
-dist/index.js
-dist/client.js
-cordis.patch.yml
-skills/dsh-interactive-ui/SKILL.md
-```
-
-**正式环境和测试环境必须发布到 npm registry，再由镜像构建拉取固定版本：**
-
-```sh
-# 公共 npm 第一次发布 scoped 包通常需要 --access public
-npm publish --access public
-# 或发布到公司私有 registry：npm publish --registry <registry-url>
-```
-
-发布前确认 `packages/dsh-plugin/package.json` 的 `version`、包名和 registry 权限；发布新版本时同步更新镜像里的 `IUI_PLUGIN_PACKAGE` 以及 Harness Studio 配置中的 `version`、`sha256`。仓库本身不保存 npm token。
-
-仓库已提供与 `cadence-aria` 相同的 GitHub Actions 发布流程 `.github/workflows/release.yml`：
-
-1. 在 GitHub 仓库 `Settings → Secrets and variables → Actions` 新建 `NPM_TOKEN`，值使用有目标 scope 发布权限的 npm token（不要提交到仓库）；
-2. 确认 `@cadence-aria/dsh-iu-plugin` 的 `@cadence-aria` scope 归你的 npm 账号/组织所有；若不属于，需要先调整包名到自有 scope 并同步修改镜像和手册；
-3. 发布版本必须与 `packages/dsh-plugin/package.json` 的 `version` 一致，然后推送 tag：
-
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-工作流会执行 `pnpm install --frozen-lockfile`、`pnpm -r build`、插件测试、`npm pack --dry-run`，最后执行 `npm publish --access public`；预发布版本（版本含 `-`）自动使用 `next` dist-tag，正式版本使用 `latest`。发布后再由 Harness Studio 的 `make build-images` / Docker 构建从 registry 拉取。
-
-本地验证 npm 包可以独立安装（仅用于本地验证，不作为正式/测试环境构建来源）：
-
-```sh
-npm install --prefix /tmp/iui-install /tmp/iui-npm/cadence-aria-dsh-iu-plugin-0.1.0.tgz
-node -p "require.resolve('/tmp/iui-install/node_modules/@cadence-aria/dsh-iu-plugin/studio-entry')"
-```
+`pnpm run pack:plugin` 是原生 DSH 本地开发用的精简包，不含 Studio bridge，不能代替这里的 npm 发布物。
 
 ## 3. Harness Studio 镜像通过 npm 安装插件
 
@@ -74,7 +47,7 @@ node -p "require.resolve('/tmp/iui-install/node_modules/@cadence-aria/dsh-iu-plu
 - 默认执行 `npm install @cadence-aria/dsh-iu-plugin@0.1.0`；
 - 把包内 `dist/studio-entry.mjs` 复制为镜像中的 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`；
 - 把 `dist/studio-entry.manifest.json` 复制到同目录；
-- 可通过构建参数覆盖包规格（例如私有 registry 包或不同版本）；本地 tarball 仅用于本地验证：
+- 构建参数可指定同包的其他版本。Dockerfile 仍按 `@cadence-aria/dsh-iu-plugin` 解析导出，不会自动读取开发机的 `.npmrc`。私服认证须在构建阶段单独配置，勿把 token 写入镜像、仓库或构建参数。在包含 `harness-studio/` 的目录执行：
 
 ```sh
 # 正式/测试环境：从 npm registry 拉取固定版本
@@ -87,21 +60,19 @@ make -C harness-studio build-images \
 
 正式/测试镜像内不应挂载 `dsh-interactive-ui/packages/dsh-plugin/dist/studio` 源码目录；本地 tarball、本地 HTTP URL 或源码挂载只允许用于本地验证和开发。
 
-### 3.1 本地开发 HMR 专用方式
+### 3.1 本地开发与镜像模式
 
-本地开发需要改插件代码并立即看效果时，可以不重建镜像：
+标准部署使用 Harness Studio 仓库的 Dockerfile、Makefile 和 `deploy/compose`。下面的 `.podman-dev` 脚本、Compose 覆盖文件与 5273 代理是本次验收工作区的本地工具，**两个 Git 仓库都不包含这些文件**，普通使用者可跳到 §4。
 
-- 保持 `packages/dsh-plugin` 构建输出更新（如 `node scripts/build-studio.mjs` / `pnpm --filter @cadence-aria/dsh-iu-plugin build`）；
-- 仅在本地开发 compose 中把 `packages/dsh-plugin/dist/studio` 只读挂载到 `/opt/harness-studio/dsh-bridge/iui`；
-- 或把本地 `npm pack` 的 tarball 作为本地开发依赖安装。
+如需在自己的本机复现开发模式，在 DIU 工作区完成构建后，将 `packages/dsh-plugin/dist/studio` 只读挂载到运行时容器的 `/opt/harness-studio/dsh-bridge/iui`。将同目录下 `bridge.manifest.json` 的 `version`、`sha256` 同步到服务配置并重建运行时容器。恢复 npm 模式时撤销挂载并换回镜像对应清单。该开关**不提供 Node 插件源码热替换**；修改后要重新构建并加载。Studio Web 渲染器是独立的 `web/vendor/iui` 依赖，更新它需要同步 tarball、锁文件并重建前端。
 
-配套的 `.podman-dev` 本地栈（工作区根目录）已经拆成两个模式，通过一个开关切换：
+仅在带有上述本地工具的工作区根目录执行（`up` 使用已构建的镜像，不负责下载新版本）：
 
 ```sh
 # 默认 npm 模式：测试/生产语义，容器只用镜像内 npm 安装的插件，不挂载本地插件目录
 bash .podman-dev/bin/stack.sh up npm
 
-# 本地开发/HMR 模式：额外加载 compose.dev.yaml，挂载本地 packages/dsh-plugin/dist/studio
+# 开发模式：加载本地已构建的 bridge
 bash .podman-dev/bin/stack.sh up dev
 
 # 也支持环境变量：IUI_PLUGIN_MODE=dev bash .podman-dev/bin/stack.sh up
@@ -116,7 +87,7 @@ bash .podman-dev/bin/stack.sh up dev
 
 ## 4. 配置 Harness Studio 的 IUI bridge
 
-在 Harness Studio 服务端 YAML 中启用（示例中的摘要取自 npm 包 `dist/studio-entry.manifest.json`，版本变化必须同步）：
+先完成 §5–7。用 `GET /api/v1/presets` 或 `GET /api/v1/presets/{scope}/{code}/{version}` 取回启用版本的实际 `id`，不要填名称、编码或版本号。以下片段在含运行时的服务实例上生效：将两个占位符替换成实际 ID；示例摘要来自 npm `0.1.0`，升级后按新清单更新并重启。
 
 ```yaml
 runtime:
@@ -127,11 +98,8 @@ runtime:
       bridge_entry: /opt/harness-studio/dsh-bridge/iui/bridge.mjs
       version: "0.1.0"
       sha256: "ae52dfb7b1ef82c171638344a3aef517451a5d54426ea73167e0b189b58e0376"
-      tenant_ids:
-        - tenant-dev-1
-      preset_ids:
-        - preset-general
-        - preset_203fa8ee5fb42481c8ffd50c
+      tenant_ids: ["<目标租户ID>"]
+      preset_ids: ["<幼儿园预设ID>"]
 ```
 
 规则：
@@ -139,7 +107,7 @@ runtime:
 - `bridge_entry` 必须是绝对路径的普通可读文件，不能是符号链接；
 - `sha256` 必须等于文件实际 SHA-256，不匹配时服务拒绝启动；
 - `tenant_ids` 与 `preset_ids` 同时命中才为对应会话开放卡片工具；
-- `all-in-one` / `runtime` 模式不需要设置 `ui.agent_dispatch_enabled`；只有拆分部署的 `api` 模式在配对运行时 consumer 时才设置它。
+- 在 `all-in-one` / `runtime` 不要设置 `ui.agent_dispatch_enabled: true`。拆分部署时，仅在 API 实例配置 `ui.agent_dispatch_enabled: true`，并保证已放行的 runtime 与之共享 MySQL 和 Redis；否则 Agent 动作无法续接。
 
 ## 5. 导入 Skills
 
@@ -150,25 +118,26 @@ runtime:
 3. `examples/kindergarten/skills/kindergarten-enrollment-view/SKILL.md`；
 4. `examples/kindergarten/skills/kindergarten-parent-notice/SKILL.md`。
 
-每份 Skill 使用独立的不可变 `content_version`；不要原地覆盖已发布版本。记录导入响应中的 `scope_type`、`code`、`content_version`、`content_hash`，并确认目标 Agent 实际读取到了对应版本。
+四份文件的 frontmatter 都没有 `version`，导入时须显式传入不可变的 `content_version`。例如通用 UI `1.0.1`、登记 `1.1.0`、查看及通知各 `1.0.0`。JSON 导入的 `content` 使用文件全文，`code` 可取 frontmatter 中的 `name`，`scope_type` 选 `tenant` 或有权限的 `system`。记录响应的 `scope_type`、`code`、`content_version`、`content_hash`，用管理页或 `PUT /api/v1/admin/skills/{scope}/{code}/{version}/status` 启用。
 
 ## 6. 配置幼儿园测试 MCP
 
-示例 MCP 的启动方式见 [`examples/kindergarten/README.md`](../examples/kindergarten/README.md)。在 Studio 创建或更新一个连接器：
+先按[案例说明](../examples/kindergarten/README.md)启动服务。创建连接器用 `POST /api/v1/admin/mcp-connectors`，更新用 `PUT /api/v1/admin/mcp-connectors/{id}` 并携带 `expected_revision`。
 
 | 字段 | 值 |
 |---|---|
+| `code`、`name` | 例如 `kindergarten-mcp`、幼儿园测试服务 |
 | `transport` | `streamable_http` |
-| `endpoint_url` | `http://kindergarten-mcp:8080/mcp`（本地按实际地址替换） |
+| `endpoint_url` | 例如共享网络的 `http://kindergarten-mcp:8080/mcp`，不要把宿主机的 `127.0.0.1` 直接填给容器 |
 | `auth_mode` | `static_bearer` |
-| secret | bearer token 放在 Studio 加密凭据中，不写入 Skill、preset、普通配置或日志 |
-| `tool_policy.allowlist` | `student_enroll`、`request_status`、`parent_notice_send` |
+| `secret.token` | 通过凭据管理界面设置 MCP 使用的令牌，不写入 Skill、预设、普通配置或日志 |
+| `tool_policy.allowlist` | 字符串数组 `["student_enroll", "request_status", "parent_notice_send"]` |
 
-启用后执行探活，记录连接器实际 `id` 与 `revision`。模型看到的 MCP 工具名可能是连接器前缀别名；执行前以实际工具清单和调用轨迹为准，不要假定 catalog code 就是模型工具名。
+部署优先使用 HTTPS。仅限隔离的本地 HTTP 环境，须显式允许 `security.egress.allow_insecure_http`，私网目的地址只为该服务配置最小的 `allowed_cidrs`。启用后执行 `POST /api/v1/admin/mcp-connectors/{id}/probe`，复核三个工具，记录连接器 `id` 与 `revision`。
 
 ## 7. 装配同一个预设
 
-在目标 preset 中保持三者在同一 scope：
+在预设管理页创建、发布并启用目标预设。可用 `POST /api/v1/admin/presets` 创建，使用 `PUT /api/v1/admin/presets/{scope}/{code}` 发布新版本。系统预设只引用系统资产；租户预设可引用其有权使用的资产。
 
 - `required_skills`：通用 UI Skill + 三份幼儿园业务 Skill；
 - `default_mcp_ids`：上一步的幼儿园 MCP 连接器 ID；
@@ -183,7 +152,7 @@ runtime:
 
 ## 8. 幼儿园案例验收
 
-在 Studio 中新建会话，选择幼儿园预设，然后依次发送：
+只用合成数据，例如「测试小沐、2022-08-20、小班、测试家长」，出生日期为 `YYYY-MM-DD`。新建会话、选择幼儿园预设，在同一会话中依次发送：
 
 ```text
 你好，我想登记一名新生入园小朋友的信息
@@ -221,7 +190,7 @@ runtime:
    - 第一轮 Agent 生成「新生入园信息登记 · 全组件登记卡」；
    - 卡片支持内联和全屏；四个顶层字段 `child_name`、`birth_date`、`class_name`、`guardian_name` 可直接编辑；
    - 点击「确认提交」后先出现确认面板，列出将发回 Agent 的字段值与动作警告；
-   - 用户确认后 Agent 才调用真实 MCP 的 `student_enroll`，生成保留原卡并新增「新生入园登记回执」，回执含真实 `enrollment_id`、`recipient_id`。
+   - 用户确认后 Agent 才调用真实 MCP 的 `student_enroll`，保留原卡并新增「新生入园登记回执」，回执含真实 `enrollment_id`、`recipient_id`。
 2. **入园登记信息查看**
    - Agent 使用原登记 `request_id` 只读调用 `request_status`；
    - 生成「入园登记信息查看」卡，只提供全屏/返回本地动作，不产生新登记或通知；
@@ -241,16 +210,16 @@ Studio 前端对交互卡片的实现位于 `web/src/components/agent/UISurfaceE
 - 实时 SSE 的 `ui_created` / `ui_updated` / `ui_closed` / `ui_operation` 只是通知；卡片本体始终以回源快照为准，避免旧事件覆盖新版本；
 - 版本低于已见版本时忽略；连接断开或重新聚焦时重新回源；
 - `ui_closed` 或 `ui_write_enabled=false` 时退化为只读摘要，不装配可写端口；
-- `view.modes` 决定内联/全屏能力；`expand`、`collapse`、`reset` 是纯浏览器本地动作，不调用 Go API、不发 HTTP、不唤醒 Agent 回合。
+- `view.modes` 声明内联/全屏能力，展开和收起仅改变本地显示。整卡还原会先提示，确认后通过 `PATCH` 保存 `resetAll`，不创建 Agent 回合。
 
 ### 10.2 Agent 动作与确认
 
 `agent` 类动作（如 `submit`、`send`）必须经过预检和用户确认：
 
 1. 用户点击卡片动作；
-2. 前端调用 `POST .../ui/surfaces/{surface_id}/prepare`，携带 `actionId`、`baseRevision`、`input`；
-3. 展示确认面板：服务端返回的 `summary`、`issues`、`warnings`、`confirmation_ref` 与过期时间；同时显示将发回的字段投影（由动作的 `read` 白名单决定，不是整张卡片数据）；
-4. 用户确认（如有警告需勾选确认）后，调用 `POST .../ui/surfaces/{surface_id}/actions`，请求体包含 `operationId`、`actionId`、`baseRevision`、`input`、`confirmationRef`、`acknowledgedWarningIds`，请求头 `Idempotency-Key` 必须与 `operationId` 逐字相同；
+2. 保存未提交的草稿，用最新版本调用 `POST .../ui/surfaces/{surface_id}/prepare`，携带 `actionId`、`baseRevision` 和可选的 `input`；
+3. 面板展示 `summary`（含 `read` 选出的投影）、`issues`、`warnings` 与到期倒计时。`confirmation_ref` 只供后续请求使用，不给用户展示；
+4. 用户确认后，调用 `POST .../ui/surfaces/{surface_id}/actions`，带上同版 `actionId`、`baseRevision`、相同输入、新的 `operationId`，将预检响应的 `confirmation_ref` 作为执行请求的 `confirmationRef`；有警告时提交 `acknowledgedWarningIds`。`Idempotency-Key` 必须等于 `operationId`。缺省字段不要传显式 `null`。
 5. 状态通过 `ui_operation` SSE 或 `GET .../operations/{operation_id}` 推进：`pending`、`succeeded`、`partial`、`failed`、`unknown`；
 6. 后端将获准投影封装为 `IUI_AGENT_ACTION/1` 文本，作为续接回合送回**同一 Agent**；Agent 读取适用 Skill、调用 MCP 工具，然后用 `ui_present`/`ui_update` 回写结果卡。
 
@@ -262,7 +231,7 @@ Studio 前端对交互卡片的实现位于 `web/src/components/agent/UISurfaceE
 
 ## 11. 后端 API 怎么做
 
-Harness Studio 的统一入口为 `/api/v1`（本地 5273 代理前缀可以是 `/hs-api/v1`）。会话、回合、事件和交互卡片接口都使用 Bearer JWT、租户/用户归属校验与六字段响应包络。卡片接口基址为：
+服务端路由前缀为 `/api/v1`。浏览器以 `harness-config.json` 的 `apiBase` 为准，本次 5273 代理使用 `/hs-api/v1`，不是另一套后端路由。使用 Bearer JWT 并校验租户、用户和会话归属。JSON 接口返回六字段包络，成功订阅 SSE 则返回 `text/event-stream`。卡片接口基址为：
 
 ```text
 /api/v1/conversations/{conversation_id}/ui/surfaces/{surface_id}
@@ -270,15 +239,15 @@ Harness Studio 的统一入口为 `/api/v1`（本地 5273 代理前缀可以是 
 
 | 方法 | 路径 | 作用与关键参数 |
 |---|---|---|
-| `POST` | `/api/v1/conversations` | 创建会话；选择预设后继承模型、Skills 与 MCP；本期测试预设版本 `kindergarten_collector` v16 |
-| `POST` | `/api/v1/conversations/{id}/turns` | 发送普通用户消息；启动 Agent 回合 |
+| `POST` | `/api/v1/conversations` | 带 `Idempotency-Key` 和 `preset: {scope_type, code}`，使用当前启用的版本；v16 只是实测环境的版本 |
+| `POST` | `/api/v1/conversations/{id}/turns` | 新的 `Idempotency-Key` 和 `text` 用于发起普通用户回合 |
 | `GET` | `/api/v1/conversations/{id}/events` | 读取已提交的持久化事件（分页 `after`、`limit`） |
 | `GET` | `/api/v1/conversations/{id}/events/stream` | 订阅 SSE 实时事件（含 `ui_created`、`ui_updated`、`ui_closed`、`ui_operation`、工具/回合事件） |
 | `GET` | `.../ui/surfaces/{surface_id}` | 读取卡片公开快照：`surfaceId`、`revision`、`status`、`title`、`summary`、`view`、`data`、`actions[]`、`validation`、`receipts`、`tool_outcome` |
-| `PATCH` | `.../ui/surfaces/{surface_id}` | 按 `mutationId` 幂等保存差量；必须带 `Idempotency-Key`，入参 `baseRevision`、`mutationId`、`changes[]` |
+| `PATCH` | `.../ui/surfaces/{surface_id}` | 按 `mutationId` 幂等保存差量；`Idempotency-Key` 必须等于 `mutationId`，入参 `baseRevision`、`mutationId`、`changes[]` |
 | `POST` | `.../ui/surfaces/{surface_id}/prepare` | 动作预检；入参 `actionId`、`baseRevision`、`input`，返回 `prepare_id`、`summary`、`issues[]`、`warnings[]`、`confirmation_ref` 等，不改卡片版本 |
 | `POST` | `.../ui/surfaces/{surface_id}/actions` | 受理动作；必须带与 `operationId` 逐字相同的 `Idempotency-Key`，返回 `202` 与操作记录 |
-| `GET` | `.../ui/surfaces/{surface_id}/operations/{operation_id}` | 查询动作终态；未知返回 `unknown`，不能按失败处理 |
+| `GET` | `.../ui/surfaces/{surface_id}/operations/{operation_id}` | 查询当前操作状态，可能仍为 `pending`；结果未知为 `unknown`，不能按失败处理 |
 | `GET` | `/api/v1/conversations/{id}/trajectory` | 查看会话运行轨迹（技能读取、卡片工具调用、MCP 工具调用） |
 
 实现约束：
@@ -290,7 +259,7 @@ Harness Studio 的统一入口为 `/api/v1`（本地 5273 代理前缀可以是 
 
 ## 12. API 怎样对上 MCP
 
-Studio 中唯一合法业务访问路径是：
+本案例的登记和通知两项写入走以下路径。只读查看由普通对话直接触发 `request_status`，不需要点击确认。`ui_receipt` 的 `succeeded` 只证明续接回合已受理；业务是否成功看 MCP 返回和业务记录。
 
 ```text
 卡片确认 → 后端受理动作 → 同一 Agent 续接回合 → 适用业务 Skill → Studio MCP connector / relay → 业务 MCP 工具 → ui_present/ui_update 回执
@@ -300,8 +269,8 @@ Studio 中唯一合法业务访问路径是：
 
 1. **创建 MCP connector**：`transport=streamable_http`，`endpoint_url` 指向 MCP 的 `/mcp`，`auth_mode=static_bearer`，bearer 凭据放入 Studio 加密 secret；设置 `tool_policy.allowlist` 为实际业务工具集合（本案例为 `student_enroll`、`parent_notice_send`、`request_status`）。
 2. **绑定到同一个 preset**：preset 的 `default_mcp_ids` 引用 connector ID，`required_skills` 同时引用 UI Skill 与业务 Skills。
-3. **打开 IUI bridge 放行**：服务端 YAML 配置 `runtime.dsh.iui.enabled=true`、`bridge_entry` 指向镜像安装的 `studio-entry.mjs`（通常复制为 `bridge.mjs`）、`sha256` 与 manifest 一致，并把租户和 preset 加入 `tenant_ids`/`preset_ids` 放行列表。
-4. **运行时工具命名**：Studio 会为 MCP 原始工具加连接器前缀。本次实际模型看到的是 `mcp__kindergarten-mcp_2f2df8__student_enroll`、`...__request_status`、`...__parent_notice_send`；Skill 不能硬编码前缀，只应描述原始业务工具语义，模型按当前可见工具清单选择；如需确认，查看会话 `trajectory`。
+3. **打开 IUI bridge 放行**：服务端 YAML 配置 `runtime.dsh.iui.enabled=true`、`bridge_entry` 指向镜像中的 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`、`sha256` 与 manifest 一致，并把租户和 preset 加入 `tenant_ids`/`preset_ids` 放行列表。
+4. **运行时工具名**：例如 `mcp__<连接器别名>__student_enroll`。Skill 描述原始工具语义，不固定前缀。模型从本轮可见清单选取实际名称，开发者通过轨迹核对。
 5. **写操作幂等**：卡片 `operationId` 决定一次 UI 动作续接；业务 MCP 写操作另带业务 `request_id`（登记、通知各自独立）；超时/断连时使用同一 `request_id` 调用 `request_status` 只读核对，不自动重发、不换键。
 
 ## 13. Skills 编排怎么组织
@@ -323,12 +292,9 @@ Studio 中唯一合法业务访问路径是：
 4. **DSH 原生侧放置**：通用 UI Skill 由插件 runtime 自动注册；三份业务 Skill 放到目标项目 `.dsh/skills/<name>/SKILL.md`；目标 preset 挂载同一个业务 MCP connector。
 5. **验收看实际轨迹**：不要只看 catalog 勾选成功；用 `trajectory` 或 DSH 会话日志确认模型实际读取了所需 Skill、看到了对应 MCP 工具别名并调用了正确工具。本次 Studio 会话读取了 `kindergarten-enrollment`、`dsh-interactive-ui`、`kindergarten-enrollment-view`、`kindergarten-parent-notice`；DSH 会话也读取了同样四份。
 
-## 14. 本地开发机模式切换（实现记录）
+## 14. 本地模式的验收边界
 
-- 默认 `npm` 模式：镜像构建时从 npm registry 安装 `@cadence-aria/dsh-iu-plugin@0.1.0`；运行时容器不挂载本地插件目录，适合测试/生产语义；
-- `dev` 模式：通过 `.podman-dev/compose.dev.yaml` 挂载本地 `dsh-interactive-ui/packages/dsh-plugin/dist/studio` 到 `/opt/harness-studio/dsh-bridge/iui:ro`，用于本地改动后快速验证；
-- 两种模式的切换命令和摘要同步见 §3.1；实测 `stack.sh up dev` 后容器挂载列表包含 `/opt/harness-studio/dsh-bridge/iui`，`stack.sh up npm` 后该挂载消失，5273 和 `14051/healthz` 均正常；
-- 本地 `dist/studio/bridge.mjs` 必须由 `packages/dsh-plugin` 重新构建生成；`stack.sh` 会先校验本地文件与 manifest 的 `version`/`sha256` 一致，再同步配置。配置不一致时服务拒绝启动，不能通过跳过校验绕过。
+§3.1 的开关验证了 `dev` 有本地挂载、`npm` 无本地挂载，两种模式均校验清单并在 5273 启动。三项真实业务验收在 `npm` 模式进行。
 
 ## 15. 常见问题
 

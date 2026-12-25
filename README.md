@@ -2,15 +2,19 @@
 
 本仓库提供通用交互卡片插件（`ui_present` / `ui_update` / `ui_close`）与随包发行的通用 UI Skill `dsh-interactive-ui`。本指南说明怎样把**通用 UI Skill、业务 Skills、业务 MCP 工具**装到**同一个 Agent**，以及怎样证明模型在本轮确实读取、调用了它们。
 
+第一次使用？先选下面对应宿主的手册。插件负责显示卡片和接续对话，业务逻辑由你提供的 Skills 与 MCP 实现。示例文件仅在[源码仓库](examples/kindergarten/README.md)中，不随 npm 包安装。
+
+**版本说明**：本文安装命令使用已验证的 npm `0.1.0` 和 DSH `0.2.2-rc.3`。`main` 另含会话重新加载后的投递核对和超限后重新预检修复；不要把源码分支的行为当成已发布包的保证。
+
 - [Harness Studio 标准使用手册](docs/harness-studio-guide.md)：通过 npm 安装 `@cadence-aria/dsh-iu-plugin`，装配幼儿园三功能案例，包含前端交互、后端 API、MCP 对接与 Skills 编排说明。
 - [官方 DSH 原生使用手册](docs/dsh-guide.md)：在 DSH `0.2.2-rc.3` Web profile 中安装 npm 插件并运行幼儿园案例。
 - [幼儿园案例双宿主测试报告](docs/kindergarten-case-test-report.md)：2026-12-25 使用 npm 发布包在 Harness Studio 与官方 DSH 原生 Web 的实测结果与证据摘要。
 
 | 标记 | 含义 |
 |---|---|
-| **[实测]** | 在锁版 `@deepseek-ai/dsh@0.2.2-rc.3` 的真实 Web profile 里跑通（P0 / P2a / P2b 证据，见 §7） |
+| **[实测]** | 已在指定版本上实际运行；环境和覆盖边界见 §7 |
 | **[源码]** | 键名、字段与校验规则取自对应源码，未做运行验证 |
-| **[契约]** | 设计与计划规定的目标行为，由后续任务落地；接入前以所部署版本的实际行为为准 |
+| **[契约]** | 接入方须遵守的行为约定，不代表所有业务都会自动满足 |
 
 ## 0. 三条前提
 
@@ -39,10 +43,12 @@
 ### 2.1 新建 Web profile
 
 ```sh
-# 建议先用一次性 DSH_HOME，避免写到用户真实 ~/.dsh
-export DSH_HOME=<一次性目录>/dsh-home
-dsh --version                                     # 必须是 0.2.2-rc.3
-dsh --profile <ui-profile> --from-default-profile web --dump-config > dump.initial.yml
+# 只在首次创建时运行；后续命令在同一个终端使用该目录
+umask 077
+DSH_HOME=$(mktemp -d)
+export DSH_HOME
+dsh --version
+dsh --profile kindergarten-demo --from-default-profile web --dump-config > "$DSH_HOME/initial.yml"
 ```
 
 - **不要对已有配置的 profile 使用 `--from-default-profile`。** rc.3 对该参数的说明是 "replace a custom profile with a fresh copy of a shipped profile template"，执行即用模板覆盖整个 profile。profile 已存在时省略它。
@@ -51,25 +57,20 @@ dsh --profile <ui-profile> --from-default-profile web --dump-config > dump.initi
 
 ### 2.2 安装 UI 插件
 
+在刚创建的 profile 内从 registry 安装，不需要克隆插件源码。
+
 ```sh
-# 仓库根目录：兄弟包的 dist/ 不入库，须先构建
-pnpm install --frozen-lockfile && pnpm -r build
-cd packages/dsh-plugin
-pnpm run build            # tsc + host + client + studio 四步
-pnpm run pack:plugin      # → dist/cadence-aria-dsh-iu-plugin-0.1.0.tgz
-tar -tzf dist/cadence-aria-dsh-iu-plugin-0.1.0.tgz             # 恰 6 个条目，含 package/skills/dsh-interactive-ui/SKILL.md
-tar -xzOf dist/cadence-aria-dsh-iu-plugin-0.1.0.tgz package/package.json | jq -c '{engines, files}'
-# {"engines":{"dsh":"0.2.2-rc.3"},"files":["dist","cordis.patch.yml","skills/"]}
-sha256sum dist/cadence-aria-dsh-iu-plugin-0.1.0.tgz             # 与交付记录核对
-dsh plugin --profile <ui-profile> add /绝对路径/cadence-aria-dsh-iu-plugin-0.1.0.tgz
-dsh --profile <ui-profile> --dump-config | grep -n -A1 'id: interactive-ui'
+dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.0
+dsh --profile kindergarten-demo --dump-config | grep -A1 "^- id: interactive-ui"
 ```
+
+本地开发可以另用 `pnpm run pack:plugin`，它生成的是原生 Web 专用精简包，不包含 Studio 入口。不要把该包当作正式 npm 发行物；本地构建步骤见[原生手册](docs/dsh-guide.md)。
 
 安装后的判据 **[实测]**：
 
-- `dsh plugin add` 退出码 0，输出 `+ @cadence-aria/dsh-iu-plugin 0.1.0`。其中的 `Packages awaiting approval: @cadence-aria/dsh-iu-plugin (tarball) skills` 与 `Run "pnpm approve" …` 只是 pnpm 12 的提示，不需要执行 `pnpm approve`。
+- 安装成功，且 profile 的 `node_modules` 下有 `@cadence-aria/dsh-iu-plugin`。不要只根据安装日志判断插件是否加载。
 - stderr 没有 `skipping profile bundle` / `incompatible with dsh`；`--dump-config` 里 `interactive-ui` 顶层行恰好 1 个，且位于 `# == @cadence-aria/dsh-iu-plugin` 层。
-- 已安装目录 `$DSH_HOME/profiles/<ui-profile>/node_modules/@cadence-aria/dsh-iu-plugin/` 下有 `skills/dsh-interactive-ui/SKILL.md`，其 SHA-256 为 `cc8af14ae7400255c6e51638e67985696ba676322d1e848092dbb011b4f0e09b`。
+- 已安装目录 `$DSH_HOME/profiles/kindergarten-demo/node_modules/@cadence-aria/dsh-iu-plugin/` 下有 `skills/dsh-interactive-ui/SKILL.md`，其 SHA-256 为 `cc8af14ae7400255c6e51638e67985696ba676322d1e848092dbb011b4f0e09b`。
 
 `engines.dsh` 必须是精确字面量 `"0.2.2-rc.3"`（包内已如此声明）。rc.3 的兼容性判定 **[实测]**：
 
@@ -94,15 +95,15 @@ dsh --profile <ui-profile> --dump-config | grep -n -A1 'id: interactive-ui'
 启动与定位：
 
 ```sh
-dsh --profile <ui-profile>          # stdout 应有 {"plugin":"interactive-ui","event":"native_started","tools":3,…}；Skill 登记在其后异步完成
-F=$DSH_HOME/profiles/<ui-profile>/node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md
+# 在启动前核对已安装文件；业务配置完成后按原生手册 §5 启动
+F="$DSH_HOME/profiles/kindergarten-demo/node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md"
 sha256sum "$F"                      # cc8af14a…（原始字节，5884 字节）
 # 正文 = 去掉 frontmatter 后 trim()，与宿主登记的 content 同规则
 node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8").replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/,"").trim();console.log(require("crypto").createHash("sha256").update(s).digest("hex"), s.length)' "$F"
 # 685eeff9e1c1cc20488b46a9633467f1999557ac770e127ff35c51888b645057 3172
 ```
 
-在目标 Agent 的 scope 核对（用一个只读观察插件：`inject` 只声明 `tools`，其余服务一律 `ctx.get()`；P0 / P2b 的做法见其报告）。先轮询到 `skills.get` 返回非 `undefined`，再做下表检查：
+一般接入只需按 §2.6 查看实际轨迹。开发宿主扩展时，可选用只读观察插件核对目标 Agent 的 scope：等待 `skills.get` 返回非 `undefined` 后再比较正文。
 
 | 检查 | 期望 |
 |---|---|
@@ -134,7 +135,7 @@ description: <一句话说明意图与适用场景>
 规则 **[实测]**：
 
 - 文件系统 provider 以 frontmatter 的 `name` 为准，目录名不参与。`name` 必须匹配 `^[a-z0-9]+(?:-[a-z0-9]+)*$`，`description` 必须是非空字符串；不合法的文件只记一条 warning（`skill file <path> ignored: …`）后**静默跳过**，不会出现在目录里。
-- 项目根要能被识别为项目根（P0 / P2b 的实测目录都做了 `git init`）。其他可用根与同层优先级（源码阅读，未逐项实测）：`.dsh/skills` 100 < `.agents/skills` 200 < 运行时登记 250 < `customSkillDirs` 300 < `<DSH_HOME>/skills` 400 < `~/.agents/skills` 500 < 随发行 600。读取时先合并全局层与 scope 链，**更近 scope 的同名项直接覆盖**。
+- 项目根要能被识别为项目根（示例使用 `git init`）。其他可用根与同层优先级（源码阅读，未逐项实测）：`.dsh/skills` 100 < `.agents/skills` 200 < 运行时登记 250 < `customSkillDirs` 300 < `<DSH_HOME>/skills` 400 < `~/.agents/skills` 500 < 随发行 600。读取时先合并全局层与 scope 链，**更近 scope 的同名项直接覆盖**。
 - 项目根里的 Skill 对**每个**在该目录工作的预设 Agent 都可见（目标预设之外的预设同样看得到）。项目根不是权限边界；私有业务用专用项目根，或改用 Studio。不要靠同名覆盖做隔离。
 
 ### 2.5 把业务 MCP 挂到目标预设
@@ -143,20 +144,19 @@ description: <一句话说明意图与适用场景>
 
 **不要对预设行用 `insert`。** rc.3 会拒绝：`patch insert: entry "preset-standard" is not a group`。**[实测]**
 
-可行做法有两种：按 id **整体重述目标预设行的 `config`**（保留原有全部行，再追加 MCP 行；Web 编辑器保存预设编辑时就是这样写的），或另声明一个独立的业务预设（同样要带上 `skill-filesystem`、`tool-skill` 等必要行；此变体 P0 未实跑）。
+可行做法有两种：按 id **整体重述目标预设行的 `config`**（保留原有全部行，再追加 MCP 行；Web 编辑器保存预设编辑时就是这样写的），或另声明一个独立的业务预设（同样要带上 `skill-filesystem`、`tool-skill` 等必要行；此变体未实测）。
 
-第一步，从当前组合结果里取出目标预设的行块（P0 实际执行的命令）：
+第一步：从新建的 Web profile 中提取完整预设，保留原来的 Skill 和工具加载行。以下以 `preset-standard` 为例。
 
 ```sh
-dsh --profile <ui-profile> --dump-config > dump.yml
-START=$(grep -n '^- id: preset-standard$' dump.yml | head -1 | cut -d: -f1)
-END=$(awk -v s=$START 'NR>s && /^(- id: |# ==)/{print NR; exit}' dump.yml)
-sed -n "${START},$((END-1))p" dump.yml > preset-standard.block.yml
+dsh --profile kindergarten-demo --dump-config |
+  awk '/^- id: preset-standard$/ {found=1} found && /^(- id: |# ==)/ && !/^- id: preset-standard$/ {found=0} found' > "$DSH_HOME/preset-standard.yml"
+test -s "$DSH_HOME/preset-standard.yml"
 ```
 
-第二步，在 `$DSH_HOME/profiles/<ui-profile>/cordis.patch.yml` 里按 id 重述该预设，`config` 部分原样粘贴行块内容，并在 `plugins` 列表末尾追加 MCP 行。缩进以 `--dump-config` 的输出为准（`plugins` 下的行缩进 6 格）。
+第二步：编辑 `$DSH_HOME/profiles/kindergarten-demo/cordis.patch.yml`，按 id 重述该预设。保留原有 `config` 和 `plugins`，把下面选定的一行 MCP 插件及其配置附加到 `plugins` 的末尾。不要直接用片段覆盖整份配置。
 
-本机受信服务器（stdio，P0 实测）：
+本机受信服务器（stdio，实测）：
 
 ```yaml
 - id: preset-standard
@@ -180,7 +180,7 @@ sed -n "${START},$((END-1))p" dump.yml > preset-standard.block.yml
           failOnStartupError: true
 ```
 
-远程服务器（`streamable-http`，键名取自 rc.3 `dsh-mcp-client` 的配置 schema，**P0 未实测**）：
+远程服务器（`streamable-http`，需要该预设能访问凭据服务）。**幼儿园案例**的实测预设不具备此服务，使用[原生手册 §4.2](docs/dsh-guide.md) 的只读凭据文件配置。
 
 ```yaml
       - id: mcp-<biz>
@@ -198,39 +198,30 @@ sed -n "${START},$((END-1))p" dump.yml > preset-standard.block.yml
 ```
 
 - `serverName` 须匹配 `/^[A-Za-z0-9_-]{1,32}$/`，在同一作用域内唯一。模型看到的工具名是 `mcp__<serverName>__<原始工具名>`。其中干净原始名下的 `mcp__<serverName>__<原始工具名>` 为 **[实测]**；`serverName` 正则，以及"原始名含 `[A-Za-z0-9_-]` 以外的字符或超过 64 字符时归一化并追加 12 位十六进制摘要"的规则来自 rc.3 `dsh-mcp-client` 源码，为 **[源码]**、未实测。
-- 凭据不写进 Skill，也不以明文写进补丁：用 `${credential:引用名}` 代替（引用名匹配 `[A-Za-z_][A-Za-z0-9_]*`），并开启 `expandTemplates: true`，由宿主的凭据服务在运行时解析；缺少凭据服务或引用未配置时连接失败。
+- 凭据不写进 Skill，也不以明文写进补丁：仅当当前预设有凭据服务时用 `${credential:引用名}` 代替（引用名匹配 `[A-Za-z_][A-Za-z0-9_]*`），并开启 `expandTemplates: true`，由宿主的凭据服务在运行时解析；缺少凭据服务或引用未配置时连接失败。
 - **不要把业务 MCP 行放到 profile 顶层，也不要放进 UI 插件自己的 `cordis.patch.yml`。** 顶层登记会被本 profile 全部预设的 Agent 继承，业务工具就泄漏给了不该有它的预设，也不再是"同一个 Agent"的作用域。
 - 预设内若有专属服务行，按架构文档为该服务设置 `isolate` realm；供消费的 `tools`、`skills` 注册表不要隔离。
 
 第三步，核对组合结果：
 
 ```sh
-dsh --profile <ui-profile> --dump-config > dump.final.yml   # exit 0，stderr 0 行
-grep -n -A3 'id: mcp-<biz>' dump.final.yml                  # 应只出现在目标预设的 config.plugins 内
+# 把 mcp-kindergarten 替换为实际 MCP 配置的 id。不输出凭据。
+dsh --profile kindergarten-demo --dump-config | grep -n "id: mcp-kindergarten"
 ```
 
 ### 2.6 核验：同一个 Agent 看到全部三类资产
 
-启动 `dsh --profile <ui-profile>`，在目标预设新建会话跑一轮"读业务 Skill → 建卡 → 调业务 MCP"，再续接一个回合，逐项记录。前六行是 P0 最终轮的实测形状；最后一行是目标形状，依赖 §4 的动作契约。
+按[原生手册](docs/dsh-guide.md)启动，从项目工作目录创建会话。先要求登记，检查卡片并明确确认，再查看只读结果。每一步都要区分模型已看到的工具、实际调用的工具和真正的业务回执。
 
 | 检查 | 期望 |
 |---|---|
-| Agent 的预设 **[实测]** | `composedPreset` 为目标预设；续接回合仍是同一 Agent、同一根会话（P0 的续接由手工 `followup()` 触发，见下方依赖说明） |
-| 目标 Agent 的工具清单 **[实测]** | `ui_present`、`ui_update`、`ui_close`、`skill` 与 `mcp__<biz>__<tool>`（P0：47 个工具定义；模型首个请求 38 个工具） |
+| Agent 的预设 **[实测]** | `composedPreset` 为目标预设；点击确认后的续接仍在同一 Agent、同一根会话 |
+| 目标 Agent 的工具清单 **[实测]** | `ui_present`、`ui_update`、`ui_close`、`skill` 与 `mcp__<biz>__<tool>` |
 | 目标 Agent 的 Skill 目录 **[实测]** | `dsh-interactive-ui`（runtime/runtime）与业务 Skill（project-dsh/filesystem）；目录只含 `name` 与 `description` |
 | 另一预设的 Agent（同一工作目录）**[实测]** | 有 UI 工具与 Skill，**没有**业务 MCP 工具 |
-| 会话轨迹 **[实测]** | `skill-catalog` 目录消息 → `tool/call skill {"name":"dsh-interactive-ui"}` → `tool/call skill {"name":"<business-skill>"}` → `tool/call ui_present` → `tool/call mcp__<biz>__<tool>`（带 `request_id`）→ 对应 `tool/result` |
+| 会话轨迹 **[实测]** | 有通用 UI 与对应业务 Skill 的实际读取，`ui_present` 创建登记卡；用户确认后才调用业务写工具，检查对应的 `tool/result` |
 | `skill` 工具返回的正文 **[实测]** | 两份 Skill 的内嵌正文哈希分别等于登记正文与项目文件正文（通用 UI Skill 为 `685eeff9…`） |
-| 卡片点击续接 **[契约]** | 同一会话内新增一个回合，续接文本是 §4 的 `IUI_AGENT_ACTION/1` 五键文本，业务 MCP 收到的 `request_id` 等于其中的 `operationId` |
-
-**卡片点击续接依赖 §4 的动作契约**，即原生 P3a/P3b、Studio P4a/P5a 落地之后的构建才成立。在那之前的构建里：
-
-- 原生点击卡片按钮，投递给 Agent 的是旧文本：`来自卡片「<卡片标题>」的继续请求：` 加逐行字段（`packages/dsh-plugin/src/host/service.ts` 的 `deliveryFor`），文本里没有 `operationId`。
-- Studio 投递的是旧文本：`请根据卡片已保存的内容继续：` 加逐行字段（`harness-studio/server/internal/orchestrator/ui_dispatch.go` 的 `agentActionText`），同样没有 `operationId`。
-- 当前工作树里还没有 `IUI_AGENT_ACTION/1` 文本的生产方。
-- P0 的"同会话续接"证据是用**手工 `agent.followup()`** 投递五键文本得到的，不是点击卡片：模型从文本里取出 `operationId` 作为 `request_id` 调用了业务 MCP。
-
-因此在这些构建上，"点击卡片 → `request_id` 等于操作号"不能作为验收项；要验证同会话续接，按 P0 的做法手工投递五键文本。
+| 卡片点击续接 **[契约]** | 在同一会话追加 §4 的 `IUI_AGENT_ACTION/1` 回合。业务 `request_id` 的生成和复用服从业务 Skill 约定，不由宿主自动填入 |
 
 切换模式、移除业务工具、更换同名 Skill 后，再检查拒绝与隔离。不要只凭 `--dump-config` 一项判通过。
 
@@ -260,13 +251,13 @@ grep -n -A3 'id: mcp-<biz>' dump.final.yml                  # 应只出现在目
 
 ## 3. Harness Studio
 
-Studio 不安装 Web profile。流程是：平台管理员部署插件产物并放行运行时 → 开发者导入 Skills → 登记业务 MCP 连接器 → 把三者分给同一个预设 → 在该预设的对话里逐轮核对。接口字段与路由均为 **[源码]**；优先使用工作台的 Skills 管理、MCP 连接器管理与预设管理页面。
+Studio 不安装 Web profile。先部署带插件的镜像，再导入 Skills、登记 MCP 连接器、创建预设，最后用实际预设 ID 放行运行时。在工作台中按 §3.6 核对读取和调用。
 
 ### 3.1 通过 npm 安装插件产物（平台管理员）
 
 - 插件发布为 npm 包 `@cadence-aria/dsh-iu-plugin`；构建产物包含 `dist/studio-entry.mjs`（包内导出名 `./studio-entry`；同字节的另一份输出为 `dist/studio/bridge.mjs`）与 `dist/studio-entry.manifest.json`（含 `name`、`version`、`artifact`、`bytes`、`sha256`）。
 - 平台管理员在镜像构建时通过 npm 安装固定版本，例如 `IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.0`；`server/Dockerfile.all-in-one` 与 `server/Dockerfile.runtime` 的 `iui-plugin` 阶段会把包内 `studio-entry.mjs` 安装到 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`，把清单安装到同目录。只有管理员可部署，租户不能上传 Node 可执行插件。工作台使用同版协议、共享渲染器与 Studio 适配包，不加载原生 Web client。
-- 不要把插件源码目录 bind mount 进容器。本地 5273 栈由镜像构建参数 `IUI_PLUGIN_PACKAGE` 选择 npm registry 包或本地 tarball；服务读取 `/cfg/harness-server.yaml`（宿主文件 `.podman-dev/config/harness-server.yaml`）。Go 侧与共享前端的改动须经镜像重建才进入 5273。完整步骤见 [`docs/harness-studio-guide.md`](docs/harness-studio-guide.md)。
+- 测试和正式环境都从 registry 安装固定版本。本地开发才可挂载本地构建结果。`.podman-dev` 是验收工作区的辅助脚本，不是克隆本仓库的前提。见 [Studio 手册](docs/harness-studio-guide.md)。
 
 ### 3.2 导入通用 UI Skill 与业务 Skills
 
@@ -276,7 +267,7 @@ Studio 不安装 Web profile。流程是：平台管理员部署插件产物并�
 |---|---|
 | `scope_type` | `system` 或 `tenant`，缺省 `tenant`。系统级预设只能引用 `system` 的 Skill；租户预设两者都可引用 |
 | `code` | `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`；缺省取 frontmatter `name` |
-| `content_version` | 不可变版本，`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$` 且不含 `..`；缺省取 frontmatter `version` |
+| `content_version` | 不可变版本，`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$` 且不含 `..`；本案例的四份文件均无 `version`，导入时须显式传入 |
 | `content` | `SKILL.md` 全文 |
 | `name`、`description`、`tags` | 可选，缺省取 frontmatter |
 
@@ -332,7 +323,7 @@ runtime:
     bridge_dir: /opt/harness-studio/dsh-bridge
     iui:
       enabled: true
-      bridge_entry: /opt/harness-studio/iui/studio-entry.mjs
+      bridge_entry: /opt/harness-studio/dsh-bridge/iui/bridge.mjs
       version: "<清单里的 version>"
       sha256: "<入口文件的 64 位小写十六进制摘要>"
       tenant_ids: ["<目标租户ID>"]
@@ -353,7 +344,7 @@ ui:
   agent_dispatch_enabled: true
 ```
 
-这一项的含义（**[契约]**，由 Plan P5a 落地；只有包含该改动的构建才认识这个键，配置以 `KnownFields(true)` 严格解码，在更早的构建上写入会使配置加载失败）：
+启用前确认 API 和运行时使用相容版本、共享同一 MySQL 和 Redis，且配对的运行时能消费待办。该配置的含义如下：
 
 - **仅 `server.mode: api`** 读取它。省略或 `false` 时，API 进程受理新的 Agent 动作会返回 `action_unavailable`，且在确认与操作记录变化之前拒绝；为 `true` 只表示"共享操作账已配对 runtime consumer"，consumer 暂不可达时回 `202 pending`。它不是租户/预设白名单、凭据或 MCP 授权。
 - `all-in-one` 与 `runtime` **不配置它**：省略或 `false` 时照常使用本机 runtime 消费；显式 `true` 会使启动校验失败。5273 本地栈为 `all-in-one`。
@@ -369,14 +360,14 @@ ui:
 | 对象 | 实际名称的来源 | 核对方式 |
 |---|---|---|
 | Skill | `MaterializeRunSkills` 校验源 `content_hash` 后，把每包写入本轮只读根 `<workspace>/.dsh/skills-run/<run_id>/<scope_type>-<code>-<content_version>/SKILL.md`。`name` 取 frontmatter 并做 kebab 规范化（缺省取 catalog `code`）；同一轮内重名时追加 `-2`、`-3` 等后缀 | 读物化文件核对 name 与版本；修复过的 frontmatter 会有一条 `runtime: skill front matter repaired for DSH discovery` 日志。想让名称可预期，就给每份 `SKILL.md` 写 kebab-case 的 `name` 并保持互不重名 |
-| MCP 工具 | 别名为 `<connector_code>_<id_short6>__<raw_tool_name>`；`id_short6` 是连接器 ID 的 SHA-256 前六位十六进制；超过 64 字节时取前 55 字节、下划线与 8 位摘要；碰撞拒绝 | `printf '%s' '<connector_id>' \| sha256sum \| cut -c1-6` 算出前缀，再与运行里的工具名对照 |
+| MCP 工具 | Studio 为原始工具名加上连接器前缀，实际暴露的工具名可包含 `mcp__` 以及截断或摘要后缀 | 以当前回合可见的完整名称和实际调用轨迹为准，不在 Skill 中拼接或固化别名 |
 | 调用轨迹 | `GET /api/v1/conversations/{id}/runs/{run_id}`、`GET /api/v1/conversations/{id}/events`、`GET /api/v1/conversations/{id}/trajectory` | 找到对实际 Skill 名的 `skill` 读取，以及按别名发出的 MCP 工具调用及其 `call_id` |
 
 不能从勾选状态、catalog code、安装状态或工具调用结果倒推模型读过哪份 Skill；只有实际暴露清单与运行中的读取、调用记录算证据。不得把连接器 code 当作工具名。
 
 ## 4. 动作契约（业务 Agent 开发者）
 
-以下为 R11 **[契约]**；原生由 Plan P3a/P3b、Studio 由 P4a/P5a 落地。在那之前的构建里，点击卡片投递的是不带 `operationId` 的旧文本（见 §2.6 的依赖说明），P0 的续接证据来自手工 `agent.followup()` 投递的五键文本。接入时用一次真实的卡片点击续接记录核对文本形状。
+使用真实的卡片点击核对续接。下面是 `agent` 动作的契约，不是要求用户发送的提示词。
 
 **卡片动作是宿主结构化操作。** 卡片上的 `agent` 动作由宿主转成 `DispatchIntent`：`phase=prepare`（`actionId`、`baseRevision`、`input`）供用户查看完整预览并确认，`phase=execute` 复用同一版本与相同输入并携带 `operationId`、确认引用与已确认的警告。所有 `agent` 动作都必须准备并经用户明确确认。用户不手打 JSON；用户粘贴相同文本不会制造操作记录。
 
@@ -401,9 +392,9 @@ IUI_AGENT_ACTION/1
 **Agent 在续接回合要做的事。**
 
 1. 按 `actionId` 对应的业务 Skill 继续。`actionId` 不是工具名；从当轮实际可用的工具清单里选名称，不凭猜测拼前缀，也不从卡片动作直达连接器。工具缺失或有歧义时停止写入并说明原因。
-2. 调用业务写工具时传 `request_id = operationId`。**下游的授权与幂等属于 MCP 服务端**：服务端从可信认证上下文取得真实调用主体，校验授权域、对象、动作与参数；同一 `request_id` 同动作同参数返回原结果，换动作或参数则拒绝且零写入。模型提交的主体、`actionId`、`request_id` 都不是授权凭证。
+2. 为一次业务写入选择稳定的 `request_id`。可以约定直接使用 `operationId`，也可以由业务 Skill 分配。幼儿园案例对登记、通知分别生成独立的请求键；查看用原登记键。下游按可信主体、授权域和请求键执行幂等：同键同动作同参数返回原结果，换动作或参数则拒绝。`request_id`、`actionId` 和模型自报的主体都不是授权凭证。
 3. **IUI 确认只同意一次 Agent 回合，不是业务授权。** 宿主不代模型注入幂等键，也不保证模型选对工具或只发一次。
-4. 结果成功：按真实返回值用 `ui_update` 写入建卡时预留的 AI 可写字段，并回复用户；明确未生效：说明原因并保留输入；**结果未知：告知待核对，只用同一 `request_id` 调下游只读查询工具，禁止自动重发**。`ui_close` 只关展示卡，不表示业务撤销或成功。
+4. 结果成功：按真实返回值用 `ui_present` 新建回执卡（幼儿园案例），或用 `ui_update` 写入原卡预留的 AI 可写字段；明确未生效：说明原因并保留输入；**结果未知：告知待核对，只用同一 `request_id` 调下游只读查询工具，禁止自动重发**。`ui_close` 只关展示卡，不表示业务撤销或成功。
 
 **不要走旁路。** 不要求用户手填 JSON；不经 UIProvider 直达通道做业务写（它只保留既有固定绑定）；不把已受保护的 `tool` / Provider 操作另暴露为可绕过确认的普通 MCP 工具。
 
@@ -419,10 +410,10 @@ IUI_AGENT_ACTION/1
 
 安装与配置：
 
-- [ ] 原生：`dsh --version` 为 `0.2.2-rc.3`；tarball 恰 6 个条目，清单 `engines.dsh` 为 `"0.2.2-rc.3"`；安装 `exit=0`，启动日志无 `skipping profile bundle` / `incompatible with dsh`。
+- [ ] 原生：`dsh --version` 与所装包的 `engines.dsh` 相符；安装成功，启动日志无 `skipping profile bundle` 或 `incompatible with dsh`。
 - [ ] 原生：业务 MCP 行只出现在目标预设的 `config.plugins`；目标预设保留了 `skill-filesystem` 与 `tool-skill`。
 - [ ] 原生：业务 `SKILL.md` 的 `name` 为 kebab-case、`description` 非空，且与 `dsh-interactive-ui` 不同名。
-- [ ] Studio：三项 Skill 均已导入并启用，记下 `scope_type / code / content_version / content_hash`；连接器已启用、探活通过，记下 `id` 与 `revision`。
+- [ ] Studio：通用 UI 与业务 Skills（幼儿园共四份） 均已导入并启用，记下 `scope_type / code / content_version / content_hash`；连接器已启用、探活通过，记下 `id` 与 `revision`。
 - [ ] Studio：同一预设的 `required_skills` 引用了全部 Skill，`default_mcp_ids` 引用了业务连接器；取回实际预设 ID 并写入 `preset_ids`。
 - [ ] Studio：`runtime.dsh.iui.*` 通过启动校验；`all-in-one` / `runtime` 未配置 `ui.agent_dispatch_enabled`。
 
@@ -430,14 +421,13 @@ IUI_AGENT_ACTION/1
 
 - [ ] 目标 Agent 的工具清单同时含 `ui_present` / `ui_update` / `ui_close`、`skill` 与业务 MCP 工具的实际名称。
 - [ ] 目标 Agent 的 Skill 目录含通用 UI Skill 与业务 Skill 的实际名称；原生核对 `dsh-interactive-ui` 的 `source === 'runtime'` 与正文哈希。
-- [ ] 轨迹里有对两份 Skill 的实际读取、一次建卡，以及按实际名称发出的 MCP 调用。
-- [ ] 续接回合：动作契约落地前，按 P0 的做法手工投递五键文本，验证同一 Agent、同一根会话续接，不用点击卡片作为 `operationId` 证据；落地后再用真实卡片点击核对 `IUI_AGENT_ACTION/1` 五键文本与 `request_id = operationId`。
+- [ ] 轨迹里有对通用 UI 和本次所需业务 Skill 的实际读取，并能找到对应 UI 或 MCP 工具调用。
+- [ ] 写入前真实点击卡片并确认，核对续接消息与原卡、原操作一致；业务结果不确定时只用原业务请求键查询。
 - [ ] 不该获权的预设 / 租户看不到业务工具；移除工具或更换同名 Skill 后行为符合预期。
 
-## 7. 依据
+## 7. 可复查的资料
 
-- 设计（工作区 `cadence/designs/`）：`2026-12-21_技术方案_通用交互消息插件与双宿主Agent接入_v1.2.md`，该文档的 §5、§6、§7、§8。
-- P0 锁版验证报告（工作区 `cadence/reports/`）：`2026-12-21_验证报告_DSH原生Agent挂载_v1.0.md`。
-- P2a / P2b 任务报告：通用 UI Skill 随包发行与原生可选 Skill provider 装载（一次性目录 `/tmp/iui-agent-sdd/P2a-report.md`、`P2b-report.md`）。
+- [双宿主测试报告](docs/kindergarten-case-test-report.md)：发行包身份、环境、操作、真实工具调用与测试边界。
+- [幼儿园案例](examples/kindergarten/README.md)：三份业务 Skill、Go MCP 服务和本地合成数据验证步骤。
 - 随包 Skill：[`packages/dsh-plugin/skills/dsh-interactive-ui/SKILL.md`](packages/dsh-plugin/skills/dsh-interactive-ui/SKILL.md)。
 - Studio 配置与字段：`harness-studio/server/internal/config/config.go`、`internal/catalog/types.go`、`internal/orchestrator/planner.go`、`internal/runtime/skill_materialize.go`、`internal/runtime/mcp_prepare.go`、`internal/api/server.go`（位于同级仓库 `harness-studio`）。

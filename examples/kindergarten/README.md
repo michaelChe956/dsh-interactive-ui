@@ -33,10 +33,10 @@ examples/kindergarten/
 | 功能 | MCP 工具 | 写入/只读 | 说明 |
 |---|---|---|---|
 | 幼儿入园登记 | `student_enroll` | 写入 | 参数为 `request_id`、`child_name`、`birth_date`、`class_name`、`guardian_name`；用户确认卡片前不得调用 |
-| 入园登记信息查看 | `request_status` | 只读 | 只接受原登记的 `request_id`，返回该请求保存的真实结果；不提供按 `enrollment_id` 查询或列表查询 |
-| 家长通知 | `parent_notice_send` | 写入 | 需要真实登记结果中的 `enrollment_id`、`recipient_id` 和本次通知的独立 `request_id` |
+| 入园登记信息查看 | `request_status` | 只读 | 参数只有 `request_id`，查看登记时用登记的原请求键；同一工具也可用通知的原请求键核对通知状态 |
+| 家长通知 | `parent_notice_send` | 写入 | 传入通知独立的 `request_id`、登记结果的 `enrollment_id` 和 `recipient_id`，以及经用户确认的非空 `body` |
 
-当前查看功能依赖原登记 `request_id`：同一会话中可以直接查看；跨会话查看时，用户需要提供原登记 `request_id`。如果以后需要按 `enrollment_id` 查询或列出登记记录，需要在这个 MCP 示例中新增只读工具，并同步更新 Studio connector 的工具策略。
+当前查看功能依赖原登记 `request_id`：同一会话中可以直接查看；跨会话时，请从 `student_enroll` 的真实工具结果保存并提供原登记 `request_id`，不要用 `enrollment_id`、通知请求键或未经核实的 UI 操作号替代。如果以后需要按 `enrollment_id` 查询或列出登记记录，需要在这个 MCP 示例中新增只读工具，并同步更新 Studio connector 的工具策略。
 
 完整装配步骤见仓库手册：
 
@@ -45,19 +45,20 @@ examples/kindergarten/
 
 ## 运行示例 MCP
 
-示例服务要求 bearer token 文件和本地状态文件，二者都不要放进仓库：
+本机示例需要 Go 1.24 或更高版本和 OpenSSL。只使用合成资料。以下从 DIU 仓库根目录执行；服务在前台运行，另开终端启动 DSH。第一次运行生成凭据，之后复用同一目录。服务自行初始化状态文件，不要在重启时清空它。
 
 ```sh
-cd examples/kindergarten/mcp
-mkdir -p /tmp/kg-mcp
-openssl rand -hex 32 > /tmp/kg-mcp/token
-printf '{}' > /tmp/kg-mcp/state.json
-chmod 600 /tmp/kg-mcp/token
-
-KGMCP_TOKEN_FILE=/tmp/kg-mcp/token \
-KGMCP_STORE_PATH=/tmp/kg-mcp/state.json \
-KGMCP_LISTEN_ADDR=127.0.0.1:18080 \
-go run .
+(
+  set -eu
+  umask 077
+  dir="$HOME/.local/share/diu-kindergarten"
+  mkdir -p "$dir"
+  if [ ! -e "$dir/token" ]; then openssl rand -hex 32 > "$dir/token"; fi
+  test -s "$dir/token"
+  cd examples/kindergarten/mcp
+  KGMCP_TOKEN_FILE="$dir/token" KGMCP_STORE_PATH="$dir/state.json" \
+    KGMCP_LISTEN_ADDR=127.0.0.1:18080 go run .
+)
 ```
 
 健康检查：
@@ -66,13 +67,15 @@ go run .
 curl -s http://127.0.0.1:18080/healthz
 ```
 
-MCP 端点为 `http://127.0.0.1:18080/mcp`，使用 `Authorization: Bearer <token>`。服务端只把合成状态写入 `KGMCP_STORE_PATH`，不会接触真实儿童或生产数据。
+本机 MCP 地址为 `http://127.0.0.1:18080/mcp`，鉴权使用 `Authorization: Bearer <token>`。登记、通知和请求记录写在 `$HOME/.local/share/diu-kindergarten/state.json`；这是完整的本地测试数据，不要提交到 Git。健康检查不等于已获工具调用权限。
 
-也可以构建容器镜像：
+容器部署时，在 DIU 仓库根目录构建镜像：
 
 ```sh
 docker build -t kindergarten-mcp:example examples/kindergarten/mcp
 ```
+
+运行容器时向 UID/GID `10003:10003` 提供可读的只读凭据文件 `/run/secrets/kindergarten_mcp_token` 和可写的持久目录 `/var/lib/kindergarten-mcp`。默认监听容器内 `8080`。把服务接到宿主可访问的网络，再用实际服务地址（例如 `http://kindergarten-mcp:8080/mcp`），不要把容器里的 `127.0.0.1` 当成宿主机。
 
 ## 接入 Harness Studio
 
@@ -84,9 +87,9 @@ docker build -t kindergarten-mcp:example examples/kindergarten/mcp
 5. 用该 preset 新建会话，按下面的顺序验证：
    - `你好，我想登记一名新生入园小朋友的信息`
    - 确认全组件登记卡后，在同一个会话发送 `请查看刚才的入园登记信息`
-   - 确认只读查看卡后，发送 `给刚登记孩子的家长发一条入园提醒，先生成通知确认卡片，不要直接发送。`，再确认通知卡。
+   - 看到只读查看卡后无需确认，直接，发送 `给刚登记孩子的家长发一条入园提醒，先生成通知确认卡片，不要直接发送。`，再确认通知卡。
 
-Harness Studio 不安装 DSH Web profile。插件通过运行时配置中的 `runtime.dsh.iui.bridge_entry` 指向 `packages/dsh-plugin/dist/studio-entry.mjs`（或同字节 `dist/studio/bridge.mjs`），并写入每会话的 Cordis patch；Skills 由 Studio 每轮物化到该次运行的 `skills-run` 只读目录；MCP 连接器经 Studio relay 以 `/r/mcp/<connector_id>` 挂入受管 ACP 会话。详细字段和加载链路见根目录 `README.md` §3。
+Harness Studio 不安装 DSH Web profile。插件通过运行时配置中的 `runtime.dsh.iui.bridge_entry` 指向 镜像中的 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`（来自 npm 包 `dist/studio-entry.mjs`），并写入每会话的 Cordis patch；Skills 由 Studio 每轮物化到该次运行的 `skills-run` 只读目录；MCP 连接器经 Studio relay 以 `/r/mcp/<connector_id>` 挂入受管 ACP 会话。详细字段和加载链路见根目录 `README.md` §3。
 
 ## 接入 DSH 原生 Web
 
