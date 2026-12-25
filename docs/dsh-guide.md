@@ -181,10 +181,36 @@ dsh --profile kindergarten-demo web --host 127.0.0.1 --port 5273 --no-open
 - 通知确认前不调用发送工具；
 - 所有字段/ID 来自真实 MCP 返回，测试只用合成数据。
 
-## 7. 注意事项与排障
+## 7. 原生 Web 中的交互与接口边界
+
+DSH 原生模式不使用 Harness Studio 的 REST API，而是由插件包内的浏览器半侧和 DSH Host 完成交互：
+
+- `package.json` 的 `dsh.client` 声明把 UI 客户端注入 `@deepseek-ai/dsh-client-ui-conversation`、`@deepseek-ai/dsh-client-ui-chat`、`@deepseek-ai/dsh-client-ui-tool`；插件随包注册 `ui_present`、`ui_update`、`ui_close` 三个 Agent 工具与 `dsh-interactive-ui` 通用 Skill；
+- 模型调用 `ui_present` 后，插件 Host 在 profile 下持久化卡片（`$DSH_HOME/profiles/<profile>/interactive-ui/store.sqlite`）并把卡片锚定到当前会话；
+- 前端由 DSH 原生 Web UI 渲染卡片视图：`expand`/`collapse` 等本地动作只在浏览器内切换 inline/fullscreen，不创建新回合；
+- 用户点击 `agent` 类动作时，DSH Host 弹出确认面板显示动作摘要和获准字段投影；确认后把 `IUI_AGENT_ACTION/1` 文本作为同一会话的后续回合交给同一 Agent；
+- Agent 在后续回合读取适用业务 Skill，调用当前 preset 中的 MCP 工具（模型看到 `mcp__<serverName>__<原始工具名>`），再用 `ui_present` 展示回执；卡片确认本身不是 MCP 授权，授权在 MCP 服务端/连接器执行。
+
+用户可见效果：登记请求先生成「全组件登记卡」（inline + fullscreen），确认前不调用登记写工具；查看请求只生成只读详情卡；通知请求先生成确认卡，确认后才写入本地测试 inbox 并出现回执卡。
+
+## 8. 实测结果（2026-12-25）
+
+2026-12-25 使用官方 `@deepseek-ai/dsh@0.2.2-rc.3` 和隔离 profile 实测本手册流程：
+
+- 通过 `dsh plugin --profile npm-e2e add @cadence-aria/dsh-iu-plugin@0.1.0` 从 npm registry 安装；profile bundle 与 `interactive-ui` 配置生效，插件启动日志 `native_started`、`tools: 3`；
+- 真实模型 DeepSeek Flash（`deepseek-flash-gateway`，`openai-completions`）；真实 MCP 服务 `http://kindergarten-mcp:8080/mcp`（`serverName: kindergarten`）；
+- 同一会话 5 个 turn 全部 `completed`：模型通过 `skill` 读取 `kindergarten-enrollment`、`dsh-interactive-ui`、`kindergarten-enrollment-view`、`kindergarten-parent-notice`，依次真实调用 `mcp__kindergarten__student_enroll`、`mcp__kindergarten__request_status`、`mcp__kindergarten__parent_notice_send`；
+- 会话生成 5 张卡片：全组件登记卡（41 个组件、22 类组件、`inline+fullscreen`）、登记回执（3/3）、只读查看卡（13/10）、通知确认卡（11/8）、通知回执（4/4）；
+- 查看操作前后 MCP 状态计数不变；登记与通知各写入 1 次，状态计数最终为 `requests=18`、`enrollments=10`、`inbox=8`；
+- 测试中模型有一次 `ui_present` 因给不可绑定 `Text` 声明写权限被严格拒绝，收到错误后重试成功，未产生业务写入；DSH 源码未做任何修改。
+
+完整环境、卡片结构、工具轨迹与 Studio 对照见 [`kindergarten-case-test-report.md`](kindergarten-case-test-report.md)。
+
+## 9. 注意事项与排障
 
 1. **不要修改 DSH 源码**。插件兼容性优先通过 `engines.dsh` 和官方 profile 机制验证；DSH 需要改动时走上游 issue/PR。
 2. **版本升级**：可以保持当前锁版或跟随官方版本，但必须重新验证插件与业务案例；不要用放宽 `engines.dsh` 的方式掩盖兼容问题。
-3. **`ui_present` JSON 严格解析**：模型偶发生成非法 JSON 时，DSH 会拒绝且不建卡；让模型按 Skill 和工具描述重试。不要在客户端截断/修补 JSON 或开启宽松解析。
+3. **`ui_present` JSON 严格解析**：模型偶发生成非法 JSON、字段层级错误或无写权限组件绑定/声明时，DSH 会拒绝且不建卡；让模型按 Skill、工具描述和错误反馈重试。不要在客户端截断/修补 JSON、放宽解析或修改 DSH 源码。
 4. **凭据**：token/API key 只能由 0600 凭据文件、credentials provider 或受控环境注入；禁止进入 `cordis.patch.yml`、Prompt、日志、报告和仓库。
 5. **MCP 工具名**：模型实际看到的是 `mcp__<serverName>__<原始工具名>`；如果启动后看不到 MCP 工具，检查 preset 的 `dsh-mcp-client` 行是否在正确的目标 preset 内、MCP 是否可达以及 `failOnStartupError` 的启动日志。
+6. **DSH 原生与 Studio 的接口差异**：Studio 使用 `/api/v1/conversations/.../ui/surfaces/...` REST API 与 SSE；DSH 原生依赖插件客户端与 DSH Host 内部协议，不要把 Studio 的服务端 API 或 `.dsh/skills-run` 物化机制套到 DSH 原生 profile。

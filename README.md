@@ -2,8 +2,9 @@
 
 本仓库提供通用交互卡片插件（`ui_present` / `ui_update` / `ui_close`）与随包发行的通用 UI Skill `dsh-interactive-ui`。本指南说明怎样把**通用 UI Skill、业务 Skills、业务 MCP 工具**装到**同一个 Agent**，以及怎样证明模型在本轮确实读取、调用了它们。
 
-- [Harness Studio 标准使用手册](docs/harness-studio-guide.md)：通过 npm 安装 `@cadence-aria/dsh-iu-plugin`，装配幼儿园三功能案例。
+- [Harness Studio 标准使用手册](docs/harness-studio-guide.md)：通过 npm 安装 `@cadence-aria/dsh-iu-plugin`，装配幼儿园三功能案例，包含前端交互、后端 API、MCP 对接与 Skills 编排说明。
 - [官方 DSH 原生使用手册](docs/dsh-guide.md)：在 DSH `0.2.2-rc.3` Web profile 中安装 npm 插件并运行幼儿园案例。
+- [幼儿园案例双宿主测试报告](docs/kindergarten-case-test-report.md)：2026-12-25 使用 npm 发布包在 Harness Studio 与官方 DSH 原生 Web 的实测结果与证据摘要。
 
 | 标记 | 含义 |
 |---|---|
