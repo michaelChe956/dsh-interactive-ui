@@ -1,0 +1,89 @@
+# TextInput 单行文本输入
+
+需要用户填写一段自由文本时使用：姓名、备注、地址、关键词、原因。字段值是字符串，用户在卡片里改完并确认后，卡片把值交回 Agent。
+
+## 基础用法
+
+客服助手请用户补全寄件人姓名，并附一句包装要求。用户在卡片的两个输入框里直接输入，点「确认提交」后，姓名与备注随动作投影回到 Agent，Agent 用它们继续生成寄件单。
+
+```json
+{
+  "title": "核对寄件信息",
+  "summary": "请填写寄件人姓名与备注，确认后继续生成寄件单。",
+  "view": {
+    "modes": ["inline"],
+    "root": "main",
+    "components": [
+      { "id": "main", "type": "Stack", "children": ["sender_name", "remark", "submit"] },
+      { "id": "sender_name", "type": "TextInput", "label": "寄件人姓名", "bind": "/sender_name", "writable": "user", "placeholder": "例如：张三", "required": true },
+      { "id": "remark", "type": "TextInput", "label": "备注", "bind": "/remark", "writable": "user", "multiline": true, "rows": 4, "maxLength": 200, "description": "写清楚物品与包装要求" },
+      { "id": "submit", "type": "Button", "label": "确认提交", "actionId": "submit" }
+    ],
+    "actions": [
+      { "id": "submit", "kind": "agent", "read": ["/sender_name", "/remark"] }
+    ]
+  },
+  "data": { "sender_name": "", "remark": "两箱书籍，纸箱加固" }
+}
+```
+
+## 属性
+
+| 属性 | 类型/可选值 | 必填或默认 | 含义 |
+| --- | --- | --- | --- |
+| `id` | 字符串 | 必填 | 组件唯一标识；`root`、`children`、`actionId` 都用它互相引用，规则见 [组件解剖](../anatomy.md) |
+| `type` | 固定为 `TextInput` | 必填 | 组件类型，决定渲染成文本框 |
+| `label` | 字符串 | 可选，缺省显示「未命名字段」 | 字段名，显示在输入框上方 |
+| `bind` | 受限 JSON Pointer，如 `/sender_name` | 必填 | 绑定的数据路径；必须在 `data` 里已经存在 |
+| `writable` | `user` / `ai` / `both` / `none` | 可选，缺省 `user` | 谁可以改这个值，见下文「只读与权限」 |
+| `description` | 字符串 | 可选 | 字段下方的说明文字 |
+| `required` | 布尔 | 可选，缺省 `false` | 标成必填，显示星号并写入原生必填属性 |
+| `placeholder` | 字符串 | 可选 | 输入框为空时的占位提示 |
+| `maxLength` | 整数 1–10000 | 可选 | 最多可输入的字符数，超出的按键不进入输入框 |
+| `minLength` | 整数 0–10000 | 可选 | 最小长度，作为原生校验属性交给浏览器 |
+| `inputMode` | `text` / `email` / `url` / `tel` / `search` | 可选，缺省 `text` | 键盘类型提示，邮箱、网址、电话用对应项更快唤起合适的输入法 |
+| `multiline` | 布尔 | 可选，缺省 `false` | 渲染成多行文本域 |
+| `rows` | 整数 2–20 | 可选；`multiline` 为真且未给时按 3 行渲染 | 多行文本域的可见行数 |
+| `status` | `ok` / `warn` / `err` | 可选 | 字段的展示状态，例如标红 |
+| `issues` | 数组，元素为 `{ "severity": "error", "message": "…" }` | 可选 | 声明的问题清单，显示在字段下方；`severity` 可取 `error` / `warning` / `info`，省略时按 `error` 处理 |
+| `actionId` | 字符串 | 可选 | 引用 `view.actions` 里的动作 id；输入框本身不发动作，这个属性一般留给按钮用 |
+
+## 交互与数据
+
+### 值格式与写回时机
+
+- 写回的是字符串。用户把输入框清空时写回 `null`，不是空字符串；初值也用字符串或 `null`，不要给数字。
+- 单行文本框每次按键就写回一次；多行文本域同样每次输入都写回，回车只用来换行。
+- 输入框失去焦点时会发出一次失焦意图；字段的「已修改」标记是在一次写入被接受、值确实发生变化之后才打上的。
+- `multiline` 为真时 `rows` 决定行数，未给按 3 行；`multiline` 为假时 `rows` 不起作用。
+- 写入被拒时（例如卡片出现版本冲突），输入框里的原文会留着并标成「未保存」，不会被自动抹掉；字段右上角出现还原按钮，点它就回到原值。
+
+### 输入法（组合输入）
+
+- 中文、日文等输入法在拼音还没上屏时处于「组合中」：这段时间只更新输入框里的草稿，既不写进卡片数据，也不产生编辑。
+- 组合结束后，整段文字作为一次编辑写回。所以拼音中间态（`zhong`）不会留在数据里，用户看到的和 Agent 收到的都是上屏之后的中文。
+- 同一路径组字期间，卡片不做还原操作；等组合结束后再生效。
+
+### 只读与权限
+
+- `writable` 缺省是 `user`：用户在卡片里可以直接改。
+- `none` 与 `ai` 在卡片里按只读展示：值仍然会出现在动作投影里，但用户改不了。`ai` 是留给 Agent 用 `ui_update` 回写的位置，`none` 表示只展示、不回写。
+- `both` 表示用户与 Agent 都能写。
+- 只读状态下不渲染输入框，placeholder、字数限制这些交互也一并消失。
+
+### 常见错误
+
+- `bind` 指向 `data` 里没有的路径：建卡被拒绝，报「绑定路径在数据中不存在」。建卡时就把每个绑定路径的初值放进 `data`。
+- 初值写成数字：这个绑定路径的声明类型是字符串，协议按现值类型判断后续变更，用户改成文字后会被拒（报「变更值类型不符」）。
+- 给 `Text` 这类纯展示组件声明 `writable`：协议拒绝，报「只有可绑定组件才能声明写权限」。写权限只能给 `TextInput`、`NumberInput`、`DateInput`、`Choice` 与 `Form`。
+- 动作没被任何组件引用，或按钮引用了没声明的动作 id：建卡失败。`view.actions` 里的每个 id 都要有组件用 `actionId` 指过去。
+- `read` 里的路径不是受限 JSON Pointer（不以 `/` 开头、含 `~` 或空段）：协议拒绝。路径要写成 `/sender_name` 这种形式。
+- 动作的 `read` 列了卡片里没有的路径：动作照样能触发，但投影里不会有这个键的值，等于白列。
+- `rows` 超过 20、`maxLength` 超过 10000、`inputMode` 写成不存在的值：这一项的属性校验不通过，卡片上会落成「无法显示的内容」，连输入框都不渲染。允许范围见上面的属性表。
+
+### 相关组件
+
+- [数字输入](NumberInput.md)：人数、金额、件数这类数值。
+- [日期输入](DateInput.md)：出生日期、预约日期这类日期。
+
+动作的种类与 `read` 的语义见 [动作与回执](../actions.md)。
