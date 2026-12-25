@@ -5,8 +5,11 @@
  * 本地证据是「返回错误 / 没有执行许可」；真实提供方的调用次数与下游请求号留给宿主集成断言。
  */
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_LIMITS, canonicalize, sha256Hex } from '@iui/protocol';
+import { CanonicalizationError, DEFAULT_LIMITS, canonicalize, parseStrictJSON, sha256Hex } from '@iui/protocol';
+/** 构建后的包入口（dist）：P1a 新增的摘要回归必须走它，core 的导出或 dist 陈旧时这些断言才会红。 */
+import { requestDigest as builtRequestDigest } from '@iui/core';
 import type {
   ActionDescriptor,
   DispatchIntent,
@@ -245,9 +248,34 @@ function decodeSegments(path: string, from: number): string[] {
   return path.split('/').slice(from).map((segment) => segment.replace(/~1/g, '/').replace(/~0/g, '~'));
 }
 
-/** 孤立的 UTF-16 代理项：JSON 与协议的严格解析器都能读出它，但规范化会拒绝。 */
+/** 孤立的 UTF-16 代理项：只能留在进程内的 JS 值里；文本形式在解析阶段就被拒绝，规范化对值同样拒绝。 */
 const LONE_HIGH = '\ud83d';
 const LONE_LOW = '\ude00';
+
+/** 动作摘要向量（P1a 的唯一动作摘要源）：期望值不由被测实现生成，这里只读取。 */
+interface ActionDigestCase {
+  name: string;
+  input?: string;
+  sha256?: string;
+  digest?: string;
+}
+const ACTION_DIGEST_VECTOR = (
+  JSON.parse(readFileSync(new URL('../../../conformance/vectors/agent-action-digest.json', import.meta.url), 'utf8')) as {
+    cases: ActionDigestCase[];
+  }
+).cases;
+
+/** 按名称前缀取向量用例的原始文本并严格解析成执行请求；前缀必须唯一命中。 */
+function vectorRequest(prefix: string): { name: string; request: DispatchIntent; sha256: string | undefined } {
+  const matches = ACTION_DIGEST_VECTOR.filter((testCase) => testCase.name.startsWith(prefix));
+  expect(matches, prefix).toHaveLength(1);
+  const testCase = matches[0];
+  if (testCase === undefined) throw new Error(`向量里没有「${prefix}」`);
+  const parsed = parseStrictJSON(testCase.input ?? '');
+  expect(parsed.ok, testCase.name).toBe(true);
+  if (!parsed.ok) throw new Error(`向量用例解析失败：${testCase.name}`);
+  return { name: testCase.name, request: parsed.value as DispatchIntent, sha256: testCase.sha256 };
+}
 
 function prepare(overrides: Partial<PrepareOperationArgs> = {}): Result<PreparedOperation> {
   const current = overrides.snapshot ?? snapshot();
@@ -1772,6 +1800,52 @@ describe('成功路径', () => {
     const before = canonicalize(request);
     requestDigest(request);
     expect(canonicalize(request)).toBe(before);
+  });
+
+  it('构建后的 @iui/core：requestDigest 对动作摘要向量的接受用例返回与向量一致的十六进制摘要', () => {
+    const accepted = ACTION_DIGEST_VECTOR.filter(
+      (testCase): testCase is ActionDigestCase & { input: string; sha256: string; digest: string } =>
+        typeof testCase.input === 'string' && typeof testCase.sha256 === 'string' && typeof testCase.digest === 'string',
+    );
+    expect(accepted.length).toBeGreaterThan(0);
+    for (const testCase of accepted) {
+      const digest = builtRequestDigest(vectorRequest(testCase.name).request);
+      // 既有调用方拿到的是 64 位小写十六进制；新版 jcs-v1: 存储值由这 32 字节转出，这里钉住字节来源
+      expect(digest, testCase.name).toMatch(/^[0-9a-f]{64}$/);
+      expect(digest, testCase.name).toBe(testCase.sha256);
+    }
+  });
+
+  it('构建后的 @iui/core：缺省与显式 [] 的 requestDigest 互不相同，并等于向量的三态基准', () => {
+    const absent = vectorRequest('缺省：');
+    const empty = vectorRequest('显式空数组：');
+    expect(builtRequestDigest(absent.request)).toBe(absent.sha256);
+    expect(builtRequestDigest(empty.request)).toBe(empty.sha256);
+    expect(builtRequestDigest(absent.request)).not.toBe(builtRequestDigest(empty.request));
+  });
+
+  it('构建后的 @iui/core：requestDigest 遇到不可规范化的请求时抛出 @iui/protocol 的 CanonicalizationError', () => {
+    // 先钉住导出：陈旧 dist 里没有这个名字时，对 undefined 的 instanceof 断言会退化成空过
+    expect(typeof CanonicalizationError).toBe('function');
+    const unrepresentable: DispatchIntent[] = [
+      executeRequest({ actionId: `commit${LONE_HIGH}` }),
+      executeRequest({ input: { selection: [LONE_LOW] } }),
+      executeRequest({ input: { [LONE_HIGH]: 1 } }),
+      executeRequest({ confirmationRef: `confirm${LONE_LOW}` }),
+      executeRequest({ acknowledgedWarningIds: [`warn_${LONE_HIGH}`] }),
+      executeRequest({ input: { selection: [Number.NaN] } }),
+    ];
+    for (const [index, request] of unrepresentable.entries()) {
+      // 深冻结的请求：失败路径上任何改写都会以 TypeError 暴露，而不是被静默吞掉
+      let thrown: unknown;
+      try {
+        builtRequestDigest(deepFreeze(request));
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown, `用例 ${index}`).toBeInstanceOf(CanonicalizationError);
+      expect((thrown as Error).name, `用例 ${index}`).toBe('CanonicalizationError');
+    }
   });
 });
 

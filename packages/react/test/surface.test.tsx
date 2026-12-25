@@ -1253,6 +1253,39 @@ describe('全屏', () => {
     expect(fake.data).toBe(data);
   });
 
+  it('Esc 关闭全屏时通知宿主收起为内联，卡片留在会话里', () => {
+    const fake = new FakeSurfaceController(snapshot([{ id: 'actions', type: 'ActionBar' }]));
+    const seen: string[] = [];
+    function Host() {
+      const [mode, setMode] = useState<'inline' | 'fullscreen'>('inline');
+      return (
+        <>
+          <button type="button" onClick={() => setMode('fullscreen')}>
+            展开全屏
+          </button>
+          <SurfaceView
+            controller={asController(fake)}
+            mode={mode}
+            onLocalIntent={(actionId) => {
+              seen.push(actionId);
+              if (actionId === 'collapse') setMode('inline');
+            }}
+          />
+        </>
+      );
+    }
+    const view = render(<Host />);
+    fireEvent.click(screen.getByText('展开全屏'));
+    expect(screen.getByRole('dialog')).not.toBeNull();
+    // 全屏模式下外壳只渲染弹层：关掉弹窗要靠宿主切回 inline，内联卡片才会重新出现。
+    expect(view.container.querySelector('.iui-surface--inline')).toBeNull();
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(seen).toContain('collapse');
+    expect(fake.closeViewCalls).toBe(1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(view.container.querySelector('.iui-surface--inline')).not.toBeNull();
+  });
+
   it('点击遮罩不关闭；关闭按钮才发出关闭请求', () => {
     const { fake, open } = fullscreenHost([{ id: 'actions', type: 'ActionBar' }]);
     open();

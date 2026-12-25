@@ -199,6 +199,28 @@ declare module '@deepseek-ai/dsh-agent' {
   }
 }
 
+declare module '@deepseek-ai/dsh-skill' {
+  /** 运行时登记的技能：名字是 kebab-case 字面量，description 与 content 必须是字符串。 */
+  export interface SkillRegistration {
+    readonly name: string;
+    readonly description: string;
+    readonly content: string;
+    /** 登记来源；运行时登记必须是 'runtime'，否则宿主读取时判定为非法。 */
+    readonly source: string;
+    /** 指令文件的绝对路径；宿主把它交给模型前的资源基准。 */
+    readonly path?: string;
+    readonly whenToUse?: string;
+    readonly invocation?: {
+      readonly modelInvocable: boolean;
+      readonly userInvocable: boolean;
+    };
+  }
+  /** Skill 登记处：register() 返回撤销登记的句柄，宿主在插件卸载时自动调用。 */
+  export interface SkillRegistry {
+    register(skill: SkillRegistration): () => void;
+  }
+}
+
 declare module '@deepseek-ai/dsh-app-boot' {
   export interface ProfileContext {
     readonly name: string;

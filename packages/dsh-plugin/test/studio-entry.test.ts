@@ -78,6 +78,7 @@ function ackLine(fields: Partial<AckFrame> & { requestId: string }): string {
     surfaceId: '',
     revision: 0,
     code: '',
+    message: '',
     ...fields,
   };
   return `${JSON.stringify(ack)}\n`;
@@ -184,10 +185,20 @@ describe('bridgeSink', () => {
     const sink = bridgeSink(channel);
     const sending = sink.accept({ tool: 'ui_present', args: {} }, CONTEXT);
     const frame = JSON.parse(await p.host.next()) as RequestFrame;
-    p.toPlugin.write(ackLine({ requestId: frame.requestId, status: 'rejected', code: 'REVISION_CONFLICT' }));
+    p.toPlugin.write(
+      ackLine({
+        requestId: frame.requestId,
+        status: 'rejected',
+        code: 'INVALID_FIELD',
+        message: 'INVALID_FIELD /view/modes: 视图模式必须是非空数组',
+      }),
+    );
     const rejected = await caught(() => sending);
     expect(rejected).toBeInstanceOf(CommandRejectedError);
-    expect(rejected).toMatchObject({ code: 'REVISION_CONFLICT' });
+    expect(rejected).toMatchObject({
+      code: 'INVALID_FIELD',
+      message: 'Studio 拒绝了这次请求：INVALID_FIELD /view/modes: 视图模式必须是非空数组',
+    });
 
     channel.close();
     const closed = await caught(() => sink.accept({ tool: 'ui_present', args: {} }, CONTEXT));

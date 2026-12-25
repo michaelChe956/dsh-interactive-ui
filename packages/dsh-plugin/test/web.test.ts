@@ -9,13 +9,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { ActionBinding } from '@iui/core';
-import { COMPONENT_TYPES, type Capabilities, type HostEvent, type IUIError, type Mutation, type SurfaceSnapshot, type TemplateDefinition } from '@iui/protocol';
+import { warningId, type ActionBinding } from '@iui/core';
+import { COMPONENT_TYPES, type Capabilities, type HostEvent, type IUIError, type Issue, type Mutation, type SurfaceSnapshot, type TemplateDefinition } from '@iui/protocol';
 import { openHostStore, type HostStore } from '../src/host/sqlite.js';
 import { createProviderHost, type ProviderDefinition } from '../src/host/provider.js';
 import { deliveryMessageId, scopeOf, type DeliveryMessage, type DeliveryTarget } from '../src/host/service.js';
 import { PRESENT_TOOL, isRootCall, registerTools, type CommandContext, type ToolDefinition, type ToolRunContext } from '../src/tools.js';
 import { createWebHost, type WebHost, type WebHostOptions } from '../src/host/web.js';
+import type { OperationRecord } from '../src/host/operations.js';
 
 const SESSION = 'session-1';
 const OTHER_SESSION = 'session-2';
@@ -583,10 +584,13 @@ describe('准备与执行', () => {
     await host.lifecycle.runOutbox();
     expect(agent.delivered).toHaveLength(1);
     expect(agent.delivered[0]?.id).toBe(deliveryMessageId('op_000000000000000000000001'));
-    expect(agent.delivered[0]?.content[0]?.text).toBe('来自卡片「选择对比范围」的继续请求：\n- period："7d"');
+    expect(agent.delivered[0]?.content[0]?.text).toBe(
+      `IUI_AGENT_ACTION/1\n{"actionId":"analyze","baseRevision":1,"operationId":"op_000000000000000000000001","projection":{"/period":"7d"},"surfaceId":"${surfaceId}"}`,
+    );
     const query = capture();
     await host.handle(request('GET', `${path}/operations/op_000000000000000000000001`), query.response, async () => undefined);
-    expect(query.json()).toMatchObject({ operationId: 'op_000000000000000000000001', status: 'succeeded', statusVersion: 2 });
+    // 预留把状态版本推进到 2，reconcile_ok 结算后是 3
+    expect(query.json()).toMatchObject({ operationId: 'op_000000000000000000000001', status: 'succeeded', statusVersion: 3 });
   });
 
   it('同一操作号重试只投递一次；同号不同内容按冲突拒绝', async () => {
@@ -920,3 +924,218 @@ describe('模板来源标记', () => {
     expect(saved.snapshot.origin?.actionSource).toBe('template');
   });
 });
+
+//#region 动作端点的原始字节严格解析
+
+/** 带一条必需警告的模板卡：来源自带警告，用于校验非空警告数组的受理。 */
+const WARNING_TEMPLATE: TemplateDefinition = {
+  id: 'warncard',
+  version: 1,
+  components: [
+    { id: 'main', type: 'Stack', children: ['note', 'go'] },
+    { id: 'note', type: 'TextInput', bind: '/note', label: '备注', writable: 'user' },
+    { id: 'go', type: 'Button', label: '继续', actionId: 'analyze' },
+  ],
+  actions: [{ id: 'analyze', kind: 'agent', read: ['/note'], prepare: 'required', executable: true, terminal: false }],
+  schema: { type: 'object', properties: { note: { type: 'string' } } },
+  uiSchema: {},
+};
+
+/** 模板卡自带的警告：受理时必须按它的警告 ID 确认。 */
+const WARNING_ISSUE: Issue = { severity: 'warning', message: '备注需要复核', path: '/note', source: 'provider' };
+
+const warningProvider: ProviderDefinition = {
+  providerId: 'warn',
+  templates: [WARNING_TEMPLATE],
+  bindings: [],
+  port: {
+    async execute() {
+      return { status: 'succeeded', receipt: {} };
+    },
+  },
+};
+
+/** 原始字节的写请求：请求体按字节给出，不经字符串编码。 */
+async function postRaw(host: WebHost, path: string, body: Buffer | string): Promise<CapturedResponse> {
+  const response = capture();
+  const stream = Readable.from([typeof body === 'string' ? Buffer.from(body, 'utf8') : body]);
+  await host.handle(
+    request('POST', path, { stream, headers: BROWSER_WRITE_HEADERS }),
+    response.response,
+    async () => undefined,
+  );
+  return response;
+}
+
+/** 动作帧：默认字段齐全，改动按需覆盖。 */
+function actionFrame(fields: Record<string, unknown>): string {
+  return JSON.stringify({
+    operationId: 'op_000000000000000000000010',
+    actionId: 'analyze',
+    baseRevision: 1,
+    input: {},
+    ...fields,
+  });
+}
+
+/** 卡片上的操作号清单。 */
+async function operationIds(surfaceId: string): Promise<string[]> {
+  const hostStore = store;
+  if (hostStore === null) throw new Error('存储未打开');
+  return (await hostStore.listOperations(scopeOf(SESSION), surfaceId)).map((operation) => operation.operationId);
+}
+
+/** 卡片上的操作账。 */
+async function operationOf(surfaceId: string, operationId: string): Promise<OperationRecord> {
+  const hostStore = store;
+  if (hostStore === null) throw new Error('存储未打开');
+  const found = await hostStore.getOperation(scopeOf(SESSION), surfaceId, operationId);
+  if (found === null) throw new Error('操作账不存在');
+  return found;
+}
+
+describe('动作端点的原始字节严格解析', () => {
+  it('重复键、非法 UTF-8、孤立代理项与尾随内容一律 400 且零状态写入', async () => {
+    const events: HostEvent[] = [];
+    const { host, agent } = await setup({ notify: (notice) => { events.push(notice.event); } });
+    const surfaceId = await publishedCard(host);
+    events.length = 0;
+    const path = `${base()}/${surfaceId}/actions`;
+    const frames: Array<{ name: string; body: Buffer | string }> = [
+      {
+        name: '嵌套重复键',
+        body: '{"operationId":"op_000000000000000000000010","actionId":"analyze","baseRevision":1,"input":{"period":"7d","period":"30d"}}',
+      },
+      {
+        name: '非法 UTF-8',
+        body: Buffer.concat([Buffer.from('{"actionId":"ana', 'utf8'), Buffer.from([0xff]), Buffer.from('lye"}', 'utf8')]),
+      },
+      {
+        name: '转义孤立代理项',
+        body: '{"operationId":"op_000000000000000000000010","actionId":"analyze","baseRevision":1,"input":{"note":"\\uD800"}}',
+      },
+      { name: '尾随内容', body: `${actionFrame({})} {"trailing":1}` },
+    ];
+    for (const frame of frames) {
+      const response = await postRaw(host, path, frame.body);
+      expect(response.status(), frame.name).toBe(400);
+      expect(errorOf(response).code, frame.name).toBe('MALFORMED_FRAME');
+    }
+    expect(await operationIds(surfaceId)).toEqual([]);
+    expect(events).toEqual([]);
+    expect(agent.delivered).toEqual([]);
+  });
+
+  it('三个键的显式 null 一律 400：零状态写入，也不取代已有准备', async () => {
+    const events: HostEvent[] = [];
+    const { host, agent } = await setup({ notify: (notice) => { events.push(notice.event); } });
+    const surfaceId = await publishedCard(host);
+    const path = `${base()}/${surfaceId}/actions`;
+    const prepared = await postRaw(host, `${base()}/${surfaceId}/prepare`, JSON.stringify({ actionId: 'analyze', baseRevision: 1, input: {} }));
+    expect(prepared.status()).toBe(200);
+    const confirmationRef = (prepared.json() as { confirmationRef: string }).confirmationRef;
+    events.length = 0;
+    for (const fields of [{ input: null }, { confirmationRef: null }, { acknowledgedWarningIds: null }]) {
+      const response = await postRaw(host, path, actionFrame({ confirmationRef, ...fields }));
+      expect(response.status(), JSON.stringify(fields)).toBe(400);
+      expect(errorOf(response).code, JSON.stringify(fields)).toBe('MALFORMED_FRAME');
+    }
+    // 被拒绝的准备同样不得取代已有准备
+    const rejected = await postRaw(host, `${base()}/${surfaceId}/prepare`, JSON.stringify({ actionId: 'analyze', baseRevision: 1, input: null }));
+    expect(rejected.status()).toBe(400);
+    expect(errorOf(rejected).code).toBe('MALFORMED_FRAME');
+    expect(await operationIds(surfaceId)).toEqual([]);
+    expect(events).toEqual([]);
+    expect(agent.delivered).toEqual([]);
+    // 已有确认引用仍然可用：被拒绝的请求没有动过准备记录
+    const executed = await postRaw(host, path, actionFrame({ confirmationRef }));
+    expect(executed.status()).toBe(200);
+    expect(await operationIds(surfaceId)).toEqual(['op_000000000000000000000010']);
+  });
+
+  it('缺省与显式空数组进入摘要材料的方式不同：同键换参按冲突拒绝', async () => {
+    const { host } = await setup();
+    const surfaceId = await publishedCard(host);
+    const path = `${base()}/${surfaceId}/actions`;
+    const prepare = async (): Promise<string> => {
+      const response = await postRaw(host, `${base()}/${surfaceId}/prepare`, JSON.stringify({ actionId: 'analyze', baseRevision: 1, input: {} }));
+      expect(response.status()).toBe(200);
+      return (response.json() as { confirmationRef: string }).confirmationRef;
+    };
+    // 三次请求只换一个变量：操作号与确认引用保持相同
+    const confirmationRef = await prepare();
+    // 未知顶层字段按既有行为忽略，且不进入摘要材料
+    const first = await postRaw(host, path, actionFrame({ operationId: 'op_000000000000000000000021', confirmationRef, unknownTopLevel: 'ignored' }));
+    expect(first.status()).toBe(200);
+    // 对照：与上面逐字相同的请求重放，按同一请求受理
+    const replay = await postRaw(host, path, actionFrame({ operationId: 'op_000000000000000000000021', confirmationRef, unknownTopLevel: 'ignored' }));
+    expect(replay.status()).toBe(200);
+    // 唯一变量是把缺省换成显式空数组：两者进入摘要材料的方式不同，按换参冲突拒绝
+    const changed = await postRaw(host, path, actionFrame({ operationId: 'op_000000000000000000000021', confirmationRef, acknowledgedWarningIds: [] }));
+    expect(changed.status()).toBe(409);
+    expect(errorOf(changed).code).toBe('DUPLICATE_CONFLICT');
+    // 显式空数组本身可以被受理
+    const empty = await postRaw(host, path, actionFrame({ operationId: 'op_000000000000000000000022', confirmationRef: await prepare(), acknowledgedWarningIds: [] }));
+    expect(empty.status()).toBe(200);
+    // 非空数组按内容送进领域校验，不与缺省或空数组混淆
+    const mismatch = await postRaw(host, path, actionFrame({ operationId: 'op_000000000000000000000023', confirmationRef: await prepare(), acknowledgedWarningIds: ['w1'] }));
+    expect(mismatch.status()).toBe(409);
+    expect(errorOf(mismatch).code).toBe('CONFIRMATION_STALE');
+  });
+
+  it('三个键全缺省的帧进到领域校验：缺确认引用按 409 拒绝', async () => {
+    const { host } = await setup();
+    const surfaceId = await publishedCard(host);
+    const response = await postRaw(
+      host,
+      `${base()}/${surfaceId}/actions`,
+      JSON.stringify({ operationId: 'op_000000000000000000000025', actionId: 'analyze', baseRevision: 1 }),
+    );
+    expect(response.status()).toBe(409);
+    expect(errorOf(response).code).toBe('CONFIRMATION_STALE');
+  });
+
+  it('有必需警告的卡片按警告 ID 受理非空数组', async () => {
+    const providers = createProviderHost();
+    providers.registerProvider(warningProvider);
+    const { host } = await setup({ providers });
+    const descriptor = WARNING_TEMPLATE.actions[0];
+    if (descriptor === undefined) throw new Error('模板应当声明动作');
+    const issued = host.providers.issueSource(
+      scopeOf(SESSION),
+      {
+        template: 'warncard@1',
+        sourceVersion: 'sv-1',
+        schema: WARNING_TEMPLATE.schema,
+        uiSchema: WARNING_TEMPLATE.uiSchema,
+        initial: { note: '待复核' },
+        fieldMeta: [{ path: '/note', label: '备注', writable: 'user' }],
+        issues: [WARNING_ISSUE],
+        actions: [{ id: descriptor.id, kind: descriptor.kind, read: [...(descriptor.read ?? [])] }],
+        actionDescriptors: [descriptor],
+      },
+      Date.now(),
+    );
+    if (!issued.ok) throw new Error(issued.error.message);
+    const surfaceId = await publishedCard(host, {
+      title: '复核',
+      summary: '核对备注后继续。',
+      view: { modes: ['inline'], template: 'warncard@1' },
+      sourceRef: issued.value.ref,
+    });
+    const prepared = await postRaw(host, `${base()}/${surfaceId}/prepare`, JSON.stringify({ actionId: 'analyze', baseRevision: 1, input: {} }));
+    expect(prepared.status()).toBe(200);
+    const confirmation = prepared.json() as { confirmationRef: string; warnings: Issue[] };
+    expect(confirmation.warnings).toHaveLength(1);
+    const acknowledged = confirmation.warnings.map((issue) => warningId(issue));
+    const response = await postRaw(
+      host,
+      `${base()}/${surfaceId}/actions`,
+      actionFrame({ operationId: 'op_000000000000000000000024', confirmationRef: confirmation.confirmationRef, acknowledgedWarningIds: acknowledged }),
+    );
+    expect(response.status()).toBe(200);
+    expect((await operationOf(surfaceId, 'op_000000000000000000000024')).acknowledgedWarningIds).toEqual(acknowledged);
+  });
+});
+
+//#endregion

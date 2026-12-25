@@ -423,7 +423,23 @@ interface NodeProps {
   frame: Frame;
 }
 
-function ComponentNode({ component, index, ancestors, position, frame }: NodeProps): ReactElement {
+/** 列宽权重：各列都是正数才生效；不合法的声明不改变默认等宽布局。 */
+function gridStyle(component: Component): CSSProperties | undefined {
+  if (component.type !== 'Grid') return undefined;
+  const widths = component.widths;
+  if (!Array.isArray(widths) || widths.length === 0) return undefined;
+  if (!widths.every((weight) => typeof weight === 'number' && Number.isFinite(weight) && weight > 0)) return undefined;
+  const columns = typeof component.columns === 'number' ? component.columns : widths.length;
+  if (widths.length !== columns) return undefined;
+  return { gridTemplateColumns: (widths as number[]).map((weight) => `minmax(0, ${weight}fr)`).join(' ') };
+}
+
+function ComponentNode({ component, index, ancestors, position, frame }: NodeProps): ReactElement | null {
+  // 组件声明了只在别的模式显示的，当前模式下整棵子树都不渲染。
+  const showIn = component.showIn;
+  if (Array.isArray(showIn) && showIn.length > 0 && !showIn.includes(frame.mode)) {
+    return null;
+  }
   const path = new Set(ancestors).add(component.id);
   const editable = isUserWritable(component);
   // 本次渲染为这个节点发放的回调绑定当前授权代次；代次一换，之前交出的回调即作废。
@@ -439,7 +455,7 @@ function ComponentNode({ component, index, ancestors, position, frame }: NodePro
     announce: frame.announce,
   };
   return (
-    <div className="iui-node" data-iui-id={component.id}>
+    <div className="iui-node" data-iui-id={component.id} style={gridStyle(component)}>
       {renderComponent(component, ctx, editable)}
       {component.children?.map((childId) => {
         const child = index.get(childId);
@@ -531,7 +547,10 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
     // 全屏关闭：在全屏里交出的回调随之作废。
     epochs.revokeAll();
     controller.closeView();
-  }, [controller, epochs]);
+    // 通知宿主收起为内联视图：fullscreen 模式下外壳只渲染 Overlay，不通知宿主切回 inline 的话，
+    // 弹窗消失后整张卡片也会从会话里消失。宿主未接管本地动作时由 Overlay 自己关闭。
+    onLocalIntent?.('collapse');
+  }, [controller, epochs, onLocalIntent]);
   const fullscreen = mode === 'fullscreen';
   const resolved = useMemo(
     () => resolveTheme(theme, fullscreen ? 'iui-surface--fullscreen' : 'iui-surface--inline'),

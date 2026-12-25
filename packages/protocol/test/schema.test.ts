@@ -323,6 +323,27 @@ describe('内联卡与组件树', () => {
     expect(snapshot.actions).toHaveLength(1);
   });
 
+  it('showIn 必须是 inline/fullscreen 的非空数组', () => {
+    const withShowIn = (showIn: unknown) =>
+      snapshotWith({
+        view: {
+          modes: ['inline', 'fullscreen'],
+          root: 'main',
+          components: [
+            { id: 'main', type: 'Stack', children: ['a', 'b'] },
+            { id: 'a', type: 'Text', text: '仅内嵌', showIn },
+            { id: 'b', type: 'Text', text: '两者都显示' },
+          ],
+          actions: [],
+        },
+        actions: [],
+      });
+    expect(validateSnapshot(withShowIn(['inline']), CAPS).ok).toBe(true);
+    expectCode(validateSnapshot(withShowIn([]), CAPS), 'INVALID_FIELD');
+    expectCode(validateSnapshot(withShowIn(['bogus']), CAPS), 'INVALID_FIELD');
+    expectCode(validateSnapshot(withShowIn('inline'), CAPS), 'INVALID_FIELD');
+  });
+
   it('循环引用被拒绝', () => {
     const raw = snapshotWith({
       view: {

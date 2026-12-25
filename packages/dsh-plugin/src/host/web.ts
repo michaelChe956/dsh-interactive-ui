@@ -12,7 +12,8 @@
  *
  * 事件通知走同源的 SSE：只带版本与标识，不带数据，也不作为权威状态——客户端收到后回源。
  */
-import type { HostEvent, Mutation } from '@iui/protocol';
+import { TextDecoder } from 'node:util';
+import { parseStrictJSON, type HostEvent, type Mutation } from '@iui/protocol';
 import type { Context } from '@deepseek-ai/cordis';
 import { API_PREFIX, MAX_REQUEST_BYTES, REQUEST_TIMEOUT_MS } from './constants.js';
 import { HostError, hostError, toHostError } from './error.js';
@@ -106,6 +107,8 @@ export function statusOf(error: HostError): number {
   switch (error.code) {
     case 'ACCESS_DENIED':
       return error.detail === 'not_found' || error.detail === 'unpublished' ? 404 : 403;
+    case 'MALFORMED_FRAME':
+      return 400;
     case 'REVISION_CONFLICT':
     case 'DUPLICATE_CONFLICT':
     case 'CONFIRMATION_STALE':
@@ -172,6 +175,43 @@ function requireObject(value: unknown, path: string): Record<string, unknown> {
   return value;
 }
 
+/** 严格解码用的 UTF-8 解码器：非法字节序列直接报错，不替换成 U+FFFD。 */
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** 帧损坏：原始字节不是合法帧。逻辑码 MALFORMED_FRAME 映射到 400。 */
+function malformedFrame(message: string, path?: string): HostError {
+  return path === undefined
+    ? hostError('MALFORMED_FRAME', message, { detail: 'malformed_frame' })
+    : hostError('MALFORMED_FRAME', message, { detail: 'malformed_frame', path });
+}
+
+/**
+ * 严格解析动作帧：非法 UTF-8、非法 JSON、重复键、未配对的代理项与尾随内容一律判为帧损坏。
+ * 未知顶层字段按原生既有行为忽略。
+ */
+function parseActionFrame(raw: Buffer): Record<string, unknown> {
+  let text: string;
+  try {
+    text = STRICT_UTF8.decode(raw);
+  } catch {
+    throw malformedFrame('请求体不是合法的 UTF-8');
+  }
+  const parsed = parseStrictJSON(text);
+  if (!parsed.ok) throw malformedFrame(parsed.error.message);
+  return requireObject(parsed.value, '');
+}
+
+/**
+ * 取一个可选键：显式 null 是帧损坏，缺省与显式值必须可区分。
+ * 缺省返回 present=false，显式值返回 present=true。
+ */
+function frameField(frame: Record<string, unknown>, key: string): { present: boolean; value: unknown } {
+  if (!Object.hasOwn(frame, key)) return { present: false, value: undefined };
+  const value = frame[key];
+  if (value === null) throw malformedFrame(`字段不能是显式 null：/${key}`, `/${key}`);
+  return { present: true, value };
+}
+
 /** 创建 Web 宿主：领域服务、操作生命周期与命令接收方共用一份依赖；不含任何 Cordis 接线。 */
 export function createWebHost(options: WebHostOptions): WebHost {
   const listeners = new Map<string, Set<(event: HostEvent) => void>>();
@@ -225,8 +265,8 @@ export function createWebHost(options: WebHostOptions): WebHost {
     }
   }
 
-  /** 有上限、有超时地读完请求体并解析成 JSON 对象。 */
-  async function readJsonBody(request: DshConnectionRequest): Promise<Record<string, unknown>> {
+  /** 有上限、有超时地读完请求体，返回原始字节。 */
+  async function readRawBody(request: DshConnectionRequest): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let size = 0;
     const read = (async () => {
@@ -238,18 +278,23 @@ export function createWebHost(options: WebHostOptions): WebHost {
       }
     })();
     let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(hostError('TIMEOUT', '读取请求体超时', { detail: 'body_timeout' })), REQUEST_TIMEOUT_MS);
-      timer.unref?.();
-    });
+    const timeout = Promise.withResolvers<never>();
+    timer = setTimeout(() => timeout.reject(hostError('TIMEOUT', '读取请求体超时', { detail: 'body_timeout' })), REQUEST_TIMEOUT_MS);
+    timer.unref?.();
     try {
-      await Promise.race([read, timeout]);
+      await Promise.race([read, timeout.promise]);
     } finally {
       clearTimeout(timer);
     }
+    return Buffer.concat(chunks);
+  }
+
+  /** 有上限、有超时地读完请求体并解析成 JSON 对象。 */
+  async function readJsonBody(request: DshConnectionRequest): Promise<Record<string, unknown>> {
+    const raw = await readRawBody(request);
     let parsed: unknown;
     try {
-      parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      parsed = JSON.parse(raw.toString('utf8'));
     } catch {
       throw shapeError('', '不是合法的 JSON');
     }
@@ -283,31 +328,38 @@ export function createWebHost(options: WebHostOptions): WebHost {
       }
       case 'prepare': {
         admitWrite(request);
-        const body = await readJsonBody(request);
+        const frame = parseActionFrame(await readRawBody(request));
+        // 显式 null 先于取值判定：帧损坏时不得构造任何动作命令
+        const input = frameField(frame, 'input');
         respond(
           response,
           200,
           await service.prepare(sessionId, surfaceId ?? '', {
-            actionId: requireText(body.actionId, '/actionId'),
-            baseRevision: requireInteger(body.baseRevision, '/baseRevision'),
-            input: body.input === undefined ? {} : requireObject(body.input, '/input'),
+            actionId: requireText(frame.actionId, '/actionId'),
+            baseRevision: requireInteger(frame.baseRevision, '/baseRevision'),
+            input: input.present ? requireObject(input.value, '/input') : {},
           }),
         );
         return;
       }
       case 'execute': {
         admitWrite(request);
-        const body = await readJsonBody(request);
+        const frame = parseActionFrame(await readRawBody(request));
+        // 显式 null 先于取值判定：帧损坏时不得构造任何动作命令
+        const input = frameField(frame, 'input');
+        const confirmation = frameField(frame, 'confirmationRef');
+        const acknowledged = frameField(frame, 'acknowledgedWarningIds');
         const command: ActionCommand = {
-          operationId: requireText(body.operationId, '/operationId'),
-          actionId: requireText(body.actionId, '/actionId'),
-          baseRevision: requireInteger(body.baseRevision, '/baseRevision'),
-          input: body.input === undefined ? {} : requireObject(body.input, '/input'),
+          operationId: requireText(frame.operationId, '/operationId'),
+          actionId: requireText(frame.actionId, '/actionId'),
+          baseRevision: requireInteger(frame.baseRevision, '/baseRevision'),
+          input: input.present ? requireObject(input.value, '/input') : {},
         };
-        if (body.confirmationRef !== undefined) command.confirmationRef = requireText(body.confirmationRef, '/confirmationRef');
-        if (body.acknowledgedWarningIds !== undefined) {
-          if (!Array.isArray(body.acknowledgedWarningIds)) throw shapeError('/acknowledgedWarningIds', '必须是字符串数组');
-          command.acknowledgedWarningIds = (body.acknowledgedWarningIds as unknown[]).map((id) => requireText(id, '/acknowledgedWarningIds'));
+        // 缺省保持 undefined，显式空数组传空数组：两者的摘要材料必须可区分
+        if (confirmation.present) command.confirmationRef = requireText(confirmation.value, '/confirmationRef');
+        if (acknowledged.present) {
+          if (!Array.isArray(acknowledged.value)) throw shapeError('/acknowledgedWarningIds', '必须是字符串数组');
+          command.acknowledgedWarningIds = acknowledged.value.map((id) => requireText(id, '/acknowledgedWarningIds'));
         }
         const receipt = await service.accept(sessionId, surfaceId ?? '', command);
         respond(response, 200, receipt);

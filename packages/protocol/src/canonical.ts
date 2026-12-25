@@ -9,7 +9,26 @@ import { type Result } from './errors.js';
 /** 严格解析失败时的逻辑码。 */
 const MALFORMED_FRAME = 'MALFORMED_FRAME' as const;
 
+/** 字符串里出现没有配对的 UTF-16 代理项：原文码元与 `\u` 转义解出的码元同罪。 */
+const LONE_SURROGATE = '字符串含未配对的 UTF-16 代理项';
+
+/** 代理项的两半一半是原文、一半是 `\u` 转义：这样的文本无法无损编成 UTF-8，不算配对。 */
+const MIXED_SURROGATE = '字符串的代理项一半是原文、一半是 \\u 转义，无法配对';
+
 class JsonSyntaxError extends Error {}
+
+/**
+ * 值无法按 RFC 8785 规范化时抛出的错误。
+ *
+ * 调用方在写入前据此拒绝（`instanceof CanonicalizationError` 或看 `name`），不要用 blanket catch
+ * 把它混进通用内部错误。
+ */
+export class CanonicalizationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CanonicalizationError';
+  }
+}
 
 class StrictJsonReader {
   private index = 0;
@@ -131,29 +150,55 @@ class StrictJsonReader {
     }
   }
 
+  /**
+   * 读一个字符串并校验代理项配对：高位代理项后面必须紧跟低位代理项，低位代理项前面必须有高位代理项，
+   * 而且两半必须同源——要么都是原文码元，要么都是 `\u` 转义。混写的文本无法无损编成 UTF-8，整段拒绝。
+   */
   private parseString(): string {
     this.index += 1;
     let result = '';
+    /** 等待低位代理项配对的高位代理项；0 表示没有待配对项（0 不是代理项，可以当哨兵）。 */
+    let pendingHigh = 0;
+    /** 待配对的高位代理项是否来自 `\u` 转义。 */
+    let pendingEscaped = false;
     for (;;) {
       if (this.index >= this.text.length) {
         throw new JsonSyntaxError('字符串未闭合');
       }
       const char = this.text[this.index] as string;
       if (char === '"') {
+        if (pendingHigh !== 0) throw new JsonSyntaxError(LONE_SURROGATE);
         this.index += 1;
         return result;
       }
+      let piece: string;
+      let escaped = false;
       if (char === '\\') {
         this.index += 1;
-        result += this.parseEscape();
+        piece = this.parseEscape();
+        escaped = true;
+      } else {
+        if (char.charCodeAt(0) < 0x20) {
+          throw new JsonSyntaxError('字符串含未转义的控制字符');
+        }
+        piece = char;
+        this.index += 1;
+      }
+      // 每个片段恰好是一个码元
+      const unit = piece.charCodeAt(0);
+      if (pendingHigh !== 0) {
+        if (unit < 0xdc00 || unit > 0xdfff) throw new JsonSyntaxError(LONE_SURROGATE);
+        if (escaped !== pendingEscaped) throw new JsonSyntaxError(MIXED_SURROGATE);
+        piece = String.fromCharCode(pendingHigh, unit);
+        pendingHigh = 0;
+      } else if (unit >= 0xd800 && unit <= 0xdbff) {
+        pendingHigh = unit;
+        pendingEscaped = escaped;
         continue;
+      } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+        throw new JsonSyntaxError(LONE_SURROGATE);
       }
-      const code = char.charCodeAt(0);
-      if (code < 0x20) {
-        throw new JsonSyntaxError('字符串含未转义的控制字符');
-      }
-      result += char;
-      this.index += 1;
+      result += piece;
     }
   }
 
@@ -259,7 +304,9 @@ class StrictJsonReader {
 }
 
 /**
- * 严格解析 JSON 文本：拒绝重复键、非 JSON 语法与尾随内容。
+ * 严格解析 JSON 文本：拒绝重复键、非 JSON 语法、尾随内容，以及未配对或原文与转义混写的代理项。
+ *
+ * 解析成功的值里的字符串一定不含孤立代理项，交给 `canonicalize` 不会再因字符串失败。
  */
 export function parseStrictJSON(text: string): Result<unknown> {
   try {
@@ -288,13 +335,13 @@ function canonicalString(value: string): string {
     if (code >= 0xd800 && code <= 0xdbff) {
       const next = value.charCodeAt(index + 1);
       if (!(next >= 0xdc00 && next <= 0xdfff)) {
-        throw new Error('字符串含孤立代理项');
+        throw new CanonicalizationError('字符串含孤立代理项');
       }
       index += 1;
       continue;
     }
     if (code >= 0xdc00 && code <= 0xdfff) {
-      throw new Error('字符串含孤立代理项');
+      throw new CanonicalizationError('字符串含孤立代理项');
     }
   }
   return JSON.stringify(value);
@@ -304,7 +351,7 @@ function canonicalString(value: string): string {
  * 按 RFC 8785 规范化 JSON 值。
  *
  * 键按 UTF-16 码元排序，负零输出为零，数字用 ECMAScript 最短表示。
- * 非法输入（NaN、无穷、非普通对象、循环引用）抛错，不做静默降级。
+ * 非法输入（NaN、无穷、非普通对象、循环引用、孤立代理项）抛 `CanonicalizationError`，不做静默降级。
  */
 export function canonicalize(value: unknown): string {
   return serializeCanonical(value, new Set<object>());
@@ -319,7 +366,7 @@ function serializeCanonical(value: unknown, ancestors: Set<object>): string {
   }
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) {
-      throw new Error('数字必须是有限值');
+      throw new CanonicalizationError('数字必须是有限值');
     }
     if (value === 0) {
       return '0';
@@ -331,7 +378,7 @@ function serializeCanonical(value: unknown, ancestors: Set<object>): string {
   }
   if (Array.isArray(value)) {
     if (ancestors.has(value)) {
-      throw new Error('不支持循环引用');
+      throw new CanonicalizationError('不支持循环引用');
     }
     ancestors.add(value);
     const items = value.map((item) => serializeCanonical(item, ancestors));
@@ -340,7 +387,7 @@ function serializeCanonical(value: unknown, ancestors: Set<object>): string {
   }
   if (isPlainObject(value)) {
     if (ancestors.has(value)) {
-      throw new Error('不支持循环引用');
+      throw new CanonicalizationError('不支持循环引用');
     }
     ancestors.add(value);
     const entries = Object.keys(value)
@@ -349,5 +396,5 @@ function serializeCanonical(value: unknown, ancestors: Set<object>): string {
     ancestors.delete(value);
     return `{${entries.join(',')}}`;
   }
-  throw new Error('值必须是 JSON 可表示的类型');
+  throw new CanonicalizationError('值必须是 JSON 可表示的类型');
 }

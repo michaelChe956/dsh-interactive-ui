@@ -1,0 +1,654 @@
+{
+  "description": "Agent execute 请求的跨语言动作摘要向量，是唯一动作摘要源（Go 侧 agentActionCases 逐条镜像）。每条 name 唯一。input 是收到的原始 JSON 文本；canonical 是预期 RFC 8785 规范文本；sha256 是 canonical 按 UTF-8 编码后的 SHA-256 小写十六进制；digest 是带版本存储值：jcs-v1: 加 32 字节摘要的无填充 Base64URL，共 50 个 ASCII 字符。每条用例恰有 digest 或 rejects 之一。rejects 列出两宿主都必须在确认取代/消费、operation、outbox 或事件写入之前返回的错误码（native / studio 各自可接受的码）；reason 说明原因。同时带 canonical 与 sha256 的 rejects 用例是存在性基准：这两个值只用于证明缺省、显式 null 与显式 [] 的字节互不相同，宿主必须按 rejects 拒绝，任何路径都不得算出或存下它的摘要。缺省键不出现在规范文本里，显式 null 规范化为 null，显式 [] 仍是数组；acknowledgedWarningIds 保持请求顺序，不排序、不去重。inputBase64 是非法 UTF-8 的原始字节，在字节入口拒绝，不进入文本解析；inputCodeUnits 是 TS 原文孤立代理项的 UTF-16 码元（十进制），由测试用 String.fromCharCode 构造，这类输入无法以合法 UTF-8 出现在字节流里，字节侧的等价输入是 inputBase64 的 CESU-8 用例。input 为非空对象的用例只用于规范化，不是动态 agent 的合法业务输入；真实受理使用空对象。",
+  "cases": [
+    {
+      "name": "设计示例：键序、空白、转义代理对与负零不影响规范文本",
+      "input": "{ \"phase\": \"execute\", \"operationId\": \"op_0123456789abcdef01234567\", \"input\": { \"u\": \"\\ud800\\udc00\", \"s\": \"<>&\\n\\u0001\", \"n\": -0 }, \"baseRevision\": 8, \"actionId\": \"confirm_registration\" }",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":{\"n\":0,\"s\":\"<>&\\n\\u0001\",\"u\":\"𐀀\"},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "f68e96fee120f3c1b96b36df55ab34ba760d90a95f5200e4ac2c2f54ea326275",
+      "digest": "jcs-v1:9o6W_uEg88G5azbfVas0unYNkKlfUgDkrCwvVOoyYnU"
+    },
+    {
+      "name": "真实受理形状：input 为空对象且无可选键",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{}}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":{},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "0f9169f38c2ccf45957449fff256fb99f188d6a2fb9430d78ba1a3f330a52b75",
+      "digest": "jcs-v1:D5Fp84wsz0WVdEn_8lb7mfGI1qL7lDDXi6Gj8zClK3U"
+    },
+    {
+      "name": "数值写法 8.0 与 8 同一摘要",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8.0,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{}}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":{},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "0f9169f38c2ccf45957449fff256fb99f188d6a2fb9430d78ba1a3f330a52b75",
+      "digest": "jcs-v1:D5Fp84wsz0WVdEn_8lb7mfGI1qL7lDDXi6Gj8zClK3U"
+    },
+    {
+      "name": "数值写法 8e0 与 8 同一摘要",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8e0,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{}}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":{},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "0f9169f38c2ccf45957449fff256fb99f188d6a2fb9430d78ba1a3f330a52b75",
+      "digest": "jcs-v1:D5Fp84wsz0WVdEn_8lb7mfGI1qL7lDDXi6Gj8zClK3U"
+    },
+    {
+      "name": "缺省：acknowledgedWarningIds 缺省时键不出现",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{},\"confirmationRef\":\"confirm_0123456789abcdef01234567\"}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"confirmationRef\":\"confirm_0123456789abcdef01234567\",\"input\":{},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "bd5752552fe15282c91eddb33ac31cebd054f613fdc7fa414debc9ef7f7943ff",
+      "digest": "jcs-v1:vVdSVS_hUoLJHt2zOsMc69BU9hP9x_pBTevJ7395Q_8"
+    },
+    {
+      "name": "显式空数组：acknowledgedWarningIds 为 [] 与缺省不同",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{},\"confirmationRef\":\"confirm_0123456789abcdef01234567\",\"acknowledgedWarningIds\":[]}",
+      "canonical": "{\"acknowledgedWarningIds\":[],\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"confirmationRef\":\"confirm_0123456789abcdef01234567\",\"input\":{},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "a4153202dd8c6be8d5caf66a1e407fe79039aae02c1b5877ca8dd379d52c0b91",
+      "digest": "jcs-v1:pBUyAt2Ma-jVyvZqHkB_55A5quAsG1h3yo3TedUsC5E"
+    },
+    {
+      "name": "显式 null：acknowledgedWarningIds 规范化为 null，拒绝且不落摘要",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{},\"confirmationRef\":\"confirm_0123456789abcdef01234567\",\"acknowledgedWarningIds\":null}",
+      "canonical": "{\"acknowledgedWarningIds\":null,\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"confirmationRef\":\"confirm_0123456789abcdef01234567\",\"input\":{},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "9d7da70ea7ef15aad1c8411a68bd71699670b09e3d5b2fd45bc9c9a253e1cebf",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME",
+          "INVALID_FIELD"
+        ],
+        "studio": [
+          "invalid_request",
+          "invalid_field"
+        ]
+      },
+      "reason": "explicit_null"
+    },
+    {
+      "name": "显式 null：confirmationRef 规范化为 null，拒绝且不落摘要",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{},\"confirmationRef\":null}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"confirmationRef\":null,\"input\":{},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "5342521b80b88a2c807f6d9048c3440027d21b61074068015e962c6a0771afc4",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME",
+          "INVALID_FIELD"
+        ],
+        "studio": [
+          "invalid_request",
+          "invalid_field"
+        ]
+      },
+      "reason": "explicit_null"
+    },
+    {
+      "name": "显式 null：input 规范化为 null，拒绝且不落摘要",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":null}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":null,\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "e0d07a1fc28d115e93018db380990977e5467588da7ef061dc52c3bc04e1ffc9",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME",
+          "INVALID_FIELD"
+        ],
+        "studio": [
+          "invalid_request",
+          "invalid_field"
+        ]
+      },
+      "reason": "explicit_null"
+    },
+    {
+      "name": "警告顺序：按请求顺序保留，不排序",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{},\"confirmationRef\":\"confirm_0123456789abcdef01234567\",\"acknowledgedWarningIds\":[\"warn_0123456789ab\",\"warn_abcdef012345\"]}",
+      "canonical": "{\"acknowledgedWarningIds\":[\"warn_0123456789ab\",\"warn_abcdef012345\"],\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"confirmationRef\":\"confirm_0123456789abcdef01234567\",\"input\":{},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "cfaa432ff630a260cc5acea153045151140222ba746ec98eb1b735dcc79e0fab",
+      "digest": "jcs-v1:z6pDL_YwomDMWs6hUwRRURQCIrp0bsmOsbc13MeeD6s"
+    },
+    {
+      "name": "警告顺序：同样两条警告换序即不同摘要",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{},\"confirmationRef\":\"confirm_0123456789abcdef01234567\",\"acknowledgedWarningIds\":[\"warn_abcdef012345\",\"warn_0123456789ab\"]}",
+      "canonical": "{\"acknowledgedWarningIds\":[\"warn_abcdef012345\",\"warn_0123456789ab\"],\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"confirmationRef\":\"confirm_0123456789abcdef01234567\",\"input\":{},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "3cdbbbb18d5e1704a12aa1df916aefcb79331981c78400e385a7935af6e52101",
+      "digest": "jcs-v1:PNu7sY1eFwShKqHfkWrvy3kzGYHHhADjhaeTWvblIQE"
+    },
+    {
+      "name": "警告顺序：重复的警告 ID 不去重",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{},\"acknowledgedWarningIds\":[\"warn_0123456789ab\",\"warn_0123456789ab\"]}",
+      "canonical": "{\"acknowledgedWarningIds\":[\"warn_0123456789ab\",\"warn_0123456789ab\"],\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":{},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "d79bb373ddcc7ecbc22531558e9ccfd0e1270b9bd5772bb35141e25698bfd66b",
+      "digest": "jcs-v1:15uzc93MfsvCJTFVjpzP0OEnC5vVdyuzUUHiVpi_1ms"
+    },
+    {
+      "name": "数值边界进入 input：-0、1e-6、1e-7、1e20、1e21",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"e\":1e21,\"a\":-0,\"c\":1e-7,\"b\":1e-6,\"d\":1e20}}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":{\"a\":0,\"b\":0.000001,\"c\":1e-7,\"d\":100000000000000000000,\"e\":1e+21},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "c330510bbbd1b77b71afa8c52c4cf91f485c4dbe109440e05b6974e66484c739",
+      "digest": "jcs-v1:wzBRC7vRt3txr6jFLEz5H0hcTb4QlEDgW2l05mSExzk"
+    },
+    {
+      "name": "键序：BMP、补充平面与私用区按 UTF-16 码元升序",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"😀\":1,\"\":2,\"中文\":3,\"a\":4}}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":{\"a\":4,\"中文\":3,\"😀\":1,\"\":2},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "6686b5c3a196ed18610d84082d1e33004638c14ad1e59939277a1da65075859d",
+      "digest": "jcs-v1:Zoa1w6GW7RhhDYQILR4zAEY4wUrR5Zk5J3odplB1hZ0"
+    },
+    {
+      "name": "转义：控制字符、引号与反斜线按必需转义，斜杠与尖括号不转义",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"s\":\"\\b\\f\\n\\r\\t\\\"\\\\\\/\\u003c\\u003e\\u0026\\u0000\\u001f\"}}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":{\"s\":\"\\b\\f\\n\\r\\t\\\"\\\\/<>&\\u0000\\u001f\"},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "c68e6ba79529c5202701157053967477eea3e8fbe737ec8c72171f1c307ce2bb",
+      "digest": "jcs-v1:xo5rp5UpxSAnARVwU5Z0d-6j6PvnN-yMchcfHDB84rs"
+    },
+    {
+      "name": "转义代理对解出码点后按原文写出",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"u\":\"\\ud83d\\ude00\",\"v\":\"\\ud87e\\udc04\"}}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":{\"u\":\"😀\",\"v\":\"你\"},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "5f84385dafd178138b526044771652aa4dd0d1fe52723a9f485048ef62400568",
+      "digest": "jcs-v1:X4Q4Xa_ReBOLUmBEdxZSqk3Q0f5ScjqfSFBI72JABWg"
+    },
+    {
+      "name": "非字符码点与替换字符不是代理项，照常接受",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"s\":\"\\ufffd\\ufffe\\ufdd0\"}}",
+      "canonical": "{\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"input\":{\"s\":\"�￾﷐\"},\"operationId\":\"op_0123456789abcdef01234567\",\"phase\":\"execute\"}",
+      "sha256": "dbde2ad6f35c90d289082807c25cedfb86f99bb67623c67941a9314a20f3415b",
+      "digest": "jcs-v1:294q1vNckNKJCCgHwlzt-4b5m7Z2I8Z5QakxSiDzQVs"
+    },
+    {
+      "name": "转义高位孤立代理项",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"s\":\"\\ud83d\"}}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "lone_surrogate"
+    },
+    {
+      "name": "转义低位孤立代理项",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"s\":\"\\ude00\"}}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "lone_surrogate"
+    },
+    {
+      "name": "转义高位后跟普通字符",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"s\":\"\\ud83dA\"}}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "lone_surrogate"
+    },
+    {
+      "name": "转义低位在前高位在后",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"s\":\"\\ude00\\ud83d\"}}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "lone_surrogate"
+    },
+    {
+      "name": "合法转义代理对之后的孤立代理项",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"s\":\"\\ud83d\\ude00\\ud83d\"}}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "lone_surrogate"
+    },
+    {
+      "name": "顶层字符串里的转义孤立代理项",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm\\ud83d_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{}}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "lone_surrogate"
+    },
+    {
+      "name": "键名里的转义孤立代理项",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"k\\ude00\":1}}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "lone_surrogate"
+    },
+    {
+      "name": "嵌套重复键",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{\"s\":1,\"s\":2}}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "duplicate_key"
+    },
+    {
+      "name": "转义后相同的重复键",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{},\"in\\u0070ut\":{}}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "duplicate_key"
+    },
+    {
+      "name": "数组内对象的重复键",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{},\"acknowledgedWarningIds\":[{\"a\":1,\"a\":2}]}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "duplicate_key"
+    },
+    {
+      "name": "尾随内容",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{}} {}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "trailing_content"
+    },
+    {
+      "name": "超出双精度范围的数字",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":1e400,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":{}}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "number_out_of_range"
+    },
+    {
+      "name": "非 JSON 字面量",
+      "input": "{\"phase\":\"execute\",\"actionId\":\"confirm_registration\",\"baseRevision\":8,\"operationId\":\"op_0123456789abcdef01234567\",\"input\":NaN}",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "not_json"
+    },
+    {
+      "name": "非法 UTF-8：字符串里的 0xFF 字节",
+      "inputBase64": "eyJwaGFzZSI6ImV4ZWN1dGUiLCJhY3Rpb25JZCI6ImNvbmZpcm1fcmVnaXN0cmF0aW9uIiwiYmFzZVJldmlzaW9uIjo4LCJvcGVyYXRpb25JZCI6Im9wXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsImlucHV0Ijp7InMiOiJ9/yJ9fQ==",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "invalid_utf8"
+    },
+    {
+      "name": "非法 UTF-8：CESU-8 编码的孤立高位代理项",
+      "inputBase64": "eyJwaGFzZSI6ImV4ZWN1dGUiLCJhY3Rpb25JZCI6ImNvbmZpcm1fcmVnaXN0cmF0aW9uIiwiYmFzZVJldmlzaW9uIjo4LCJvcGVyYXRpb25JZCI6Im9wXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsImlucHV0Ijp7InMiOiJ97aC9In19",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "invalid_utf8"
+    },
+    {
+      "name": "非法 UTF-8：截断的四字节序列",
+      "inputBase64": "eyJwaGFzZSI6ImV4ZWN1dGUiLCJhY3Rpb25JZCI6ImNvbmZpcm1fcmVnaXN0cmF0aW9uIiwiYmFzZVJldmlzaW9uIjo4LCJvcGVyYXRpb25JZCI6Im9wXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsImlucHV0Ijp7InMiOiJ98J+YIn19",
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "invalid_utf8"
+    },
+    {
+      "name": "TS 原文高位孤立代理项（UTF-16 码元构造）",
+      "inputCodeUnits": [
+        123,
+        34,
+        112,
+        104,
+        97,
+        115,
+        101,
+        34,
+        58,
+        34,
+        101,
+        120,
+        101,
+        99,
+        117,
+        116,
+        101,
+        34,
+        44,
+        34,
+        97,
+        99,
+        116,
+        105,
+        111,
+        110,
+        73,
+        100,
+        34,
+        58,
+        34,
+        99,
+        111,
+        110,
+        102,
+        105,
+        114,
+        109,
+        95,
+        114,
+        101,
+        103,
+        105,
+        115,
+        116,
+        114,
+        97,
+        116,
+        105,
+        111,
+        110,
+        34,
+        44,
+        34,
+        98,
+        97,
+        115,
+        101,
+        82,
+        101,
+        118,
+        105,
+        115,
+        105,
+        111,
+        110,
+        34,
+        58,
+        56,
+        44,
+        34,
+        111,
+        112,
+        101,
+        114,
+        97,
+        116,
+        105,
+        111,
+        110,
+        73,
+        100,
+        34,
+        58,
+        34,
+        111,
+        112,
+        95,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        34,
+        44,
+        34,
+        105,
+        110,
+        112,
+        117,
+        116,
+        34,
+        58,
+        123,
+        34,
+        115,
+        34,
+        58,
+        34,
+        125,
+        55357,
+        34,
+        125,
+        125
+      ],
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "lone_surrogate"
+    },
+    {
+      "name": "TS 原文键名里的低位孤立代理项（UTF-16 码元构造）",
+      "inputCodeUnits": [
+        123,
+        34,
+        112,
+        104,
+        97,
+        115,
+        101,
+        34,
+        58,
+        34,
+        101,
+        120,
+        101,
+        99,
+        117,
+        116,
+        101,
+        34,
+        44,
+        34,
+        97,
+        99,
+        116,
+        105,
+        111,
+        110,
+        73,
+        100,
+        34,
+        58,
+        34,
+        99,
+        111,
+        110,
+        102,
+        105,
+        114,
+        109,
+        95,
+        114,
+        101,
+        103,
+        105,
+        115,
+        116,
+        114,
+        97,
+        116,
+        105,
+        111,
+        110,
+        34,
+        44,
+        34,
+        98,
+        97,
+        115,
+        101,
+        82,
+        101,
+        118,
+        105,
+        115,
+        105,
+        111,
+        110,
+        34,
+        58,
+        56,
+        44,
+        34,
+        111,
+        112,
+        101,
+        114,
+        97,
+        116,
+        105,
+        111,
+        110,
+        73,
+        100,
+        34,
+        58,
+        34,
+        111,
+        112,
+        95,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        34,
+        44,
+        34,
+        105,
+        110,
+        112,
+        117,
+        116,
+        34,
+        58,
+        123,
+        34,
+        125,
+        56832,
+        34,
+        58,
+        49,
+        125,
+        125
+      ],
+      "rejects": {
+        "native": [
+          "MALFORMED_FRAME"
+        ],
+        "studio": [
+          "invalid_request"
+        ]
+      },
+      "reason": "lone_surrogate"
+    }
+  ]
+}

@@ -17,6 +17,7 @@ import {
   type OutboxTask,
   type SurfaceRecord,
 } from '../src/host/sqlite.js';
+import { OperationLifecycle } from '../src/host/lifecycle.js';
 import { ProviderHost, type ProviderDefinition } from '../src/host/provider.js';
 import { createWebHost, type WebHost } from '../src/host/web.js';
 import { PENDING_PUBLISH_TIMEOUT_MS } from '../src/host/constants.js';
@@ -71,13 +72,27 @@ class FakeAgent implements DeliveryTarget {
   readonly inbox = new Set<string>();
   readonly log = new Set<string>();
   delivered = 0;
+  /** 投递尝试次数：抛错的尝试也计入。 */
+  attempts = 0;
+  /** 投递时抛出该错误，模拟投递结果未知。 */
+  failWith: Error | null = null;
+  /** 只读核对时的钩子：用来模拟核对期间发生的并发写入。 */
+  onProbe: (() => void) | null = null;
+  /** 只读核对的次数：核对会读收件箱与会话日志，不投递任何消息。 */
+  probes = 0;
   inboxHas(messageId: string): boolean {
+    this.probes += 1;
+    this.onProbe?.();
     return this.inbox.has(messageId);
   }
   logHasMessage(messageId: string): boolean {
+    this.probes += 1;
+    this.onProbe?.();
     return this.log.has(messageId);
   }
   deliver(message: DeliveryMessage): void {
+    this.attempts += 1;
+    if (this.failWith !== null) throw this.failWith;
     this.inbox.add(message.id);
     this.delivered += 1;
   }
@@ -91,7 +106,10 @@ interface Harness {
   events: HostEvent[];
 }
 
-async function setup(result: ProviderResult = { status: 'succeeded', receipt: { ok: true } }): Promise<Harness> {
+async function setup(
+  result: ProviderResult = { status: 'succeeded', receipt: { ok: true } },
+  options: { agentOnline?: boolean } = {},
+): Promise<Harness> {
   store = await openHostStore({ file: join(dir, `store-${(sequence += 1)}.sqlite`) });
   const executed: string[] = [];
   const reconciled: string[] = [];
@@ -115,7 +133,7 @@ async function setup(result: ProviderResult = { status: 'succeeded', receipt: { 
     providers,
     now: () => clock,
     notify: (notice) => events.push(notice.event),
-    deliveryTarget: (sessionId) => (sessionId === SESSION ? agent : undefined),
+    deliveryTarget: (sessionId) => (options.agentOnline !== false && sessionId === SESSION ? agent : undefined),
   });
   return { host, agent, executed, reconciled, events };
 }
@@ -153,7 +171,12 @@ function surface(status: SurfaceSnapshot['status'] = 'submitting'): SurfaceRecor
 }
 const CALL = 'call-present-1';
 
-function operation(actionId: string, status: OperationRecord['status'], delivery: Record<string, unknown> | null = null): OperationRecord {
+function operation(
+  actionId: string,
+  status: OperationRecord['status'],
+  delivery: Record<string, unknown> | null = null,
+  requestDigest = 'd',
+): OperationRecord {
   return {
     scope: SCOPE,
     surfaceId: 'sf_1',
@@ -161,7 +184,7 @@ function operation(actionId: string, status: OperationRecord['status'], delivery
     actionId,
     kind: actionId === 'analyze' ? 'agent' : 'tool',
     baseRevision: 2,
-    requestDigest: 'd',
+    requestDigest,
     frozenInput: {},
     params: { fields: { '/period': '7d' }, input: {}, bindingVersion: 'b1', sourceVersion: 'inline-1' },
     paramsDigest: 'p',
@@ -185,6 +208,23 @@ function task(claimUntil: number | null): OutboxTask {
 }
 
 const MESSAGE: DeliveryMessage = { id: deliveryMessageId(OPERATION), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] };
+
+/** 旧算法摘要：没有版本前缀，永远不是首次投递候选。 */
+const LEGACY_DIGEST = 'a'.repeat(64);
+/** 带版本摘要：`jcs-v1:` 加 43 个 Base64URL 字符，严格解码恰为 32 字节。 */
+const VERSIONED_DIGEST = `jcs-v1:${Buffer.alloc(32, 0).toString('base64url')}`;
+
+/** 摘要变体：逐个不合格的写法，领取、预留与投递都必须为零。 */
+const DIGEST_VARIANTS: ReadonlyArray<{ name: string; digest: string }> = [
+  { name: '无版本前缀', digest: LEGACY_DIGEST },
+  { name: '未知前缀', digest: `jcs-v2:${'A'.repeat(43)}` },
+  { name: '含非法字符', digest: `jcs-v1:${'A'.repeat(42)}+` },
+  { name: '42 个字符', digest: `jcs-v1:${'A'.repeat(42)}` },
+  { name: '44 个字符', digest: `jcs-v1:${'A'.repeat(44)}` },
+  { name: '非法尾部比特', digest: `jcs-v1:${'A'.repeat(42)}B` },
+  { name: '截断', digest: `jcs-v1:${'A'.repeat(20)}` },
+  { name: '整体损坏', digest: `jcs-v1:${'A'.repeat(20)}=` },
+];
 
 async function seed(record: SurfaceRecord, op: OperationRecord, outbox: OutboxTask | null): Promise<void> {
   if (store === null) throw new Error('存储未打开');
@@ -268,30 +308,76 @@ describe('崩溃恢复', () => {
     expect((await read((tx) => tx.getSurface(SCOPE, 'sf_1')))?.status).toBe('open');
   });
 
-  it('结果未知的 agent 投递按消息 ID 核对：已进日志不再投递，哪儿都没有才补投', async () => {
+  it('结果未知的 agent 投递只读核对：已进日志按 reconcile_ok 结算，哪儿都没有就不重投', async () => {
     const inLog = await setup();
-    await seed(surface('open'), operation('analyze', 'unknown', { message: MESSAGE }), task(NOW - 1));
+    await seed(surface('open'), operation('analyze', 'unknown', { message: MESSAGE }, VERSIONED_DIGEST), task(NOW - 1));
     inLog.agent.log.add(MESSAGE.id);
     await inLog.host.lifecycle.reconcile();
     expect(inLog.agent.delivered).toBe(0);
-    expect((await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION)))?.status).toBe('succeeded');
-
-    const lost = await setup();
-    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }), task(NOW - 1));
-    lost.agent.log.add(MESSAGE.id);
-    await lost.host.lifecycle.reconcile();
-    expect(lost.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'succeeded', statusVersion: 3 });
 
     const nowhere = await setup();
-    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }), null);
+    await seed(surface('open'), operation('analyze', 'unknown', { message: MESSAGE }, VERSIONED_DIGEST), task(NOW - 1));
     await nowhere.host.lifecycle.reconcile();
-    expect(nowhere.agent.delivered).toBe(1);
-    expect(nowhere.agent.inbox.has(MESSAGE.id)).toBe(true);
+    expect(nowhere.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+  });
+
+  it('预留投递后崩溃且启动时没有活 Agent：会话日志里的那条 user/message 才是结算证据', async () => {
+    const h = await setup(undefined, { agentOnline: false });
+    const pendingOperation = 'op_000000000000000000000002';
+    // 崩溃时的状态：预留已完成、outbox 已完成、操作停在 unknown
+    await seed(surface('open'), operation('analyze', 'unknown', { message: MESSAGE }, VERSIONED_DIGEST), { ...task(null), completedAt: NOW });
+    // 启动时没有活 Agent，也没有待核对的建卡：恢复既不投递也不结算
+    await h.host.lifecycle.reconcile();
+    expect(h.agent.attempts).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+
+    // 离线期间受理的另一条记录：它的消息 ID 不在日志里，对账不能把它当成已投递
+    if (store === null) throw new Error('存储未打开');
+    await store.transaction(async (tx) => {
+      tx.putOperation({
+        ...operation('analyze', 'pending', { message: { ...MESSAGE, id: deliveryMessageId(pendingOperation) } }, VERSIONED_DIGEST),
+        operationId: pendingOperation,
+      });
+    });
+
+    const wrongMessage = { seq: 1, type: 'user/message', data: { id: 'msg-not-ours', role: 'user', content: [{ type: 'text', text: '继续' }] } };
+    const ourMessage = { seq: 2, type: 'user/message', data: { id: MESSAGE.id, role: 'user', content: [{ type: 'text', text: '继续' }] } };
+
+    // 日志里只有别的消息 ID：不是证据，保持待核
+    await h.host.lifecycle.reconcileSession({ id: SESSION, events: () => [wrongMessage] });
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+
+    // 别的会话带着同一条日志过来：不跨会话结算
+    await h.host.lifecycle.reconcileSession({ id: 'session-other', events: () => [wrongMessage, ourMessage] });
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+
+    // 本会话的日志里出现受理时冻结的那条 user/message：结算成功
+    await h.host.lifecycle.reconcileSession({ id: SESSION, events: () => [wrongMessage, ourMessage] });
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'succeeded',
+      statusVersion: 3,
+      receipt: { delivered: true, messageId: MESSAGE.id },
+    });
+
+    // 重复通知：不再结算一次
+    await h.host.lifecycle.reconcileSession({ id: SESSION, events: () => [wrongMessage, ourMessage] });
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'succeeded', statusVersion: 3 });
+    // 未匹配的 pending 记录：不投递也不结算
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', pendingOperation))).toMatchObject({ status: 'pending', statusVersion: 1 });
+    expect(h.agent.attempts).toBe(0);
+    expect(h.agent.delivered).toBe(0);
+    expect(h.executed).toEqual([]);
+    expect(h.reconciled).toEqual([]);
+    expect(h.events).toEqual([
+      { type: 'ui_operation', surfaceId: 'sf_1', revision: 2, operationId: OPERATION, statusVersion: 3 },
+    ]);
   });
 
   it('受理时没有冻结投递消息的 agent 操作按失败处理', async () => {
     const h = await setup();
-    await seed(surface('open'), operation('analyze', 'pending', null), task(null));
+    await seed(surface('open'), operation('analyze', 'pending', null, VERSIONED_DIGEST), task(null));
     await h.host.lifecycle.runOutbox();
     expect(h.agent.delivered).toBe(0);
     expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'failed', receipt: { code: 'HOST_UNAVAILABLE' } });
@@ -302,6 +388,171 @@ describe('崩溃恢复', () => {
     await seed(surface(), operation('commit', 'pending'), task(clock + 60_000));
     await h.host.lifecycle.reconcile();
     expect(h.executed).toEqual([]);
+  });
+});
+
+describe('版本门控与 legacy 恢复', () => {
+  it.each(DIGEST_VARIANTS)('摘要不合格（$name）：active outbox 上零领取、零预留、零投递', async (variant) => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, variant.digest), task(null));
+    await h.host.lifecycle.runOutbox();
+    expect(h.agent.delivered).toBe(0);
+    // 零领取：任务没被领取，租约与 attempt 都不动
+    expect(await read((tx) => tx.getOutboxTask(task(null)))).toMatchObject({ attempt: 0, claimEpoch: 0, claimUntil: null, completedAt: null });
+    // 零预留：操作既没被预留也没被结算
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'pending', statusVersion: 1 });
+  });
+
+  it.each(DIGEST_VARIANTS)('摘要不合格（$name）：恢复与对账路径上零 enqueue、零投递、零状态推进', async (variant) => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, variant.digest), task(NOW - 1));
+    await h.host.lifecycle.reconcile();
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOutboxTask(task(NOW - 1)))).toMatchObject({ attempt: 1, claimEpoch: 1, completedAt: null });
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'pending', statusVersion: 1 });
+  });
+
+  it('摘要不合格的 pending 仍被列为待核：listRecoverable 的公共语义不变', async () => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, LEGACY_DIGEST), task(null));
+    expect(store?.listRecoverable(NOW).map((item) => item.operationId)).toContain(OPERATION);
+    await h.host.lifecycle.reconcile();
+    // 只读核对发生了，但没有任何状态推进
+    expect(h.agent.probes).toBeGreaterThan(0);
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'pending', statusVersion: 1 });
+  });
+
+  it('摘要不合格的 unknown 没有入队证据：只读核对后保持待核', async () => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'unknown', { message: MESSAGE }, LEGACY_DIGEST), task(NOW - 1));
+    await h.host.lifecycle.reconcile();
+    expect(h.agent.probes).toBeGreaterThan(0);
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+  });
+
+  it('摘要不合格的 pending 有入队证据：可结算旧记录，不投递', async () => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, LEGACY_DIGEST), task(NOW - 1));
+    h.agent.log.add(MESSAGE.id);
+    await h.host.lifecycle.reconcile();
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'succeeded',
+      statusVersion: 2,
+      receipt: { delivered: true, messageId: MESSAGE.id },
+    });
+  });
+
+  it('摘要不合格的 pending 没有入队证据：保持待核，不结算', async () => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, LEGACY_DIGEST), task(NOW - 1));
+    await h.host.lifecycle.reconcile();
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'pending', statusVersion: 1 });
+  });
+
+  it('投递在预留之后抛错：记录保持 unknown，回执保留失败原因，并通知浏览器', async () => {
+    const h = await setup();
+    h.agent.failWith = new Error('会话已关闭');
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, VERSIONED_DIGEST), task(null));
+    await h.host.lifecycle.runOutbox();
+    expect(h.agent.attempts).toBe(1);
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'unknown',
+      statusVersion: 2,
+      errorCode: 'OUTCOME_UNKNOWN',
+      receipt: { reason: '会话已关闭' },
+    });
+    expect(h.events).toEqual([
+      { type: 'ui_operation', surfaceId: 'sf_1', revision: 2, operationId: OPERATION, statusVersion: 2 },
+    ]);
+    // 未知结果不再自动重投
+    await h.host.lifecycle.reconcile();
+    expect(h.agent.attempts).toBe(1);
+  });
+
+  it('核对期间操作已被改为 unknown：预留的条件更新落败，不投递', async () => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, VERSIONED_DIGEST), task(null));
+    h.agent.onProbe = () => {
+      h.agent.onProbe = null;
+      void store?.transaction(async (tx) => {
+        const current = tx.getOperation(SCOPE, 'sf_1', OPERATION);
+        if (current === null) return;
+        tx.updateOperation(SCOPE, 'sf_1', OPERATION, current.statusVersion, {
+          ...current,
+          status: 'unknown',
+          statusVersion: current.statusVersion + 1,
+          errorCode: 'OUTCOME_UNKNOWN',
+        });
+      });
+    };
+    await h.host.lifecycle.runOutbox();
+    expect(h.agent.attempts).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+  });
+
+  it('被门控拦下的行不占领取名额：limit 为 1 时仍领到合格记录', async () => {
+    await setup();
+    const legacy = operation('analyze', 'pending', { message: MESSAGE }, LEGACY_DIGEST);
+    const second = { ...legacy, operationId: 'op_000000000000000000000002' };
+    const qualified = { ...legacy, operationId: 'op_000000000000000000000003', requestDigest: VERSIONED_DIGEST };
+    await seed(surface('open'), legacy, task(null));
+    if (store === null) throw new Error('存储未打开');
+    await store.transaction(async (tx) => {
+      tx.putOperation(second);
+      tx.enqueueOutbox({ ...task(null), operationId: second.operationId });
+      tx.putOperation(qualified);
+      tx.enqueueOutbox({ ...task(null), operationId: qualified.operationId });
+    });
+    const claimed = await store.claimOutbox(1, NOW);
+    expect(claimed.map((item) => item.operationId)).toEqual([qualified.operationId]);
+  });
+
+  it('带版本摘要的 pending 在租约过期后只恢复一次', async () => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, VERSIONED_DIGEST), task(NOW - 1));
+    await h.host.lifecycle.reconcile();
+    expect(h.agent.delivered).toBe(1);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'succeeded', statusVersion: 3 });
+  });
+
+  it('带版本摘要的 agent 操作只投递一次：预留唯一，结果经 reconcile_ok 结算', async () => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, VERSIONED_DIGEST), task(null));
+    await Promise.all([h.host.lifecycle.runOutbox(), new OperationLifecycle(h.host.service.context).runOutbox()]);
+    expect(h.agent.delivered).toBe(1);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'succeeded', statusVersion: 3 });
+    expect(await read((tx) => tx.getOutboxTask(task(null)))).toMatchObject({ attempt: 1, claimEpoch: 1, completedAt: NOW });
+  });
+
+  it('同键重放不会产生第二次投递', async () => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, VERSIONED_DIGEST), task(null));
+    await h.host.lifecycle.runOutbox();
+    await h.host.lifecycle.runOutbox();
+    await h.host.lifecycle.reconcile();
+    expect(h.agent.delivered).toBe(1);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'succeeded', statusVersion: 3 });
+  });
+
+  it('预留后崩溃：unknown 的记录只读核对，不再投递也不改状态', async () => {
+    const h = await setup();
+    await seed(surface('open'), operation('analyze', 'unknown', { message: MESSAGE }, VERSIONED_DIGEST), { ...task(null), completedAt: NOW });
+    await h.host.lifecycle.reconcile();
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
+  });
+
+  it('tool 动作不受版本门控影响：旧摘要照常补做与对账', async () => {
+    const h = await setup();
+    await seed(surface(), operation('commit', 'pending', null, LEGACY_DIGEST), task(NOW - 1));
+    await h.host.lifecycle.reconcile();
+    expect(h.executed).toEqual([OPERATION]);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'succeeded' });
   });
 });
 

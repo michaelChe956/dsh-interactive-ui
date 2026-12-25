@@ -12,7 +12,7 @@ import { withStatus } from './card-material.js';
 import { OUTBOX_BATCH, PENDING_PUBLISH_TIMEOUT_MS } from './constants.js';
 import { isPlainObject, type OperationRecord, type OutboxTask } from './operations.js';
 import type { SurfaceRecord } from './operations.js';
-import { scopeOf, type DeliveryMessage, type HostContext, type HostNotice } from './service.js';
+import { isVersionedAgentDigest, scopeOf, type DeliveryMessage, type HostContext, type HostNotice } from './service.js';
 
 /** 一条已提交的 tool/result，作为发布或刷新卡片的证据。 */
 export interface ResultEvidence {
@@ -89,12 +89,27 @@ export class OperationLifecycle {
     this.emit(evidence.sessionId, { type: 'ui_created', surfaceId: anchor.surfaceId, revision: 1 });
   }
 
-  /** 会话在本进程里变活跃时，用它已加载的日志给该会话的待核对创建对账；没有证据的保持待核对。 */
+  /**
+   * 会话在本进程里变活跃时，用它已加载的日志给该会话的待核对创建对账；没有证据的保持待核对。
+   * 同时核对本会话里结果未知的 agent 投递：日志里出现受理时冻结的那条 user/message，
+   * 就是投递已经发生的证据，命中即按成功结算；核对不到就保持待核。
+   * 这条路径只读日志、只结算不投递，也不跨会话、不碰业务动作。
+   */
   async reconcileSession(session: { id: string; events(): readonly { seq: number; type: string; data: unknown }[] }): Promise<void> {
     const pending = (await this.store.transaction((tx) => Promise.resolve(tx.listAnchors('pending')))).filter(
       (anchor) => anchor.scope.sessionId === session.id,
     );
-    if (pending.length === 0) return;
+    // 结果未知的 agent 投递：只有受理时冻结了投递消息的记录才可能被日志证据结算
+    const deliveries: Array<{ operation: OperationRecord; message: DeliveryMessage }> = [];
+    for (const item of this.store.listRecoverable(this.context.now())) {
+      if (item.scope.sessionId !== session.id) continue;
+      const operation = await this.store.getOperation(item.scope, item.surfaceId, item.operationId);
+      if (operation === null || operation.kind !== 'agent' || operation.status !== 'unknown') continue;
+      const message = deliveryMessageOf(operation);
+      if (message === null) continue;
+      deliveries.push({ operation, message });
+    }
+    if (pending.length === 0 && deliveries.length === 0) return;
     const events = session.events();
     for (const anchor of pending) {
       // 证据必须同时匹配会话、工具名与调用号：先找到同调用号的 tool/call 且工具名一致，再找它的结果
@@ -112,6 +127,17 @@ export class OperationLifecycle {
         toolName: anchor.createToolName,
         isError: toolResultFailed(hit.data),
       });
+    }
+    if (deliveries.length === 0) return;
+    // 日志里出现过的 user/message 消息 ID：受理时冻结的那条在其中就是投递证据
+    const logged = new Set<string>();
+    for (const event of events) {
+      if (event.type !== 'user/message' || !isPlainObject(event.data)) continue;
+      if (typeof event.data.id === 'string') logged.add(event.data.id);
+    }
+    for (const { operation, message } of deliveries) {
+      if (!logged.has(message.id)) continue;
+      await this.settle(operation, { status: 'succeeded', receipt: { delivered: true, messageId: message.id } }, null);
     }
   }
 
@@ -170,33 +196,71 @@ export class OperationLifecycle {
       await this.store.completeOutbox(task, this.context.now());
       return;
     }
-    const result = operation.kind === 'agent' ? await this.deliver(operation) : await this.context.providers.executeFrozen(operation);
+    if (operation.kind === 'agent') {
+      await this.executeAgentTask(operation, task);
+      return;
+    }
+    const result = await this.context.providers.executeFrozen(operation);
     await this.settle(operation, result, task);
   }
 
   /**
-   * agent 动作的投递：只投递到卡片所属会话，目标是该会话活着的 Agent。
-   * 消息 ID 由操作号确定：还在收件箱或已进入日志都算已投递，不重复排队。
+   * agent 动作的投递：版本门控先于一切投递动作。
+   * 只有带版本摘要的记录可首次投递：先只读核对收件箱与会话日志（消息 ID 由操作号确定），
+   * 再在事务里预留（pending → unknown、statusVersion + 1，并完成 outbox）；
+   * 只有预留成功的唯一领取者能投递一次。摘要不合格的记录只读核对，保持 pending 待核，不预留也不投递。
    */
-  private async deliver(operation: OperationRecord): Promise<ProviderResult> {
+  private async executeAgentTask(operation: OperationRecord, task: OutboxTask): Promise<void> {
+    if (!isVersionedAgentDigest(operation.requestDigest)) return;
     const message = deliveryMessageOf(operation);
-    const target = this.context.deliveryTarget?.(operation.scope.sessionId);
     if (message === null) {
-      return { status: 'failed', receipt: { code: 'HOST_UNAVAILABLE', message: '受理时没有冻结投递消息' } };
+      await this.settle(operation, { status: 'failed', receipt: { code: 'HOST_UNAVAILABLE', message: '受理时没有冻结投递消息' } }, task);
+      return;
     }
+    const target = this.context.deliveryTarget?.(operation.scope.sessionId);
     if (target === undefined) {
-      return { status: 'failed', receipt: { code: 'RUN_NOT_ACTIVE', message: '会话未激活，请先恢复会话再继续' } };
+      await this.settle(operation, { status: 'failed', receipt: { code: 'RUN_NOT_ACTIVE', message: '会话未激活，请先恢复会话再继续' } }, task);
+      return;
     }
+    // 同一消息还在收件箱或已进入日志：只结算，不重复排队
+    if (target.inboxHas(message.id) || target.logHasMessage(message.id)) {
+      await this.settle(operation, { status: 'succeeded', receipt: { delivered: true, messageId: message.id } }, task);
+      return;
+    }
+    const reserved = await this.reserveDelivery(operation, task);
+    if (reserved === null) return;
+    let result: ProviderResult;
     try {
-      if (target.inboxHas(message.id) || target.logHasMessage(message.id)) {
-        return { status: 'succeeded', receipt: { delivered: true, messageId: message.id } };
-      }
       target.deliver(message);
-      return { status: 'succeeded', receipt: { delivered: true, messageId: message.id } };
+      result = { status: 'succeeded', receipt: { delivered: true, messageId: message.id } };
     } catch (error) {
-      // 投递抛错时不知道是否已入队：按未知处理，由对账按消息 ID 核对
-      return { status: 'unknown', receipt: { reason: error instanceof Error ? error.message : String(error) } };
+      // 投递抛错时不知道是否已入队：按未知处理，交只读核对
+      result = { status: 'unknown', receipt: { reason: error instanceof Error ? error.message : String(error) } };
     }
+    await this.settle(reserved, result, null);
+  }
+
+  /**
+   * 预留一次投递：事务内按期望状态版本把 pending 改成 unknown、statusVersion + 1，并完成 outbox。
+   * 条件更新命中的唯一领取者才可以投递一次；落败者不再投递。
+   */
+  private async reserveDelivery(operation: OperationRecord, task: OutboxTask): Promise<OperationRecord | null> {
+    const now = this.context.now();
+    const reserved: OperationRecord = {
+      ...operation,
+      status: 'unknown',
+      statusVersion: operation.statusVersion + 1,
+      errorCode: 'OUTCOME_UNKNOWN',
+      updatedAt: now,
+    };
+    const won = await this.store.transaction(async (tx) => {
+      if (!tx.updateOperation(operation.scope, operation.surfaceId, operation.operationId, operation.statusVersion, reserved)) {
+        return false;
+      }
+      tx.completeOutbox(task, now);
+      return true;
+    });
+    return won ? reserved : null;
   }
 
   /**
@@ -207,7 +271,11 @@ export class OperationLifecycle {
     const from = operation.status;
     const status = result.status;
     const event = from === 'unknown' ? RECONCILE_EVENT_BY_STATUS[status] : status;
-    if (event === undefined) return;
+    if (event === undefined) {
+      // 结果仍是未知：状态与状态版本都不动，只把回执与失败原因写回，并通知浏览器这次结果未知
+      if (from === 'unknown' && status === 'unknown') await this.noteUnknownOutcome(operation, result);
+      return;
+    }
     const transition = nextOperationStatus(from, event);
     if (!transition.ok) throw new HostTransitionError(transition.error.code, transition.error.message);
     const now = this.context.now();
@@ -248,43 +316,98 @@ export class OperationLifecycle {
   }
 
   /**
+   * 未知结果的落库：状态与状态版本都不动，只把回执与失败原因写回，并通知浏览器这次结果未知。
+   * 投递在预留之后抛错时走这里：浏览器据此知道这次投递结果未知，而不是停在处理中。
+   */
+  private async noteUnknownOutcome(operation: OperationRecord, result: ProviderResult): Promise<void> {
+    const now = this.context.now();
+    const noted: OperationRecord = {
+      ...operation,
+      receipt: result.receipt ?? null,
+      items: (result.items ?? []).map((item) => ({ ...item })),
+      errorCode: 'OUTCOME_UNKNOWN',
+      updatedAt: now,
+    };
+    const surface = await this.store.getSurface(operation.scope, operation.surfaceId);
+    await this.store.transaction(async (tx) => {
+      tx.updateOperation(operation.scope, operation.surfaceId, operation.operationId, operation.statusVersion, noted);
+    });
+    this.emit(operation.scope.sessionId, {
+      type: 'ui_operation',
+      surfaceId: operation.surfaceId,
+      revision: surface?.revision ?? operation.baseRevision,
+      operationId: operation.operationId,
+      statusVersion: noted.statusVersion,
+    });
+  }
+
+  /**
    * 崩溃恢复：待补做的操作重新登记执行任务，结果未知的按原操作号对账；未知不重发。
-   * - unknown 的 agent 投递按消息 ID 核对原会话；unknown 的业务动作只对账，不重发；
+   * - unknown 的 agent 投递只读核对原会话，不再投递；unknown 的业务动作只对账，不重发；
    * - pending 且下游幂等的业务动作补做；不幂等的保持 pending 不重发，记为结果未知；
-   * - pending 的 agent 投递按消息 ID 幂等补做。
+   * - pending 的 agent 投递：带版本摘要的登记执行任务，预留后投递一次；摘要不合格的只读核对，保持待核。
    */
   async reconcile(): Promise<void> {
     for (const item of this.store.listRecoverable(this.context.now())) {
       const operation = await this.store.getOperation(item.scope, item.surfaceId, item.operationId);
       if (operation === null) continue;
+      if (operation.kind === 'agent') {
+        await this.reconcileAgent(operation);
+        continue;
+      }
       if (operation.status === 'unknown') {
-        const result = operation.kind === 'agent' ? await this.deliver(operation) : await this.context.providers.reconcile(operation);
+        const result = await this.context.providers.reconcile(operation);
         if (result.status !== 'unknown') await this.settle(operation, result, null);
         continue;
       }
       const binding = this.context.providers.bindingFor(operation.actionId);
-      const safe = operation.kind === 'agent' || binding?.idempotent === true;
-      if (!safe) {
+      if (binding?.idempotent !== true) {
         // 不幂等的下游不补做：保持待核对，等有权限的人按原操作号处理
         await this.settle(operation, { status: 'unknown', receipt: { code: 'OUTCOME_UNKNOWN' } }, null);
         continue;
       }
-      await this.store.transaction(async (tx) => {
-        tx.enqueueOutbox({
-          kind: 'execute',
-          scope: item.scope,
-          surfaceId: item.surfaceId,
-          operationId: item.operationId,
-          payload: {},
-          claimEpoch: 0,
-          attempt: 0,
-          claimUntil: null,
-          createdAt: this.context.now(),
-          completedAt: null,
-        });
-      });
+      await this.enqueueExecute(operation);
     }
     await this.runOutbox();
+  }
+
+  /**
+   * agent 操作的恢复：只有带版本摘要的 pending 可继续首次投递。
+   * unknown 与摘要不合格的记录只做只读核对（查收件箱与会话日志）：核对到入队证据时可结算旧记录
+   * （只推进状态版本，不是投递）；核对不到就保持 pending/unknown 待核，任何路径都不再投递、不再登记执行任务。
+   */
+  private async reconcileAgent(operation: OperationRecord): Promise<void> {
+    const qualified = isVersionedAgentDigest(operation.requestDigest);
+    if (qualified && operation.status === 'pending') {
+      await this.enqueueExecute(operation);
+      return;
+    }
+    const message = deliveryMessageOf(operation);
+    if (message === null) return;
+    const target = this.context.deliveryTarget?.(operation.scope.sessionId);
+    if (target === undefined) return;
+    const delivered = target.inboxHas(message.id) || target.logHasMessage(message.id);
+    // 没有证据就保持原状态待核；不投递、不登记执行任务
+    if (!delivered) return;
+    await this.settle(operation, { status: 'succeeded', receipt: { delivered: true, messageId: message.id } }, null);
+  }
+
+  /** 登记一条执行任务；同一操作号已有任务时按唯一键幂等。 */
+  private async enqueueExecute(operation: OperationRecord): Promise<void> {
+    await this.store.transaction(async (tx) => {
+      tx.enqueueOutbox({
+        kind: 'execute',
+        scope: operation.scope,
+        surfaceId: operation.surfaceId,
+        operationId: operation.operationId,
+        payload: {},
+        claimEpoch: 0,
+        attempt: 0,
+        claimUntil: null,
+        createdAt: this.context.now(),
+        completedAt: null,
+      });
+    });
   }
 }
 

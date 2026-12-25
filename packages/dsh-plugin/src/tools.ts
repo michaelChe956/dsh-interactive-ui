@@ -197,6 +197,25 @@ function requireObject(args: Record<string, unknown>, key: string): Record<strin
   return value;
 }
 
+/* 参数原样透传给宿主：Studio 会核对命令载荷与模型工具调用逐字节一致，不能在这里改写参数。 */
+
+const VIEW_SCHEMA: JsonSchemaNode = {
+  type: 'object',
+  description: '内联视图（JSON 对象，不是字符串）：{ modes, root, components, actions }',
+  properties: {
+    modes: { type: 'array', items: { type: 'string' }, description: '视图模式：inline / fullscreen' },
+    root: { type: 'string', description: '根组件 ID' },
+    components: { type: 'array', items: { type: 'object' }, description: '组件数组' },
+    actions: { type: 'array', items: { type: 'object' }, description: '动作数组' },
+  },
+  required: ['modes', 'root', 'components', 'actions'],
+};
+
+const DATA_SCHEMA: JsonSchemaNode = {
+  type: 'object',
+  description: '初始数据对象（可选）',
+};
+
 async function dispatch(
   sink: CommandSink,
   exec: ToolRunContext,
@@ -244,14 +263,19 @@ const TOOL_SPECS: readonly ToolSpec[] = [
       + '何时使用：用户需要选择、确认、填写或核对内容时调用，例如让用户在几个选项里挑选、确认一项操作、填写表单或核对信息。'
       + '这时直接调用本工具，不要用文字罗列选项让用户回复，也不要自己写界面代码。'
       + '参数：title（标题）、summary（一句话摘要）、view（组件树：root、components、actions、modes）、'
-      + 'data（初始数据，可选）。只能描述展示意图，不能指定身份、路径或权限。',
+      + 'data（初始数据，可选）。只能描述展示意图，不能指定身份、路径或权限。'
+      + '每次调用只提交一个 JSON 对象，不使用代码围栏。'
+      + 'view 和 data（如提供）直接传对象，不要字符串化；最外层对象闭合后不追加任何字符。'
+      + '常用展示属性：Grid 用 columns 与 widths（列宽权重数组）控制列数与列宽；'
+      + 'Choice 用 display: "select" 显示为下拉选择框；组件用 showIn: ["inline"] 或 ["fullscreen"] 只在对应视图模式显示。'
+      + '卡片在本回合结束后仍保持开放；用户操作卡片并继续对话时保留这张卡片，不需要关闭。',
     parameters: {
       type: 'object',
       properties: {
         title: { type: 'string', description: '卡片标题，120 字符以内' },
         summary: { type: 'string', description: '一句话摘要，500 字符以内' },
-        view: { ...ANY_JSON, description: '内联视图：{ root, components, actions, modes }' },
-        data: { ...ANY_JSON, description: '初始数据对象（可选）' },
+        view: VIEW_SCHEMA,
+        data: DATA_SCHEMA,
       },
       required: ['title', 'summary', 'view'],
     },
@@ -277,14 +301,15 @@ const TOOL_SPECS: readonly ToolSpec[] = [
       '更新本会话里一张仍然开放的卡片中允许 AI 写入的值。'
       + '何时使用：卡片已经由 ui_present 创建，需要根据新的信息改动卡内允许 AI 写入的值时调用；'
       + '需要用户做新的选择或确认时，仍然用卡片上的动作，不要改用文字问答。'
-      + '参数：surfaceId、baseRevision（当前版本）、'
+      + '参数：surfaceId、baseRevision（卡片当前版本，取自最近一次创建或更新回执）、'
       + 'changes（[{ op: "set", path, value }] 或 [{ op: "reset", path }] 或 [{ op: "resetAll" }]）。'
-      + '不能修改动作、权限、字段类型或用户改过的值；换模板请用 ui_present 另建一张卡。',
+      + '不能修改动作、权限、字段类型或用户改过的值；版本冲突时按错误说明里的当前版本重试，不要反复猜版本；'
+      + '换模板请用 ui_present 另建一张卡。',
     parameters: {
       type: 'object',
       properties: {
         surfaceId: { type: 'string', description: 'ui_present 回执里的卡片 ID' },
-        baseRevision: { type: 'integer', description: '卡片当前版本' },
+        baseRevision: { type: 'integer', description: '卡片当前版本，取自最近一次创建或更新回执' },
         changes: { ...ANY_JSON, description: '变更数组' },
       },
       required: ['surfaceId', 'baseRevision', 'changes'],
@@ -305,14 +330,16 @@ const TOOL_SPECS: readonly ToolSpec[] = [
     name: CLOSE_TOOL,
     description:
       '关闭本会话里一张仍然开放的展示卡，使其只读。'
-      + '何时使用：用户已经在 ui_present 创建的卡片上完成操作、卡片内容不再需要改动时调用。'
-      + '参数：surfaceId、baseRevision、reason。'
-      + '只在用户没有未提交修改时生效；不能撤销已经提交的业务操作。',
+      + '何时使用：只有用户明确要求关闭、或这张卡片已被新卡替代不再需要时才调用；'
+      + '用户点了卡片动作并继续对话属于非终结流程，请保留原卡，不要关闭。'
+      + '参数：surfaceId、baseRevision（卡片当前版本，取自最近一次创建或更新回执）、reason。'
+      + '卡片上有用户改过的值（人工保护）或含业务写动作时不能关闭；版本冲突时不要反复猜版本重试；'
+      + '不能撤销已经提交的业务操作。',
     parameters: {
       type: 'object',
       properties: {
         surfaceId: { type: 'string', description: 'ui_present 回执里的卡片 ID' },
-        baseRevision: { type: 'integer', description: '卡片当前版本' },
+        baseRevision: { type: 'integer', description: '卡片当前版本，取自最近一次创建或更新回执' },
         reason: { type: 'string', description: '关闭原因' },
       },
       required: ['surfaceId', 'baseRevision', 'reason'],

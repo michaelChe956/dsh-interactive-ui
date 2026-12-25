@@ -118,9 +118,11 @@ export function bridgeSink(channel: StudioChannel): CommandSink {
         throw new CommandRejectedError({ code: 'OUTCOME_UNKNOWN', message: 'Studio 已接收但尚未给出卡片，结果待核对' });
       }
       if (outcome.status === 'rejected') {
+        // 宿主给出的拒绝说明（校验失败原因等）原样交给模型，模型才能自我修正参数
+        const reason = outcome.message.length > 0 && outcome.message !== '宿主拒绝了这次请求' ? outcome.message : '';
         throw new CommandRejectedError({
           code: protocolCodeOf(outcome.code),
-          message: 'Studio 拒绝了这次请求',
+          message: reason.length > 0 ? `Studio 拒绝了这次请求：${reason}` : 'Studio 拒绝了这次请求',
           ...(outcome.code.length > 0 ? { detail: outcome.code.slice(0, 64) } : {}),
         });
       }

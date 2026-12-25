@@ -1,9 +1,8 @@
 {
-  "name": "@iui/dsh-plugin",
+  "name": "@cadence-aria/dsh-iu-plugin",
   "version": "0.1.0",
   "description": "DSH 插件：原生 Web 宿主（工具、SQLite 存储与会话正文卡片）与 Studio 受管进程通道客户端",
   "type": "module",
-  "private": true,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -19,8 +18,14 @@
   },
   "files": [
     "dist",
-    "cordis.patch.yml"
+    "!dist/*.tgz",
+    "!dist/**/*.map",
+    "cordis.patch.yml",
+    "skills/"
   ],
+  "engines": {
+    "dsh": "0.2.2-rc.3"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -41,12 +46,10 @@
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.client.json"
   },
-  "dependencies": {
+  "devDependencies": {
     "@iui/core": "workspace:*",
     "@iui/protocol": "workspace:*",
-    "@iui/react": "workspace:*"
-  },
-  "devDependencies": {
+    "@iui/react": "workspace:*",
     "@types/node": "^24.19.5",
     "typescript": "^5.9.3",
     "vitest": "^5.1.2"
