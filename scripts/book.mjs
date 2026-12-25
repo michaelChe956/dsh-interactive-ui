@@ -96,6 +96,7 @@ const homeHero = () => {
     <div class="book-orb book-orb-two"></div>
     <div class="book-orb book-orb-three"></div>
     <div class="book-hero-window">
+      <span class="book-hero-scan" aria-hidden="true"></span>
       <div class="book-hero-window-bar">
         <span class="book-window-dots"><i></i><i></i><i></i></span>
         <span class="book-hero-window-name">ui_present · 新生入园登记</span>
@@ -123,6 +124,7 @@ const fence = (tokens, idx, options, env, self) => {
   const token = tokens[idx];
   const info = token.info.trim().split(/\s+/)[0] ?? '';
   let prefix = '';
+  let demoId;
   if (info === 'json' && env.page && !env.page.demoUsed) {
     try {
       const raw = JSON.parse(token.content);
@@ -132,7 +134,7 @@ const fence = (tokens, idx, options, env, self) => {
           env.demoId = (env.demoSerial ?? 0) + 1;
           env.demoSerial = env.demoId;
           env.page.demoUsed = true;
-          const demoId = `demo-${env.demoSerial}`;
+          demoId = `demo-${env.demoSerial}`;
           env.page.examples.push({ id: demoId, raw });
           prefix = `<div class="book-demo" data-demo-id="${demoId}"></div><script type="application/json" data-book-demo="${demoId}">${JSON.stringify(raw).replaceAll('<', '\\u003c')}</script>`;
         }
@@ -142,7 +144,7 @@ const fence = (tokens, idx, options, env, self) => {
     }
   }
   const rendered = defaultFence(tokens, idx, options, env, self);
-  return `${prefix}<div class="book-shiki" data-lang="${esc(info || 'text')}"><div class="book-code-bar"><span class="book-window-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="book-code-lang">${esc(info || 'text')}</span><button type="button" class="book-copy">复制代码</button></div>${rendered}</div>`;
+  return `${prefix}<div class="book-shiki" data-lang="${esc(info || 'text')}"${demoId === undefined ? '' : ` data-demo-id="${demoId}"`}><div class="book-code-bar"><span class="book-window-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="book-code-lang">${esc(info || 'text')}</span><button type="button" class="book-copy">复制代码</button></div>${rendered}</div>`;
 };
 md.renderer.rules.fence = fence;
 const defaultLink = md.renderer.rules.link_open ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
@@ -285,6 +287,7 @@ for (const [index, page] of pages.entries()) {
 </head>
 <body class="book-page ${isHome ? 'book-home-main' : ''}" data-page="${isHome ? 'home' : page.rel.startsWith('components/') ? 'component' : 'guide'}">
   <a class="book-skip" href="#main">跳到正文</a>
+  <div class="book-ambient-spot" aria-hidden="true"></div>
   <header class="book-topbar">
     <div class="book-topbar-inner">
       <button type="button" class="book-nav-toggle" id="book-nav-toggle" aria-expanded="false" aria-controls="book-sidebar">目录</button>
