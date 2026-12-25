@@ -20,32 +20,32 @@
 
 ### 2.1 环境与装配
 
-- 5273 本地栈：`http://127.0.0.1:5273/`，`14051/healthz` 返回 `{"mode":"all-in-one","status":"ok"}`。
-- 镜像 `localhost/harness-studio/server-all-in-one:0.1.0` 通过仓库 Dockerfile 的 `npm install --omit=dev @cadence-aria/dsh-iu-plugin@0.1.0` 阶段构建；镜像 ID `6bdb44a576c5…`。本次本机网络访问 `deb.debian.org` 过慢，仅临时把 final 阶段的 apt 软件源替换为清华镜像（其余构建步骤、npm 插件安装阶段与仓库 Dockerfile 相同），用于本地验收镜像。
-- 运行容器 `podman-dev_harness-api_1` 的挂载表只包含 `/cfg` 和 `/var/lib/harness-studio/workspaces`，**没有 `/opt/harness-studio/dsh-bridge/iui` 本地 bind mount**；容器内 bridge 从 npm 安装产物读取，摘要与 manifest 一致。
+- 本地验收入口为 5273，Studio 以 `all-in-one` 模式运行，健康检查通过。
+- 服务端通过 `server/Dockerfile.all-in-one` 的 npm 安装阶段获取 `@cadence-aria/dsh-iu-plugin@0.1.0`。本次构建仅替换了最终阶段的 Debian 软件源，未替换插件来源。
+- 容器未挂载本地插件目录；从镜像中读取的 bridge 摘要与 npm 清单一致。
 - 切换脚本验证：`dev` 模式下容器增加本地 `dsh-interactive-ui/packages/dsh-plugin/dist/studio` 挂载；`npm` 模式下该挂载不存在。两种模式均可正常启动服务并通过摘要校验。
-- 预设 `kindergarten_collector` v16：模型 `tenant/MiniMax-M3.1-Flash`；`required_skills` 为 `dsh-interactive-ui@1.0.1`、`kindergarten-enrollment@1.1.0`、`kindergarten-parent-notice@1.0.0`、`kindergarten-enrollment-view@1.0.0`；`default_mcp_ids` 引用 connector `mcp_6d5228d2bbc6608d22c2523c` revision 2。
+- 预设 `kindergarten_collector` v16：模型 `tenant/MiniMax-M3.1-Flash`；`required_skills` 为 `dsh-interactive-ui@1.0.1`、`kindergarten-enrollment@1.1.0`、`kindergarten-parent-notice@1.0.0`、`kindergarten-enrollment-view@1.0.0`；`default_mcp_ids` 引用本次测试的幼儿园连接器。
 - 连接器：`http://kindergarten-mcp:8080/mcp`，`streamable_http`，健康状态 `healthy`，白名单为 `student_enroll`、`parent_notice_send`、`request_status`。
 
 ### 2.2 实测结果
 
-会话：`conv_08db901e8c5f2b5f57e49bb7`（preset version 16）。5 个 run 全部 `completed`。
+同一会话使用预设 v16，5 个 run 全部 `completed`。
 
 | 功能 | 用户操作 | 实际工具调用 | 结果 |
 |---|---|---|---|
-| 幼儿入园登记 | 发送“你好，我想登记一名新生入园小朋友的信息” → 点击登记卡“确认提交”→ 勾选警告并确认执行 | `skill(kindergarten-enrollment)`、`skill(dsh-interactive-ui)`、`mcp__kindergarten-mcp_2f2df8__student_enroll`、`ui_present` | 生成全组件登记卡（41 个组件、22 类组件、`inline + fullscreen`）；真实 MCP 返回 `enrollment_id` 与 `recipient_id`；生成「新生入园登记回执」卡 |
-| 入园登记信息查看 | 发送“请查看刚才的入园登记信息” | `skill(kindergarten-enrollment-view)`、`mcp__kindergarten-mcp_2f2df8__request_status`、`ui_present` | 生成只读「入园登记信息查看」卡（13 个组件、10 类组件，仅 `expand/collapse` 本地动作）；未调用登记/通知工具 |
-| 家长通知 | 发送“给刚登记孩子的家长发一条入园提醒，先生成通知确认卡片，不要直接发送。” → 点击“确认发送通知”→ 勾选警告并确认执行 | `skill(kindergarten-parent-notice)`、`ui_present`、`mcp__kindergarten-mcp_2f2df8__parent_notice_send` | 先生成通知确认卡，确认后调用真实 `parent_notice_send`；返回 `notification_id`、`delivery=stored_in_local_inbox` 并生成通知回执卡 |
+| 幼儿入园登记 | 发送“你好，我想登记一名新生入园小朋友的信息” → 点击登记卡“确认提交”→ 勾选警告并确认执行 | `skill(kindergarten-enrollment)`、`skill(dsh-interactive-ui)`、`…__student_enroll`、`ui_present` | 生成全组件登记卡（41 个组件、22 类组件、`inline + fullscreen`）；真实 MCP 返回 `enrollment_id` 与 `recipient_id`；生成「新生入园登记回执」卡 |
+| 入园登记信息查看 | 发送“请查看刚才的入园登记信息” | `skill(kindergarten-enrollment-view)`、`…__request_status`、`ui_present` | 生成只读「入园登记信息查看」卡（13 个组件、10 类组件，仅 `expand/collapse` 本地动作）；未调用登记/通知工具 |
+| 家长通知 | 发送“给刚登记孩子的家长发一条入园提醒，先生成通知确认卡片，不要直接发送。” → 点击“确认发送通知”→ 勾选警告并确认执行 | `skill(kindergarten-parent-notice)`、`ui_present`、`…__parent_notice_send` | 先生成通知确认卡，确认后调用真实 `parent_notice_send`；返回 `notification_id`、`delivery=stored_in_local_inbox` 并生成通知回执卡 |
 
 本次会话实际创建 5 张卡片：
 
-| surface | 标题 | 组件数 | 类型数 | 动作 |
+| 序号 | 标题 | 组件数 | 类型数 | 动作 |
 |---|---|---:|---:|---|
-| `sf_384661d1b495cc4c78294971` | 新生入园信息登记 · 全组件登记卡 | 41 | 22 | expand/collapse（local）、submit/upload（agent，prepare=required） |
-| `sf_2481491864604364a35ff131` | 新生入园登记回执 | 3 | 3 | 无 |
-| `sf_adf33b6095586046e8e5a4ff` | 入园登记信息查看 | 13 | 10 | expand/collapse（local） |
-| `sf_6d3c7004ccb5b66923e7d3b4` | 家长入园提醒 · 通知确认卡 | 12 | 10 | expand/collapse（local）、send（agent，prepare=required） |
-| `sf_c1c29bbd14ddbc49376c93e0` | 家长通知发送回执 | 5 | 4 | 无 |
+| 1 | 新生入园信息登记 · 全组件登记卡 | 41 | 22 | expand/collapse（local）、submit/upload（agent，prepare=required） |
+| 2 | 新生入园登记回执 | 3 | 3 | 无 |
+| 3 | 入园登记信息查看 | 13 | 10 | expand/collapse（local） |
+| 4 | 家长入园提醒 · 通知确认卡 | 12 | 10 | expand/collapse（local）、send（agent，prepare=required） |
+| 5 | 家长通知发送回执 | 5 | 4 | 无 |
 
 MCP 持久状态与只读验证：
 
@@ -57,7 +57,7 @@ MCP 持久状态与只读验证：
 ### 2.3 观测
 
 - 查看阶段模型曾 3 次把 `actions` 放到 `view` 之外，被 Studio 协议校验拒绝；model 按错误反馈修正后成功创建查看卡。期间只调用了只读 `request_status`，未产生业务写入。
-- 真实模型使用连接器前缀后的工具别名（`mcp__kindergarten-mcp_2f2df8__*`），没有使用原始 catalog 工具名；这符合 Studio 的实际模型工具命名规则。
+- 表中 Studio 工具用 `…__` 省略连接器前缀。实际调用必须使用当前回合的完整工具名，不要照抄某个环境生成的别名。
 
 ## 3. 官方 DSH 原生 Web 测试
 
@@ -72,14 +72,14 @@ dsh plugin --profile npm-e2e add @cadence-aria/dsh-iu-plugin@0.1.0
 
 从 npm registry 下载并安装 `@cadence-aria/dsh-iu-plugin@0.1.0`，安装后的 `dist/index.js` 与 npm 包内容摘要一致；profile bundle 包含 `@cadence-aria/dsh-iu-plugin`，`dsh --dump-config` 出现 `interactive-ui` 行。
 
-- 真实模型：DeepSeek Flash（`deepseek-flash-gateway`，`openai-completions`，`http://103.236.76.196:9527/v1`）；API key 只写入一次性 `$DSH_HOME/.credentials.yaml`（0600），未进入配置、命令行、日志或仓库。
+- 真实模型：DeepSeek Flash（`openai-completions`）。模型凭据由临时 profile 的凭据服务管理。
 - 项目根：`<project>/.dsh/skills/` 放入三份业务 Skill：`kindergarten-enrollment`、`kindergarten-enrollment-view`、`kindergarten-parent-notice`；通用 `dsh-interactive-ui` Skill 由插件 runtime 注册。
 - MCP：目标 preset 的 `config.plugins` 增加 `@deepseek-ai/dsh-mcp-client`，`transport: streamable-http`、`serverName: kindergarten`、`url: http://kindergarten-mcp:8080/mcp`；Authorization 由容器内 0600 token 文件在运行时读取，`expandTemplates: false`、`failOnStartupError: true`。
 - 原生 Web 由一次性容器运行，容器加入 Studio 本地网络和幼儿园 MCP 专用网络；Web 页面通过 5273 打开，仅用于本次测试，结束后容器已移除、Studio web-dev 已恢复。
 
 ### 3.2 实测结果
 
-DSH 会话：`session-3ab5ec88-849d-4af9-a42c-34e69f0f12b3`。5 个 turn 全部 `completed`，共 20 steps。
+同一 DSH 会话的 5 个 turn 全部 `completed`，共 20 步。
 
 | 功能 | 实际工具调用 | 结果 |
 |---|---|---|
@@ -89,13 +89,13 @@ DSH 会话：`session-3ab5ec88-849d-4af9-a42c-34e69f0f12b3`。5 个 turn 全部 
 
 会话创建的 5 张卡片（来自 profile 的 `interactive-ui/store.sqlite`）：
 
-| surface | 标题 | 组件数 | 类型数 |
+| 序号 | 标题 | 组件数 | 类型数 |
 |---|---|---:|---:|
-| `sf_cd93fbfd37e61a08` | 新生入园信息登记 · 全组件登记卡 | 41 | 22 |
-| `sf_5d0b4674527d7a9e` | 新生入园登记回执 | 3 | 3 |
-| `sf_6400300792517886` | 入园登记信息查看 | 13 | 10 |
-| `sf_3681e2220d29dab8` | 家长入园提醒 · 发送确认 | 11 | 8 |
-| `sf_37d16be49165ee7e` | 家长入园提醒 · 发送回执 | 4 | 4 |
+| 1 | 新生入园信息登记 · 全组件登记卡 | 41 | 22 |
+| 2 | 新生入园登记回执 | 3 | 3 |
+| 3 | 入园登记信息查看 | 13 | 10 |
+| 4 | 家长入园提醒 · 发送确认 | 11 | 8 |
+| 5 | 家长入园提醒 · 发送回执 | 4 | 4 |
 
 MCP 状态：
 
