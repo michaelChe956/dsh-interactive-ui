@@ -55,10 +55,32 @@ function DemoCard({ raw, id }: { readonly raw: unknown; readonly id: string }): 
   const [controller] = useState(() => port.open(snapshot, { debounceMs: 0 }));
   const actionClient = useMemo(() => new ActionClient({ port, controller }), [controller]);
   const [note, setNote] = useState('交互预览：数据只保存在当前页面，不会调用业务服务。');
+  const [active, setActive] = useState(false);
+  const [ping, setPing] = useState(false);
   useEffect(() => () => controller.dispose(), [controller]);
+  useEffect(() => {
+    const code = document.querySelector<HTMLElement>(`.book-shiki[data-demo-id="${id}"]`);
+    if (code === null) return;
+    code.classList.toggle('is-linked', active);
+    return () => code.classList.remove('is-linked');
+  }, [active, id]);
+  useEffect(() => {
+    if (!ping) return;
+    const timer = window.setTimeout(() => setPing(false), 650);
+    return () => window.clearTimeout(timer);
+  }, [ping]);
   return (
-    <div className="book-demo-shell" data-demo-id={id}>
-      <div className="book-demo-toolbar">
+    <div
+      className={`book-demo-shell${active ? ' is-active' : ''}`}
+      data-demo-id={id}
+      onPointerEnter={() => setActive(true)}
+      onPointerLeave={() => setActive(false)}
+      onFocusCapture={() => setActive(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setActive(false);
+      }}
+    >
+      <div className={`book-demo-toolbar${ping ? ' is-ping' : ''}`}>
         <span>交互预览</span>
         <span className="book-demo-note">{note}</span>
       </div>
@@ -69,6 +91,7 @@ function DemoCard({ raw, id }: { readonly raw: unknown; readonly id: string }): 
           theme={defaultTheme}
           actionClient={actionClient}
           onLocalIntent={(actionId, payload) => {
+            setPing(true);
             setNote(`演示环境已受理本地动作：${actionId}${payload === undefined ? '' : `（${JSON.stringify(payload)}）`}`);
             return '演示环境已受理';
           }}
@@ -146,17 +169,23 @@ function enhanceCodeBlocks(): void {
     const lang = (block.dataset.lang ?? 'text').toLowerCase();
     code.innerHTML = highlightCode(code.textContent ?? '', lang);
     code.dataset.highlighted = 'true';
-    block.querySelector<HTMLButtonElement>('.book-copy')?.addEventListener('click', async () => {
+    const button = block.querySelector<HTMLButtonElement>('.book-copy');
+    if (button === null) continue;
+    let feedbackTimer: number | undefined;
+    const setFeedback = (label: string, state: '' | 'is-copied' | 'is-copy-failed'): void => {
+      button.textContent = label;
+      button.classList.toggle('is-copied', state === 'is-copied');
+      button.classList.toggle('is-copy-failed', state === 'is-copy-failed');
+    };
+    button.addEventListener('click', async () => {
+      if (feedbackTimer !== undefined) window.clearTimeout(feedbackTimer);
       try {
         await navigator.clipboard.writeText(code.textContent ?? '');
-        const button = block.querySelector<HTMLButtonElement>('.book-copy');
-        if (button !== null) {
-          button.textContent = '已复制';
-          setTimeout(() => { button.textContent = '复制代码'; }, 1500);
-        }
+        setFeedback('已复制', 'is-copied');
+        feedbackTimer = window.setTimeout(() => { setFeedback('复制代码', ''); feedbackTimer = undefined; }, 1600);
       } catch {
-        const button = block.querySelector<HTMLButtonElement>('.book-copy');
-        if (button !== null) button.textContent = '复制失败';
+        setFeedback('复制失败', 'is-copy-failed');
+        feedbackTimer = window.setTimeout(() => { setFeedback('复制代码', ''); feedbackTimer = undefined; }, 2200);
       }
     });
   }
@@ -188,36 +217,123 @@ function enhanceNavigation(): void {
     link.addEventListener('click', () => setNav(false));
   }
 
-  const updateProgress = (): void => {
+  const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const finePointer = window.matchMedia('(pointer: fine)').matches;
+  const topbar = document.querySelector<HTMLElement>('.book-topbar');
+  const tocLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>('.book-toc a'));
+  const tocHeadings = tocLinks.map((link) => ({ link, target: document.getElementById(link.hash.slice(1)) })).filter((item) => item.target !== null);
+  let currentToc: { link: HTMLAnchorElement; target: HTMLElement | null } | undefined;
+
+  const updatePosition = (): void => {
     const max = document.documentElement.scrollHeight - window.innerHeight;
     document.documentElement.style.setProperty('--book-progress', String(max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0));
+    topbar?.classList.toggle('is-scrolled', window.scrollY > 12);
+    if (tocHeadings.length === 0) return;
+    const threshold = (topbar?.offsetHeight ?? 66) + 110;
+    let active = tocHeadings[0];
+    for (const item of tocHeadings) {
+      if (item.target !== null && item.target.getBoundingClientRect().top <= threshold) active = item;
+    }
+    if (active === currentToc) return;
+    currentToc = active;
+    for (const item of tocHeadings) {
+      if (item === active) item.link.setAttribute('aria-current', 'true');
+      else item.link.removeAttribute('aria-current');
+    }
   };
-  updateProgress();
-  window.addEventListener('scroll', updateProgress, { passive: true });
-  window.addEventListener('resize', updateProgress, { passive: true });
+  let scrollFrame = 0;
+  const schedulePosition = (): void => {
+    if (scrollFrame !== 0) return;
+    scrollFrame = window.requestAnimationFrame(() => {
+      scrollFrame = 0;
+      updatePosition();
+    });
+  };
+  updatePosition();
+  window.addEventListener('scroll', schedulePosition, { passive: true });
+  window.addEventListener('resize', schedulePosition, { passive: true });
 
-  // 指针跟随的环境光只在支持指针的设备上启用，避免移动端不必要的重绘。
-  if (window.matchMedia('(pointer: fine)').matches) {
+  // 环境光只移动独立合成层，空闲时停止 rAF；移动端和减动效直接跳过。
+  const ambientSpot = document.querySelector<HTMLElement>('.book-ambient-spot');
+  if (ambientSpot !== null && finePointer && !prefersReducedMotion) {
+    let currentX = window.innerWidth * 0.14;
+    let currentY = window.innerHeight * 0.04;
+    let targetX = currentX;
+    let targetY = currentY;
+    let frame = 0;
+    const drawSpot = (): void => {
+      currentX += (targetX - currentX) * 0.12;
+      currentY += (targetY - currentY) * 0.12;
+      ambientSpot.style.transform = `translate3d(${currentX.toFixed(1)}px, ${currentY.toFixed(1)}px, 0) translate(-50%, -50%)`;
+      if (Math.abs(targetX - currentX) > 0.5 || Math.abs(targetY - currentY) > 0.5) frame = window.requestAnimationFrame(drawSpot);
+      else frame = 0;
+    };
+    ambientSpot.style.transform = `translate3d(${currentX}px, ${currentY}px, 0) translate(-50%, -50%)`;
     document.addEventListener('pointermove', (event) => {
-      document.documentElement.style.setProperty('--pointer-x', `${((event.clientX / window.innerWidth) * 100).toFixed(1)}%`);
-      document.documentElement.style.setProperty('--pointer-y', `${((event.clientY / window.innerHeight) * 100).toFixed(1)}%`);
+      targetX = event.clientX;
+      targetY = event.clientY;
+      if (frame === 0) frame = window.requestAnimationFrame(drawSpot);
     }, { passive: true });
   }
 
-  // 右侧本页目录随滚动高亮。
-  const tocLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>('.book-toc a'));
-  if (tocLinks.length > 0) {
-    const headings = tocLinks.map((link) => ({ link, target: document.getElementById(link.hash.slice(1)) })).filter((item) => item.target !== null);
-    const updateToc = (): void => {
-      const line = document.querySelector<HTMLElement>('.book-topbar')?.offsetHeight ?? 66;
-      let active = headings[0];
-      for (const item of headings) {
-        if (item.target !== null && item.target.getBoundingClientRect().top <= line + 110) active = item;
-      }
-      for (const item of headings) item.link.toggleAttribute('aria-current', item === active);
+  // 首屏窗口跟随鼠标做极轻的 3D 视差，不阻塞阅读或表单操作。
+  const heroArt = document.querySelector<HTMLElement>('.book-hero-art');
+  const heroWindow = heroArt?.querySelector<HTMLElement>('.book-hero-window') ?? null;
+  if (heroArt !== null && heroWindow !== null && finePointer && !prefersReducedMotion) {
+    let currentX = 0;
+    let currentY = 0;
+    let targetX = 0;
+    let targetY = 0;
+    let frame = 0;
+    const drawTilt = (): void => {
+      currentX += (targetX - currentX) * 0.16;
+      currentY += (targetY - currentY) * 0.16;
+      heroWindow.style.setProperty('--hero-ry', `${currentX.toFixed(2)}deg`);
+      heroWindow.style.setProperty('--hero-rx', `${currentY.toFixed(2)}deg`);
+      if (Math.abs(targetX - currentX) > 0.02 || Math.abs(targetY - currentY) > 0.02) frame = window.requestAnimationFrame(drawTilt);
+      else frame = 0;
     };
-    updateToc();
-    window.addEventListener('scroll', updateToc, { passive: true });
+    heroArt.addEventListener('pointermove', (event) => {
+      const rect = heroArt.getBoundingClientRect();
+      const x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      const y = ((event.clientY - rect.top) / rect.height) * 2 - 1;
+      targetX = Math.max(-1, Math.min(1, x)) * 4.5;
+      targetY = Math.max(-1, Math.min(1, y)) * -4.5;
+      if (frame === 0) frame = window.requestAnimationFrame(drawTilt);
+    }, { passive: true });
+    heroArt.addEventListener('pointerleave', () => {
+      targetX = 0;
+      targetY = 0;
+      if (frame === 0) frame = window.requestAnimationFrame(drawTilt);
+    }, { passive: true });
+  }
+
+  // 卡片光斑跟随指针，仅作用于可点击的首页卡片和分页入口。
+  const cards = Array.from(document.querySelectorAll<HTMLElement>('.book-home > ul > li, .book-home > ol > li, .book-pager a'));
+  if (finePointer && !prefersReducedMotion) {
+    for (const card of cards) {
+      card.addEventListener('pointermove', (event) => {
+        const rect = card.getBoundingClientRect();
+        card.style.setProperty('--card-x', `${event.clientX - rect.left}px`);
+        card.style.setProperty('--card-y', `${event.clientY - rect.top}px`);
+        card.style.setProperty('--card-glow', '1');
+      }, { passive: true });
+      card.addEventListener('pointerleave', () => card.style.setProperty('--card-glow', '0'), { passive: true });
+    }
+  }
+
+  // 首页分节渐进入场；JS 未运行、减少动效时不隐藏任何内容。
+  const revealTargets = Array.from(document.querySelectorAll<HTMLElement>('.book-home > h2, .book-home > p, .book-home > ul, .book-home > ol, .book-home > .book-table-wrap, .book-pager'));
+  if (!prefersReducedMotion && 'IntersectionObserver' in window && revealTargets.length > 0) {
+    for (const target of revealTargets) target.classList.add('book-reveal');
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        entry.target.classList.add('is-visible');
+        observer.unobserve(entry.target);
+      }
+    }, { threshold: 0.08, rootMargin: '0px 0px -4% 0px' });
+    for (const target of revealTargets) observer.observe(target);
   }
 
   const input = document.getElementById('book-search') as HTMLInputElement | null;
