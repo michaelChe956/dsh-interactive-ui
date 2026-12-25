@@ -99,7 +99,7 @@ Harness Studio 不安装 DSH Web profile。插件通过运行时配置中的 `ru
 
 ## 2026-12-25 双宿主实测结果
 
-使用已发布的 `@cadence-aria/dsh-iu-plugin@0.1.0` 在本案例上完成真实模型 + 真实 MCP 测试（合成数据）：
+使用已发布的 `@cadence-aria/dsh-iu-plugin@0.1.1` 在本案例上完成真实模型 + 真实 MCP 测试（合成数据）：
 
 - **Harness Studio（5273，npm 插件）**：模型 `MiniMax-M3.1-Flash`；生成 41 组件/22 类全组件登记卡，确认后真实调用 `student_enroll`，再以原 `request_id` 只读调用 `request_status`，最后确认并真实调用 `parent_notice_send`；查看不增加业务记录，通知只写入本地合成 inbox；
 - **官方 DSH 原生 Web（`0.2.2-rc.3`，npm 插件安装到隔离 profile）**：模型 DeepSeek Flash；同一会话读取三份业务 Skill + 通用 UI Skill，完成同样的登记、只读查看、通知三功能；未修改 DSH 源码。

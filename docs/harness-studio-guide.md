@@ -180,7 +180,7 @@ runtime:
 - 通知：先生成确认卡，确认后真实 `parent_notice_send`，写入本地 inbox；
 - 轨迹与数据库只保存合成测试数据，不包含真实凭据、token 或真实儿童信息。
 
-本次 2026-12-25 的 npm 模式实测结果见 [`kindergarten-case-test-report.md`](kindergarten-case-test-report.md)：Studio 使用 `MiniMax-M3.1-Flash` 完成三功能，登记卡 41 组件/22 类，查看只读，通知仅写本地 inbox；官方 DSH 使用同一 npm 包完成同样三功能。
+[0.1.1 双宿主实测结果](kindergarten-case-test-report.md)：Studio 使用 `MiniMax-M3.1-Flash` 完成三功能，登记卡含 41 个组件、22 类，查看只读，通知仅写本地收件箱；官方 DSH 使用同一 npm 包完成同样三功能。升级存量 Studio 前，按其 `docs/config-spec.md` 确认迁移齐备：即使不启用元景模型，缺少 `scene_code` 和 `app_id` 也会导致模型目录请求失败。
 
 ## 9. 使用效果（用户视角）
 
