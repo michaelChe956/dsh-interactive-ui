@@ -3,6 +3,8 @@
 本仓库提供通用交互卡片插件（`ui_present` / `ui_update` / `ui_close`）与随包发行的通用 UI Skill `dsh-interactive-ui`。本指南说明怎样把**通用 UI Skill、业务 Skills、业务 MCP 工具**装到**同一个 Agent**，以及怎样证明模型在本轮确实读取、调用了它们。
 
 第一次使用？先选下面对应宿主的手册。插件负责显示卡片和接续对话，业务逻辑由你提供的 Skills 与 MCP 实现。示例文件仅在[源码仓库](examples/kindergarten/README.md)中，不随 npm 包安装。
+- [在线使用手册（GitBook）](https://michaelche956.github.io/dsh-interactive-ui/)：组件用法与交互示例、官方 DSH / Harness Studio 接入、幼儿园三功能案例与排错。手册源文件在 [`readmes/`](readmes/README.md)。
+- [贡献指南](CONTRIBUTING.md)：新增或修改组件必须同步编写使用文档、示例和目录登记，与组件实现同一个 PR 交付。
 
 **版本说明**：以下命令使用 npm `0.1.1` 与 DSH `0.2.2-rc.3`。相比 `0.1.0`，本版在原生会话恢复时按消息日志核对投递状态，并允许用户缩短超限内容后重新预检。Studio 的提交按钮使用独立的 Web 渲染包，升级服务端插件时也要核对前端版本。
 
