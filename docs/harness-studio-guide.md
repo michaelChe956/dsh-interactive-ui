@@ -20,7 +20,7 @@
 **使用者**可直接进入 §3。若要在本地提取通用 UI Skill 并核对 Studio 入口，可在一个空目录执行：
 
 ```sh
-npm install --omit=dev --ignore-scripts --no-save @cadence-aria/dsh-iu-plugin@0.1.0
+npm install --omit=dev --ignore-scripts --no-save @cadence-aria/dsh-iu-plugin@0.1.1
 node -p "require.resolve('@cadence-aria/dsh-iu-plugin/studio-entry')"
 node -p "require('@cadence-aria/dsh-iu-plugin/studio-entry.manifest').sha256"
 ```
@@ -44,7 +44,7 @@ pnpm --filter @cadence-aria/dsh-iu-plugin test
 
 `harness-studio/server/Dockerfile.all-in-one` 和 `Dockerfile.runtime` 已提供 `iui-plugin` 构建阶段：
 
-- 默认执行 `npm install @cadence-aria/dsh-iu-plugin@0.1.0`；
+- 默认执行 `npm install @cadence-aria/dsh-iu-plugin@0.1.1`；
 - 把包内 `dist/studio-entry.mjs` 复制为镜像中的 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`；
 - 把 `dist/studio-entry.manifest.json` 复制到同目录；
 - 构建参数可指定同包的其他版本。Dockerfile 仍按 `@cadence-aria/dsh-iu-plugin` 解析导出，不会自动读取开发机的 `.npmrc`。私服认证须在构建阶段单独配置，勿把 token 写入镜像、仓库或构建参数。在包含 `harness-studio/` 的目录执行：
@@ -53,7 +53,7 @@ pnpm --filter @cadence-aria/dsh-iu-plugin test
 # 正式/测试环境：从 npm registry 拉取固定版本
 make -C harness-studio build-images \
   IMAGE_REGISTRY=registry.example.com/harness-studio \
-  IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.0
+  IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.1
 
 # 使用私有 scoped registry 时，通过 npm/pnpm 的认证配置提供凭据（不要把 token 写进 Dockerfile）
 ```
@@ -87,7 +87,7 @@ bash .podman-dev/bin/stack.sh up dev
 
 ## 4. 配置 Harness Studio 的 IUI bridge
 
-先完成 §5–7。用 `GET /api/v1/presets` 或 `GET /api/v1/presets/{scope}/{code}/{version}` 取回启用版本的实际 `id`，不要填名称、编码或版本号。以下片段在含运行时的服务实例上生效：将两个占位符替换成实际 ID；示例摘要来自 npm `0.1.0`，升级后按新清单更新并重启。
+先完成 §5–7。用 `GET /api/v1/presets` 或 `GET /api/v1/presets/{scope}/{code}/{version}` 取回启用版本的实际 `id`，不要填名称、编码或版本号。以下片段在含运行时的服务实例上生效：将两个占位符替换成实际 ID；示例摘要来自 npm `0.1.1`，升级后按新清单更新并重启。
 
 ```yaml
 runtime:
@@ -96,7 +96,7 @@ runtime:
     iui:
       enabled: true
       bridge_entry: /opt/harness-studio/dsh-bridge/iui/bridge.mjs
-      version: "0.1.0"
+      version: "0.1.1"
       sha256: "ae52dfb7b1ef82c171638344a3aef517451a5d54426ea73167e0b189b58e0376"
       tenant_ids: ["<目标租户ID>"]
       preset_ids: ["<幼儿园预设ID>"]

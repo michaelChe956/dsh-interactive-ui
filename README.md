@@ -4,7 +4,7 @@
 
 第一次使用？先选下面对应宿主的手册。插件负责显示卡片和接续对话，业务逻辑由你提供的 Skills 与 MCP 实现。示例文件仅在[源码仓库](examples/kindergarten/README.md)中，不随 npm 包安装。
 
-**版本说明**：本文安装命令使用已验证的 npm `0.1.0` 和 DSH `0.2.2-rc.3`。`main` 另含会话重新加载后的投递核对和超限后重新预检修复；不要把源码分支的行为当成已发布包的保证。
+**版本说明**：以下命令使用 npm `0.1.1` 与 DSH `0.2.2-rc.3`。相比 `0.1.0`，本版在原生会话恢复时按消息日志核对投递状态，并允许用户缩短超限内容后重新预检。Studio 的提交按钮使用独立的 Web 渲染包，升级服务端插件时也要核对前端版本。
 
 - [Harness Studio 标准使用手册](docs/harness-studio-guide.md)：通过 npm 安装 `@cadence-aria/dsh-iu-plugin`，装配幼儿园三功能案例，包含前端交互、后端 API、MCP 对接与 Skills 编排说明。
 - [官方 DSH 原生使用手册](docs/dsh-guide.md)：在 DSH `0.2.2-rc.3` Web profile 中安装 npm 插件并运行幼儿园案例。
@@ -60,7 +60,7 @@ dsh --profile kindergarten-demo --from-default-profile web --dump-config > "$DSH
 在刚创建的 profile 内从 registry 安装，不需要克隆插件源码。
 
 ```sh
-dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.0
+dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.1
 dsh --profile kindergarten-demo --dump-config | grep -A1 "^- id: interactive-ui"
 ```
 
@@ -256,7 +256,7 @@ Studio 不安装 Web profile。先部署带插件的镜像，再导入 Skills、
 ### 3.1 通过 npm 安装插件产物（平台管理员）
 
 - 插件发布为 npm 包 `@cadence-aria/dsh-iu-plugin`；构建产物包含 `dist/studio-entry.mjs`（包内导出名 `./studio-entry`；同字节的另一份输出为 `dist/studio/bridge.mjs`）与 `dist/studio-entry.manifest.json`（含 `name`、`version`、`artifact`、`bytes`、`sha256`）。
-- 平台管理员在镜像构建时通过 npm 安装固定版本，例如 `IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.0`；`server/Dockerfile.all-in-one` 与 `server/Dockerfile.runtime` 的 `iui-plugin` 阶段会把包内 `studio-entry.mjs` 安装到 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`，把清单安装到同目录。只有管理员可部署，租户不能上传 Node 可执行插件。工作台使用同版协议、共享渲染器与 Studio 适配包，不加载原生 Web client。
+- 平台管理员在镜像构建时通过 npm 安装固定版本，例如 `IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.1`；`server/Dockerfile.all-in-one` 与 `server/Dockerfile.runtime` 的 `iui-plugin` 阶段会把包内 `studio-entry.mjs` 安装到 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`，把清单安装到同目录。只有管理员可部署，租户不能上传 Node 可执行插件。工作台使用同版协议、共享渲染器与 Studio 适配包，不加载原生 Web client。
 - 测试和正式环境都从 registry 安装固定版本。本地开发才可挂载本地构建结果。`.podman-dev` 是验收工作区的辅助脚本，不是克隆本仓库的前提。见 [Studio 手册](docs/harness-studio-guide.md)。
 
 ### 3.2 导入通用 UI Skill 与业务 Skills
