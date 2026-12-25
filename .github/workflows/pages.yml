@@ -12,6 +12,17 @@ on:
       - "package.json"
       - "pnpm-lock.yaml"
       - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "readmes/**"
+      - "scripts/book*"
+      - "packages/protocol/**"
+      - "packages/react/**"
+      - "packages/core/**"
+      - "examples/gallery/memory-port.ts"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -47,18 +58,22 @@ jobs:
         run: pnpm run book:check
 
       - name: Build reader
+        if: github.event_name != 'pull_request'
         run: pnpm run book:build
 
       - name: Configure Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: book-dist
 
   deploy:
     name: deploy GitHub Pages
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     environment:
