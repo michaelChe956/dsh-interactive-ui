@@ -219,7 +219,7 @@ Studio 前端对交互卡片的实现位于 `web/src/components/agent/UISurfaceE
 1. 用户点击卡片动作；
 2. 保存未提交的草稿，用最新版本调用 `POST .../ui/surfaces/{surface_id}/prepare`，携带 `actionId`、`baseRevision` 和可选的 `input`；
 3. 面板展示 `summary`（含 `read` 选出的投影）、`issues`、`warnings` 与到期倒计时。`confirmation_ref` 只供后续请求使用，不给用户展示；
-4. 用户确认后，调用 `POST .../ui/surfaces/{surface_id}/actions`，带上同版 `actionId`、`baseRevision`、相同输入、新的 `operationId` 和预检返回的 `confirmationRef`；有警告时提交 `acknowledgedWarningIds`。`Idempotency-Key` 必须等于 `operationId`。缺省字段不要传显式 `null`。
+4. 用户确认后，调用 `POST .../ui/surfaces/{surface_id}/actions`，带上同版 `actionId`、`baseRevision`、相同输入、新的 `operationId`，将预检响应的 `confirmation_ref` 作为执行请求的 `confirmationRef`；有警告时提交 `acknowledgedWarningIds`。`Idempotency-Key` 必须等于 `operationId`。缺省字段不要传显式 `null`。
 5. 状态通过 `ui_operation` SSE 或 `GET .../operations/{operation_id}` 推进：`pending`、`succeeded`、`partial`、`failed`、`unknown`；
 6. 后端将获准投影封装为 `IUI_AGENT_ACTION/1` 文本，作为续接回合送回**同一 Agent**；Agent 读取适用 Skill、调用 MCP 工具，然后用 `ui_present`/`ui_update` 回写结果卡。
 
@@ -269,7 +269,7 @@ Studio 前端对交互卡片的实现位于 `web/src/components/agent/UISurfaceE
 
 1. **创建 MCP connector**：`transport=streamable_http`，`endpoint_url` 指向 MCP 的 `/mcp`，`auth_mode=static_bearer`，bearer 凭据放入 Studio 加密 secret；设置 `tool_policy.allowlist` 为实际业务工具集合（本案例为 `student_enroll`、`parent_notice_send`、`request_status`）。
 2. **绑定到同一个 preset**：preset 的 `default_mcp_ids` 引用 connector ID，`required_skills` 同时引用 UI Skill 与业务 Skills。
-3. **打开 IUI bridge 放行**：服务端 YAML 配置 `runtime.dsh.iui.enabled=true`、`bridge_entry` 指向镜像安装的 `studio-entry.mjs`（通常复制为 `bridge.mjs`）、`sha256` 与 manifest 一致，并把租户和 preset 加入 `tenant_ids`/`preset_ids` 放行列表。
+3. **打开 IUI bridge 放行**：服务端 YAML 配置 `runtime.dsh.iui.enabled=true`、`bridge_entry` 指向镜像中的 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`、`sha256` 与 manifest 一致，并把租户和 preset 加入 `tenant_ids`/`preset_ids` 放行列表。
 4. **运行时工具名**：例如 `mcp__<连接器别名>__student_enroll`。Skill 描述原始工具语义，不固定前缀。模型从本轮可见清单选取实际名称，开发者通过轨迹核对。
 5. **写操作幂等**：卡片 `operationId` 决定一次 UI 动作续接；业务 MCP 写操作另带业务 `request_id`（登记、通知各自独立）；超时/断连时使用同一 `request_id` 调用 `request_status` 只读核对，不自动重发、不换键。
 
