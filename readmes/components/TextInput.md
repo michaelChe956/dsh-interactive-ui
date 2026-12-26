@@ -27,6 +27,50 @@
 }
 ```
 
+## 在业务 Skill 里怎么用
+
+把下面这段复制到业务 `SKILL.md`（替换场景、字段和工具名），让 Agent 用自然语言规则调用 `ui_present` 和 `TextInput`；字段与 JSON 配置保持和上面的基础示例一致。
+
+```skill
+# 业务 Skill 片段：寄件信息或登记姓名
+
+## 何时使用
+当用户需要填写自由文本，例如姓名、备注、地址或原因时，调用 `ui_present` 用 `TextInput` 创建卡片。不要只用文字追问，也不要先声称业务已经写入。
+
+## 卡片规则
+- 组件：用 `TextInput` 绑定 `bind` 路径，并按需设置 `writable`、`required`、`placeholder`、`multiline`、`rows`、`maxLength` 和 `inputMode`；`data` 初值必须是字符串。
+- 数据与权限：`bind` 路径必须存在；用户的修改先保存在草稿中，只有带动作的按钮触发预检和确认后才交给 Agent。需要多行备注时写 `multiline: true`，不要把长文本强塞进单行输入。
+- 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"`，`read` 只列本次业务需要的路径（例如 `/sender_name`、`/remark`）。收到 `IUI_AGENT_ACTION/1` 并确认后才调用业务 MCP。
+
+## 之后怎么做
+使用工具返回的真实结果生成回执；失败或超时只说明不确定，按原请求键查询，不重复写入。
+
+## 渲染自检
+- 不要用 TextInput 展示只读说明（用 Text）；不要把值写成数字或对象；不要读取未在页面出现、也未被用户确认的隐藏字段。
+- 所有 `bind` 路径都在 `data` 中有初值；组件 `id`、`children`、`actionId` 的引用一致。
+- 只有真实业务工具返回才写成功；结果未知时保留待核对，用原请求键查询，不自动重发。
+```
+
+## 给 Coding Agent 的 Skill 编写指令
+
+把下面整段复制给 Claude Code、Codex 等 coding agent，让它生成或修改业务 `SKILL.md`，确保 Agent 写出能正确渲染的卡片和安全的确认流程。
+
+```prompt
+你正在为 dsh-interactive-ui 编写业务 Skill（`SKILL.md`）。请生成或修改一个可直接使用的 Skill，让 Agent 在正确时机使用 `TextInput` 渲染卡片，而不是输出 HTML、纯文本表单或自行编造组件。
+
+必须写清以下内容：
+1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
+2. 何时使用：需要填写自由文本，例如姓名、备注、地址或原因；说明只在对应业务意图下使用这个 Skill。
+3. 卡片规范：用 `TextInput` 绑定 `bind` 路径，并按需设置 `writable`、`required`、`placeholder`、`multiline`、`rows`、`maxLength` 和 `inputMode`；`data` 初值必须是字符串。
+4. 数据与权限：`bind` 路径必须存在；用户的修改先保存在草稿中，只有带动作的按钮触发预检和确认后才交给 Agent。需要多行备注时写 `multiline: true`，不要把长文本强塞进单行输入。
+5. 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"`，`read` 只列本次业务需要的路径（例如 `/sender_name`、`/remark`）。收到 `IUI_AGENT_ACTION/1` 并确认后才调用业务 MCP。
+6. 结果处理：使用工具返回的真实结果生成回执；失败或超时只说明不确定，按原请求键查询，不重复写入。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `TextInput`、字段路径、权限和动作。
+8. 自检：不要用 TextInput 展示只读说明（用 Text）；不要把值写成数字或对象；不要读取未在页面出现、也未被用户确认的隐藏字段。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
+9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
+10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
+```
+
 ## 属性
 
 | 属性 | 类型/可选值 | 必填或默认 | 含义 |

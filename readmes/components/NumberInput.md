@@ -27,6 +27,50 @@
 }
 ```
 
+## 在业务 Skill 里怎么用
+
+把下面这段复制到业务 `SKILL.md`（替换场景、字段和工具名），让 Agent 用自然语言规则调用 `ui_present` 和 `NumberInput`；字段与 JSON 配置保持和上面的基础示例一致。
+
+```skill
+# 业务 Skill 片段：差旅报销登记
+
+## 何时使用
+当用户需要填写数字，例如出行人数、报销金额、件数或体重时，调用 `ui_present` 用 `NumberInput` 创建卡片。不要只用文字追问，也不要先声称业务已经写入。
+
+## 卡片规则
+- 组件：用 `NumberInput` 绑定 `bind` 路径，按需设置 `min`、`max`、`step`、`integer`、`required` 和 `unit`；`data` 初值必须是 JSON 数字，`unit` 只负责显示，不进入数值。
+- 数据与权限：`bind` 路径必须存在；建议把人数和金额分别绑定到 `/travellers`、`/amount`。用户清空数字输入时写回 `null`；超出 `min`/`max`、要求整数却输入小数或非法文本时不会写回新值。
+- 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"` 且 `read` 只包含 `/travellers`、`/amount` 等业务字段。用户确认并收到 `IUI_AGENT_ACTION/1` 后，才调用报销业务 MCP；金额单位由业务工具校验，不要自行换算。
+
+## 之后怎么做
+根据工具返回的真实金额或失败原因生成回执；不确定时用原请求键查询，不要重复提交。
+
+## 渲染自检
+- 不要用字符串 `"2"`、带千分位或带“元”的文字作为初值；不要把 `unit` 拼进值；不要在输入被拒时告诉用户“已保存”。
+- 所有 `bind` 路径都在 `data` 中有初值；组件 `id`、`children`、`actionId` 的引用一致。
+- 只有真实业务工具返回才写成功；结果未知时保留待核对，用原请求键查询，不自动重发。
+```
+
+## 给 Coding Agent 的 Skill 编写指令
+
+把下面整段复制给 Claude Code、Codex 等 coding agent，让它生成或修改业务 `SKILL.md`，确保 Agent 写出能正确渲染的卡片和安全的确认流程。
+
+```prompt
+你正在为 dsh-interactive-ui 编写业务 Skill（`SKILL.md`）。请生成或修改一个可直接使用的 Skill，让 Agent 在正确时机使用 `NumberInput` 渲染卡片，而不是输出 HTML、纯文本表单或自行编造组件。
+
+必须写清以下内容：
+1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
+2. 何时使用：需要填写数字，例如出行人数、报销金额、件数或体重；说明只在对应业务意图下使用这个 Skill。
+3. 卡片规范：用 `NumberInput` 绑定 `bind` 路径，按需设置 `min`、`max`、`step`、`integer`、`required` 和 `unit`；`data` 初值必须是 JSON 数字，`unit` 只负责显示，不进入数值。
+4. 数据与权限：`bind` 路径必须存在；建议把人数和金额分别绑定到 `/travellers`、`/amount`。用户清空数字输入时写回 `null`；超出 `min`/`max`、要求整数却输入小数或非法文本时不会写回新值。
+5. 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"` 且 `read` 只包含 `/travellers`、`/amount` 等业务字段。用户确认并收到 `IUI_AGENT_ACTION/1` 后，才调用报销业务 MCP；金额单位由业务工具校验，不要自行换算。
+6. 结果处理：根据工具返回的真实金额或失败原因生成回执；不确定时用原请求键查询，不要重复提交。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `NumberInput`、字段路径、权限和动作。
+8. 自检：不要用字符串 `"2"`、带千分位或带“元”的文字作为初值；不要把 `unit` 拼进值；不要在输入被拒时告诉用户“已保存”。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
+9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
+10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
+```
+
 ## 属性
 
 | 属性 | 类型/可选值 | 必填或默认 | 含义 |

@@ -7,10 +7,11 @@
 一个组件完成的必要条件：
 
 1. 协议类型/校验、渲染器和必要的测试完成；
-2. 在 `readmes/components/<ComponentType>.md` 编写使用页：业务场景、完整可复制的 `ui_present` JSON 示例、属性表、交互与数据说明、常见错误、相关组件；
+2. 在 `readmes/components/<ComponentType>.md` 编写使用页：业务场景、完整可复制的 `ui_present` JSON 示例、**给业务开发者的 `skill` 示例**（如何写进 `SKILL.md` 使用该组件）、**给 Coding Agent 的 `prompt` 示例**（如何编写能正确渲染的 Skill）、属性表、交互与数据说明、常见错误、相关组件；
 3. 在 `readmes/SUMMARY.md` 对应分类下登记该页；
 4. 第一个 `json` 示例应是合法的完整 `ui_present` 参数，文档站会自动将它渲染成真实交互预览；
-5. 提交前运行：
+5. 组件页必须包含 `## 在业务 Skill 里怎么用` 下的 `skill` 代码块，以及 `## 给 Coding Agent 的 Skill 编写指令` 下的 `prompt` 代码块；`book:check` 会校验两者非空并提到该组件类型；
+6. 提交前运行：
 
 ```sh
 pnpm run book:check

@@ -29,6 +29,50 @@ Metric 展示一个关键数值，加上它的单位和变化幅度，适合放�
 
 `label` 是指标名，`value` 是数值，`unit` 是单位，`delta` 是变化说明，`trend` 决定变化用上升色还是下降色。`pending` 这个指标不写 `value`，改为 `bind` 到 `/pendingCount`，数值由 `data` 里的同名字段提供。
 
+## 在业务 Skill 里怎么用
+
+把下面这段复制到业务 `SKILL.md`（替换场景、字段和工具名），让 Agent 用自然语言规则调用 `ui_present` 和 `Metric`；字段与 JSON 配置保持和上面的基础示例一致。
+
+```skill
+# 业务 Skill 片段：本月报销概览
+
+## 何时使用
+当用户需要快速展示一个关键数值、单位和变化趋势，例如本月已通过金额或待审批笔数时，调用 `ui_present` 用 `Metric` 创建卡片。不要只用文字追问，也不要先声称业务已经写入。
+
+## 卡片规则
+- 组件：用 `Metric` 的 `label` 写指标名，`value` 或 `bind` 提供数值，`unit` 写单位，`delta` 写变化说明，`trend` 选择 `up`、`down` 或 `flat`。
+- 数据与权限：`bind` 路径必须在 `data` 中存在；`value` 与 `bind` 同时出现时以 `value` 为准。`Metric` 只读，不接受 `writable`。
+- 动作与确认：指标不声明动作；需要查看明细或提交操作时，在父 `Stack` 或 `Grid` 中另放 `Button`，并声明对应动作。
+
+## 之后怎么做
+展示统计数据后继续说明或等待用户操作；不要把变化趋势当作业务写入结果。
+
+## 渲染自检
+- 不要把单位写进 `value`（例如 `1280 元`），应拆成 `value: 1280` 和 `unit: 元`；不要编造 `delta` 或 `trend`，数值来源要可核实。
+- 所有 `bind` 路径都在 `data` 中有初值；组件 `id`、`children`、`actionId` 的引用一致。
+- 只有真实业务工具返回才写成功；结果未知时保留待核对，用原请求键查询，不自动重发。
+```
+
+## 给 Coding Agent 的 Skill 编写指令
+
+把下面整段复制给 Claude Code、Codex 等 coding agent，让它生成或修改业务 `SKILL.md`，确保 Agent 写出能正确渲染的卡片和安全的确认流程。
+
+```prompt
+你正在为 dsh-interactive-ui 编写业务 Skill（`SKILL.md`）。请生成或修改一个可直接使用的 Skill，让 Agent 在正确时机使用 `Metric` 渲染卡片，而不是输出 HTML、纯文本表单或自行编造组件。
+
+必须写清以下内容：
+1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
+2. 何时使用：需要快速展示一个关键数值、单位和变化趋势，例如本月已通过金额或待审批笔数；说明只在对应业务意图下使用这个 Skill。
+3. 卡片规范：用 `Metric` 的 `label` 写指标名，`value` 或 `bind` 提供数值，`unit` 写单位，`delta` 写变化说明，`trend` 选择 `up`、`down` 或 `flat`。
+4. 数据与权限：`bind` 路径必须在 `data` 中存在；`value` 与 `bind` 同时出现时以 `value` 为准。`Metric` 只读，不接受 `writable`。
+5. 动作与确认：指标不声明动作；需要查看明细或提交操作时，在父 `Stack` 或 `Grid` 中另放 `Button`，并声明对应动作。
+6. 结果处理：展示统计数据后继续说明或等待用户操作；不要把变化趋势当作业务写入结果。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Metric`、字段路径、权限和动作。
+8. 自检：不要把单位写进 `value`（例如 `1280 元`），应拆成 `value: 1280` 和 `unit: 元`；不要编造 `delta` 或 `trend`，数值来源要可核实。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
+9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
+10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
+```
+
 ## 属性
 
 | 属性 | 类型/可选值 | 必填或默认 | 含义 |
