@@ -27,6 +27,50 @@ Alert 是一块带色调的整条提示，用来在卡片里播报"当前处于�
 
 `label` 是提示条的标题，`text` 是正文，`tone` 决定配色与播报方式。标题可以省略，但省略后这条提示在读屏里就没有可读的名字，只剩正文。
 
+## 在业务 Skill 里怎么用
+
+把下面这段复制到业务 `SKILL.md`（替换场景、字段和工具名），让 Agent 用自然语言规则调用 `ui_present` 和 `Alert`；字段与 JSON 配置保持和上面的基础示例一致。
+
+```skill
+# 业务 Skill 片段：工单处理结果提示
+
+## 何时使用
+当用户需要看到哪些操作已完成、哪些还差一步或存在风险时，调用 `ui_present` 用 `Alert` 创建卡片。不要只用文字追问，也不要先声称业务已经写入。
+
+## 卡片规则
+- 组件：用 `Alert` 的 `label` 写标题、`text` 写正文，`tone` 选择 `info`、`success`、`warning` 或 `danger`；可为不同视图模式设置 `showIn`。
+- 数据与权限：`Alert` 不接受 `writable`，也不读取 `bind`；提示内容由 Agent 根据真实状态写在 `text` 中。
+- 动作与确认：`Alert` 不触发动作；需要用户确认时，在下方放 `Button` 或在 `ActionBar` 中声明动作。
+
+## 之后怎么做
+把“已完成”“待处理”“有风险”如实展示；不要在没有工具结果时使用成功提示，也不要靠提示条阻止提交。
+
+## 渲染自检
+- 不要写超过两三句的长说明（改用 Text 或 Group）；不要用 `bind` 期待动态更新，也不要在 Alert 上声明 `writable` 或 `actionId`。
+- 所有 `bind` 路径都在 `data` 中有初值；组件 `id`、`children`、`actionId` 的引用一致。
+- 只有真实业务工具返回才写成功；结果未知时保留待核对，用原请求键查询，不自动重发。
+```
+
+## 给 Coding Agent 的 Skill 编写指令
+
+把下面整段复制给 Claude Code、Codex 等 coding agent，让它生成或修改业务 `SKILL.md`，确保 Agent 写出能正确渲染的卡片和安全的确认流程。
+
+```prompt
+你正在为 dsh-interactive-ui 编写业务 Skill（`SKILL.md`）。请生成或修改一个可直接使用的 Skill，让 Agent 在正确时机使用 `Alert` 渲染卡片，而不是输出 HTML、纯文本表单或自行编造组件。
+
+必须写清以下内容：
+1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
+2. 何时使用：需要看到哪些操作已完成、哪些还差一步或存在风险；说明只在对应业务意图下使用这个 Skill。
+3. 卡片规范：用 `Alert` 的 `label` 写标题、`text` 写正文，`tone` 选择 `info`、`success`、`warning` 或 `danger`；可为不同视图模式设置 `showIn`。
+4. 数据与权限：`Alert` 不接受 `writable`，也不读取 `bind`；提示内容由 Agent 根据真实状态写在 `text` 中。
+5. 动作与确认：`Alert` 不触发动作；需要用户确认时，在下方放 `Button` 或在 `ActionBar` 中声明动作。
+6. 结果处理：把“已完成”“待处理”“有风险”如实展示；不要在没有工具结果时使用成功提示，也不要靠提示条阻止提交。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Alert`、字段路径、权限和动作。
+8. 自检：不要写超过两三句的长说明（改用 Text 或 Group）；不要用 `bind` 期待动态更新，也不要在 Alert 上声明 `writable` 或 `actionId`。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
+9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
+10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
+```
+
 ## 属性
 
 | 属性 | 类型/可选值 | 必填或默认 | 含义 |

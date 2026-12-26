@@ -326,6 +326,12 @@ pre code { padding: 0; border: 0; color: inherit; background: transparent; font-
 .book-copy:hover { border-color: rgba(134, 227, 255, 0.45); color: #fff; background: rgba(134, 227, 255, 0.1); }
 .book-copy.is-copied { border-color: rgba(110, 231, 183, 0.55); color: var(--book-accent-3); background: rgba(110, 231, 183, 0.12); transform: scale(1.04); }
 .book-copy.is-copy-failed { border-color: rgba(255, 141, 177, 0.55); color: var(--book-pink); background: rgba(255, 141, 177, 0.1); }
+.book-shiki[data-lang="skill"] { border-color: rgba(110, 231, 183, 0.28); background: linear-gradient(180deg, rgba(8, 20, 28, 0.9), var(--book-code)); }
+.book-shiki[data-lang="skill"] .book-code-bar { background: linear-gradient(90deg, rgba(110, 231, 183, 0.12), rgba(255, 255, 255, 0.012)); }
+.book-shiki[data-lang="skill"] .book-code-lang { color: var(--book-accent-3); }
+.book-shiki[data-lang="prompt"] { border-color: rgba(182, 156, 255, 0.3); background: linear-gradient(180deg, rgba(18, 14, 35, 0.93), var(--book-code)); }
+.book-shiki[data-lang="prompt"] .book-code-bar { background: linear-gradient(90deg, rgba(182, 156, 255, 0.13), rgba(255, 255, 255, 0.012)); }
+.book-shiki[data-lang="prompt"] .book-code-lang { color: var(--book-accent-2); }
 .book-shiki pre { position: relative; margin: 0; padding: 17px 19px 19px; overflow: auto; border: 0; border-radius: 0; color: #dbe8ff; background: transparent; font-size: 12.5px; line-height: 1.72; tab-size: 2; }
 .book-shiki pre::-webkit-scrollbar, .book-table-wrap::-webkit-scrollbar { height: 8px; }
 .book-shiki pre::-webkit-scrollbar-thumb, .book-table-wrap::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 99px; background: rgba(165, 185, 230, 0.22); background-clip: padding-box; }

@@ -193,6 +193,10 @@ const homeHero = () => {
 ${motionStrip()}`;
 };
 const defaultFence = md.renderer.rules.fence ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+const FENCE_LANG_LABELS = {
+  skill: 'SKILL.md · 业务写法',
+  prompt: 'PROMPT · 给 Coding Agent',
+};
 const fence = (tokens, idx, options, env, self) => {
   const token = tokens[idx];
   const rawInfo = token.info.trim();
@@ -227,7 +231,8 @@ const fence = (tokens, idx, options, env, self) => {
     }
   }
   const rendered = defaultFence(tokens, idx, options, env, self);
-  return `${prefix}<div class="book-shiki" data-lang="${esc(info || 'text')}"${demoId === undefined ? '' : ` data-demo-id="${demoId}"`}><div class="book-code-bar"><span class="book-window-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="book-code-lang">${esc(info || 'text')}</span><button type="button" class="book-copy">复制代码</button></div>${rendered}</div>`;
+  const lang = info || 'text';
+  return `${prefix}<div class="book-shiki" data-lang="${esc(lang)}"${demoId === undefined ? '' : ` data-demo-id="${demoId}"`}><div class="book-code-bar"><span class="book-window-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="book-code-lang">${esc(FENCE_LANG_LABELS[lang] ?? lang)}</span><button type="button" class="book-copy">复制代码</button></div>${rendered}</div>`;
 };
 md.renderer.rules.fence = fence;
 const defaultLink = md.renderer.rules.link_open ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
@@ -292,6 +297,13 @@ for (const page of pages) {
       } catch (error) {
         errors.push(`${page.rel}: 第一个示例不是合法 JSON：${error.message}`);
       }
+    }
+    const type = posix.basename(page.rel, '.md');
+    for (const [lang, heading] of [['skill', '在业务 Skill 里怎么用'], ['prompt', '给 Coding Agent 的 Skill 编写指令']]) {
+      const match = new RegExp(`^## ${heading}\\s*\\n[\\s\\S]*?\`\`\`${lang}\\s*\\n([\\s\\S]*?)\\n\`\`\``, 'm').exec(content);
+      if (!match) errors.push(`${page.rel}: 缺少「${heading}」的 ${lang} 示例`);
+      else if (!match[1].trim()) errors.push(`${page.rel}: ${lang} 示例不能为空`);
+      else if (!match[1].includes(type)) errors.push(`${page.rel}: ${lang} 示例没有提到组件 ${type}`);
     }
   }
 }
