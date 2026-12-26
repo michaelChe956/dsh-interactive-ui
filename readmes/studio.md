@@ -2,6 +2,9 @@
 
 Harness Studio 是受管工作台：插件、技能、业务 MCP、租户预设和前端渲染器都在工作台里统一配置。用户看到的卡片来自 Studio 的 Web 渲染包，运行时通过 Studio 的 DSH 桥接和 Agent 会话续接。
 
+```motion bridge
+```
+
 ## 1. 版本和组成
 
 | 组件 | 作用 |
