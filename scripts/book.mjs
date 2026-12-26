@@ -73,6 +73,72 @@ for (const rel of allMarkdown) {
 
 const examples = new Map();
 const md = new MarkdownIt({ html: false, linkify: false, typographer: false });
+const motionStrip = () => `<section class="book-motion-lab" aria-labelledby="book-motion-title">
+  <div class="book-motion-head">
+    <span class="book-motion-kicker"><span class="book-pulse"></span>LIVE MOTION <span class="book-eyebrow-sep">/</span> 循环演示</span>
+    <h2 id="book-motion-title">把 Agent 的每一步，<span class="book-gradient-text">演给你看。</span></h2>
+    <p>三段循环动效，预览一张交互卡片如何从意图变成界面，再经过用户确认、MCP 调用，最后以真实回执回到对话。</p>
+  </div>
+  <div class="book-motion-grid">
+    <article class="book-motion-card">
+      <div class="book-motion-card-head"><span>01 / DECLARE</span><span class="book-motion-rec"><i></i>LOOP</span></div>
+      <div class="book-motion-stage book-scene-declare" aria-hidden="true">
+        <div class="book-scene-chat"><span class="book-scene-avatar">AI</span><div class="book-scene-bubble"><i class="book-scene-line"></i><i class="book-scene-line short"></i><span class="book-scene-caret"></span></div></div>
+        <div class="book-scene-wire"><i></i></div>
+        <div class="book-scene-surface">
+          <div class="book-scene-surface-bar"><span></span><span></span><span></span><em>ui_present</em></div>
+          <div class="book-scene-field"><span>幼儿姓名</span><b>林小满</b></div>
+          <div class="book-scene-field"><span>出生日期</span><b>2022-08-20</b></div>
+          <div class="book-scene-button">继续 <i>→</i></div>
+          <span class="book-scene-scan"></span>
+        </div>
+      </div>
+      <div class="book-motion-copy"><strong>意图 → 卡片</strong><span>一段声明，瞬间长成可操作界面。</span></div>
+    </article>
+    <article class="book-motion-card">
+      <div class="book-motion-card-head"><span>02 / CONFIRM</span><span class="book-motion-rec"><i></i>LOOP</span></div>
+      <div class="book-motion-stage book-scene-confirm" aria-hidden="true">
+        <div class="book-scene-confirm-card">
+          <div class="book-scene-confirm-row">
+            <span class="book-scene-check"><svg viewBox="0 0 56 56"><circle class="book-scene-check-ring" cx="28" cy="28" r="23"></circle><path class="book-scene-check-tick" d="M17 29l7.5 7.5L40 19"></path></svg></span>
+            <div><small>确认发送</small><b>2 fields ready</b></div>
+          </div>
+          <div class="book-scene-confirm-fields"><span>林小满</span><span>2022-08-20</span></div>
+        </div>
+        <div class="book-scene-pipe"><i></i></div>
+        <div class="book-scene-tool"><span class="book-scene-tool-orb"><i></i></span><div><small>MCP TOOL</small><strong>student_enroll</strong></div><em class="book-scene-tool-result">200</em></div>
+      </div>
+      <div class="book-motion-copy"><strong>确认 → 工具</strong><span>用户点头之后，请求才穿过 MCP。</span></div>
+    </article>
+    <article class="book-motion-card">
+      <div class="book-motion-card-head"><span>03 / RECEIPT</span><span class="book-motion-rec"><i></i>LOOP</span></div>
+      <div class="book-motion-stage book-scene-receipt" aria-hidden="true">
+        <div class="book-scene-receipt-card">
+          <span class="book-scene-receipt-check"><svg viewBox="0 0 56 56"><circle class="book-scene-check-ring" cx="28" cy="28" r="23"></circle><path class="book-scene-check-tick" d="M17 29l7.5 7.5L40 19"></path></svg><i class="book-scene-ripple"></i><i class="book-scene-ripple r2"></i></span>
+          <div><small>ui_receipt</small><strong>succeeded</strong></div>
+        </div>
+        <div class="book-scene-receipt-chat"><span class="book-scene-avatar">AI</span><div><i></i><i></i></div></div>
+        <div class="book-scene-receipt-bars"><i></i><i></i><i></i><i></i></div>
+      </div>
+      <div class="book-motion-copy"><strong>回执 → 回流</strong><span>真实工具结果回到对话，卡片随之收口。</span></div>
+    </article>
+  </div>
+</section>`;
+const motionBanner = (kind) => {
+  const bridge = kind === 'bridge';
+  const steps = bridge
+    ? [['01', '业务 MCP', 'student_enroll'], ['02', '业务 Skill', '读取 / 生成'], ['03', 'Agent', '决策与续接'], ['04', '交互卡片', '选择 + 确认'], ['05', '用户', '填写 / 核对']]
+    : [['01', '意图', '自然语言'], ['02', '卡片', 'ui_present'], ['03', '确认', 'prepare'], ['04', '回执', 'ui_receipt']];
+  const label = bridge ? '业务 MCP 到用户之间的交互卡片循环流程' : '声明、确认、MCP 调用与回执的循环流程';
+  return `<div class="book-motion-banner book-motion-banner--${bridge ? 'bridge' : 'pipeline'}" role="img" aria-label="${label}">
+  <div class="book-motion-banner-head"><span class="book-motion-live"><i></i> LIVE LOOP</span><span>${bridge ? '业务 MCP ↔ Agent ↔ 交互卡片 ↔ 用户' : 'intent → ui_present → confirm → MCP → receipt'}</span></div>
+  <div class="book-motion-track" style="--nodes:${steps.length}">
+    <span class="book-motion-beam" aria-hidden="true"></span>
+    ${steps.map(([num, title, detail], index) => `<div class="book-motion-node" style="--i:${index}"><span class="book-motion-node-icon">${num}</span><strong>${title}</strong><small>${detail}</small></div>`).join('')}
+  </div>
+</div>`;
+};
+const motionScenes = { pipeline: () => motionBanner('pipeline'), bridge: () => motionBanner('bridge') };
 const homeHero = () => {
   const marquee = Array.from({ length: 2 }, () => COMPONENT_TYPES.map((type) => `<span>${esc(type.toUpperCase())}</span><i></i>`).join('')).join('');
   return `<section class="book-hero">
@@ -95,12 +161,18 @@ const homeHero = () => {
     <div class="book-orb book-orb-one"></div>
     <div class="book-orb book-orb-two"></div>
     <div class="book-orb book-orb-three"></div>
+    <div class="book-signal-orbit book-signal-orbit-a"><i></i></div>
+    <div class="book-signal-orbit book-signal-orbit-b"><i></i></div>
     <div class="book-hero-window">
       <span class="book-hero-scan" aria-hidden="true"></span>
       <div class="book-hero-window-bar">
         <span class="book-window-dots"><i></i><i></i><i></i></span>
         <span class="book-hero-window-name">ui_present · 新生入园登记</span>
         <span class="book-live-chip"><b></b> LIVE</span>
+      </div>
+      <div class="book-hero-event">
+        <span class="book-hero-event-dot"></span>
+        <div class="book-hero-event-track"><span>ui_present · 已声明</span><span>prepare · 2 fields</span><span>MCP · student_enroll</span><span>ui_receipt · succeeded</span></div>
       </div>
       <div class="book-hero-window-body">
         <div class="book-hero-line"><span class="tok-key">"title"</span><span class="tok-punct">:</span> <span class="tok-string">"新生入园登记"</span></div>
@@ -117,14 +189,25 @@ const homeHero = () => {
     <div class="book-float-chip book-chip-three">fullscreen / inline</div>
   </div>
 </section>
-<div class="book-marquee" aria-hidden="true"><div class="book-marquee-track">${marquee}</div></div>`;
+<div class="book-marquee" aria-hidden="true"><div class="book-marquee-track">${marquee}</div></div>
+${motionStrip()}`;
 };
 const defaultFence = md.renderer.rules.fence ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
 const fence = (tokens, idx, options, env, self) => {
   const token = tokens[idx];
-  const info = token.info.trim().split(/\s+/)[0] ?? '';
+  const rawInfo = token.info.trim();
+  const info = rawInfo.split(/\s+/)[0] ?? '';
   let prefix = '';
   let demoId;
+  if (info === 'motion') {
+    const kind = rawInfo.split(/\s+/)[1] ?? 'pipeline';
+    const renderMotion = motionScenes[kind];
+    if (renderMotion === undefined) {
+      errors.push(`${env.page?.rel ?? '手册'}: 未知的 motion 场景：${kind}`);
+      return '';
+    }
+    return renderMotion();
+  }
   if (info === 'json' && env.page && !env.page.demoUsed) {
     try {
       const raw = JSON.parse(token.content);
