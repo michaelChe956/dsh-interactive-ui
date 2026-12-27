@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -464,6 +463,12 @@ const (
 	flowCompleted  = "completed"
 )
 
+const (
+	maxStageCountDigits   = 18
+	maxStageCountExponent = 18
+	maxStageNumberText    = 64
+)
+
 var stageSpecs = map[int]stageSpec{
 	1: {
 		stage:       1,
@@ -556,33 +561,99 @@ func decodeStageFields(raw json.RawMessage) map[string]any {
 	return fields
 }
 
-func normalizeStageFields(fields map[string]any) map[string]any {
+func normalizeStageFields(fields map[string]any, numberFields map[string]bool) map[string]any {
 	normalized := make(map[string]any, len(fields))
 	for name, value := range fields {
-		switch typed := value.(type) {
-		case string:
-			normalized[name] = strings.TrimSpace(typed)
-		case json.Number:
-			if canonical, ok := stageIntegerValue(typed); ok {
-				normalized[name] = json.Number(canonical)
-				continue
-			}
-			normalized[name] = typed
-		default:
-			normalized[name] = value
+		if text, ok := value.(string); ok {
+			normalized[name] = strings.TrimSpace(text)
+			continue
 		}
+		if numberFields[name] {
+			if number, ok := value.(json.Number); ok {
+				if canonical, valid := stageIntegerValue(number); valid {
+					normalized[name] = json.Number(canonical)
+					continue
+				}
+			}
+		}
+		normalized[name] = value
 	}
 	return normalized
 }
 
 // stageIntegerValue reports the canonical decimal text of a non-negative
-// integer number; 1, 1.0 and 1e0 are the same count, 1.5 and -1 are not.
+// integer number; 1, 1.0 and 1e0 are the same count, 1.5 and -1 are not. The
+// raw text is bounded before anything is computed, so a short exponent or a
+// long literal is rejected instead of being expanded into a huge value.
 func stageIntegerValue(number json.Number) (string, bool) {
-	rat, ok := new(big.Rat).SetString(number.String())
-	if !ok || rat.Sign() < 0 || !rat.IsInt() {
+	text := number.String()
+	if text == "" || len(text) > maxStageNumberText {
 		return "", false
 	}
-	return rat.Num().String(), true
+	mantissa := text
+	exponent := 0
+	if index := strings.IndexAny(text, "eE"); index >= 0 {
+		parsed, err := strconv.Atoi(text[index+1:])
+		if err != nil || parsed > maxStageCountExponent || parsed < -maxStageCountExponent {
+			return "", false
+		}
+		mantissa = text[:index]
+		exponent = parsed
+	}
+	whole, fraction := mantissa, ""
+	if index := strings.Index(mantissa, "."); index >= 0 {
+		whole, fraction = mantissa[:index], mantissa[index+1:]
+	}
+	if whole == "" && fraction == "" {
+		return "", false
+	}
+	digits := whole + fraction
+	for index := range digits {
+		if digits[index] < '0' || digits[index] > '9' {
+			return "", false
+		}
+	}
+	exponent -= len(fraction)
+	trimmed := strings.TrimLeft(digits, "0")
+	if trimmed == "" {
+		return "0", true
+	}
+	if exponent >= 0 {
+		if len(trimmed)+exponent > maxStageCountDigits {
+			return "", false
+		}
+		return trimmed + strings.Repeat("0", exponent), true
+	}
+	scale := -exponent
+	if scale > len(trimmed) {
+		return "", false
+	}
+	for index := len(trimmed) - scale; index < len(trimmed); index++ {
+		if trimmed[index] != '0' {
+			return "", false
+		}
+	}
+	canonical := trimmed[:len(trimmed)-scale]
+	if len(canonical) > maxStageCountDigits {
+		return "", false
+	}
+	return canonical, true
+}
+
+// stageNumberFields lists the number fields of a stage so that only the
+// sibling count is checked and canonicalized as a count.
+func stageNumberFields(stage int) map[string]bool {
+	spec, ok := stageSpecs[stage]
+	if !ok {
+		return nil
+	}
+	names := make(map[string]bool)
+	for _, field := range spec.fields {
+		if field.typeOf == "number" {
+			names[field.name] = true
+		}
+	}
+	return names
 }
 
 func validateStageFields(spec stageSpec, fields map[string]any) error {
@@ -639,7 +710,7 @@ func (s *server) submitStage(input stageInput) (map[string]any, error) {
 	if strings.TrimSpace(input.RequestID) == "" {
 		return nil, errors.New("request_id is required")
 	}
-	fields := normalizeStageFields(decodeStageFields(input.Fields))
+	fields := normalizeStageFields(decodeStageFields(input.Fields), stageNumberFields(input.Stage))
 	digest, err := requestDigest("submit_stage", stageDigest{Stage: input.Stage, FlowID: input.FlowID.value, FlowIDPresent: input.FlowID.present, Fields: fields})
 	if err != nil {
 		return nil, err

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1416,6 +1417,55 @@ func TestSubmitStageDistinguishesMissingFlowIDFromExplicitValue(t *testing.T) {
 	assertStageError(t, body, 3, "request_id is already owned by a different request")
 	if s.store.flowCount() != 1 || s.store.requestCount() != 1 {
 		t.Fatalf("explicit flow_id on a used key changed stored records: requests=%d flows=%d", s.store.requestCount(), s.store.flowCount())
+	}
+}
+
+func TestSubmitStageRejectsOutOfRangeCountsWithoutExpandingThem(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	first, _ := callStage(t, client, h.URL+"/mcp", session, 2, stageArgs("kg-range-1", 1, stage1Fields()))
+	flowID, _ := first["flow_id"].(string)
+
+	shortExponent := stageArgs("kg-range-short-exponent", 2, stage2Fields())
+	shortExponent["fields"].(map[string]any)["siblings_count"] = json.RawMessage("1e1000000")
+	shortExponent["flow_id"] = flowID
+	_, body := callStage(t, client, h.URL+"/mcp", session, 3, shortExponent)
+	assertStageError(t, body, 3, "field siblings_count must be a number")
+
+	longDigits := stageArgs("kg-range-long-digits", 2, stage2Fields())
+	longDigits["fields"].(map[string]any)["siblings_count"] = json.RawMessage("1234567890123456789012345678901234567890")
+	longDigits["flow_id"] = flowID
+	_, body = callStage(t, client, h.URL+"/mcp", session, 4, longDigits)
+	assertStageError(t, body, 4, "field siblings_count must be a number")
+
+	if s.store.requestCount() != 1 || s.store.flowCount() != 1 {
+		t.Fatalf("rejected counts changed stored records: requests=%d flows=%d", s.store.requestCount(), s.store.flowCount())
+	}
+}
+
+func TestSubmitStageDoesNotExpandShortExponentsInOtherFields(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	args := stageArgs("kg-other-field", 1, stage1Fields())
+	args["fields"].(map[string]any)["child_name"] = json.RawMessage("1e1000000")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, body := callStage(t, client, h.URL+"/mcp", session, 2, args)
+	runtime.ReadMemStats(&after)
+	assertStageError(t, body, 2, "field child_name must be a string")
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+		t.Fatalf("a short exponent in another field expanded into %d bytes", allocated)
+	}
+	if s.store.requestCount() != 0 || s.store.flowCount() != 0 {
+		t.Fatalf("rejected request changed stored records: requests=%d flows=%d", s.store.requestCount(), s.store.flowCount())
 	}
 }
 
