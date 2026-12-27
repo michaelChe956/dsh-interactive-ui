@@ -105,3 +105,33 @@
 - 字符串字段失焦后写回；数字、布尔、枚举、日期和对象数组使用对应控件。
 - 校验问题来自 Schema、预检结果和用户修改；错误会阻止顶部的提交操作，修正后再重新预检。
 - 字段路径用受限 JSON Pointer。表单内不支持名称含点的属性，遇到时请改用独立输入组件。
+
+## 初值类型与常见错误
+
+Form 的字段初值必须使用与 `schema.properties` 中显式 `type` 一致的 JSON 类型：
+
+- 文本用字符串；即使内容全是数字，账号、编号、证件号等也要写成字符串，例如 `"bank_account": "000123"`。
+- 数字用 JSON 数值，例如 `"count": 5`，不要写成 `"5"`；`integer` 同样使用数值。
+- 布尔值用 `true` / `false`，不要写成 `"true"`、`1` 或 `0`。
+- 未填写的字段可以省略或设为 `null`；不要用空字符串代替数字或布尔的未填。
+- 字段有 `enum`、范围、长度等规则时仍按原有机制校验；本规则只检查初值的 JSON 类型。
+
+错误示例（建卡前会返回 `INVALID_FIELD`，错误路径指向实际字段）：
+
+```json
+{
+  "view": { "components": [{ "id": "form", "type": "Form", "bind": "/form", "schema": { "type": "object", "properties": { "bank_account": { "type": "string" } } } }] },
+  "data": { "form": { "bank_account": 6222000000000000 } }
+}
+```
+
+正确示例：
+
+```json
+{
+  "view": { "components": [{ "id": "form", "type": "Form", "bind": "/form", "schema": { "type": "object", "properties": { "bank_account": { "type": "string" } } } }] },
+  "data": { "form": { "bank_account": "6222000000000000" } }
+}
+```
+
+出现 `表单初值类型不符` 时，按错误路径核对原始数据，修正 JSON 类型后重新调用 `ui_present` 建卡；插件不会自动把数字转成字符串，也不会把字符串转成数字。已经创建的旧卡片读取与编辑规则不变，不能依赖本校验自动恢复历史错误卡片。

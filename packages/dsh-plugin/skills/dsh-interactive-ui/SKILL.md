@@ -20,6 +20,7 @@ description: 用 ui_present、ui_update、ui_close 在会话里创建、更新�
 - 每次调用只提交一个 JSON 对象，不使用代码围栏。`view` 和 `data`（如提供）直接传对象，不要字符串化；最外层对象闭合后不追加任何字符。
 - `components` 里的组件用 `id` 互相引用，`root` 指向根组件；`modes` 取 `inline`、`fullscreen` 或两者。
 - 可写字段组件是 `Choice`、`TextInput`、`NumberInput`、`DateInput` 和 `Form`：简单输入用 `bind` 绑定数据路径，`Form` 用 `fieldMeta` 声明字段；`writable` 说明谁能改这个值（`user`、`ai`、`both`、`none`）。`bind` 绑定的路径要在 `data` 里给出初值。
+- 使用 `Form` 时，`data` 中字段初值必须与 `schema.properties` 的显式 JSON `type` 一致：文本用字符串（账号、编号等纯数字文本也要加引号），数字/整数用 JSON 数值，布尔用 `true` / `false`，未填写可省略或设为 `null`。类型不符会在建卡前被拒绝；按错误路径核对原始数据后重新调用 `ui_present`，不要依赖自动类型转换。
 - 需要用户把卡片里的输入交回给你时，声明 `kind: "agent"` 的动作，用 `read` 列出要带回的字段路径，只列下一步需要的最少字段。`local` 动作只有宿主白名单内的 id 可执行，由卡片自己处理，不会回到你这里；`tool` 类业务动作不能在模型内联里声明。
 - 需要由你回写的值，建卡时就把对应字段的 `writable` 设为 `ai` 或 `both`，给结果留出位置。
 - 回执里有 `surfaceId` 和 `revision`，之后的 `ui_update`、`ui_close` 都要用。

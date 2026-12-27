@@ -264,6 +264,7 @@ const TOOL_SPECS: readonly ToolSpec[] = [
       + '这时直接调用本工具，不要用文字罗列选项让用户回复，也不要自己写界面代码。'
       + '参数：title（标题）、summary（一句话摘要）、view（组件树：root、components、actions、modes）、'
       + 'data（初始数据，可选）。只能描述展示意图，不能指定身份、路径或权限。'
+      + 'Form 的字段初值必须与 schema.type 一致：string 传字符串（纯数字编号也不能传数值），number/integer 传数值，boolean 传 true/false，未填写可省略或传 null。'
       + '每次调用只提交一个 JSON 对象，不使用代码围栏。'
       + 'view 和 data（如提供）直接传对象，不要字符串化；最外层对象闭合后不追加任何字符。'
       + '常用展示属性：Grid 用 columns 与 widths（列宽权重数组）控制列数与列宽；'
