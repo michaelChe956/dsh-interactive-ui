@@ -120,7 +120,25 @@ Form 的字段初值必须使用与 `schema.properties` 中显式 `type` 一致�
 
 ```json
 {
-  "view": { "components": [{ "id": "form", "type": "Form", "bind": "/form", "schema": { "type": "object", "properties": { "bank_account": { "type": "string" } } } }] },
+  "title": "核对收款账号",
+  "summary": "请核对收款账号。",
+  "view": {
+    "modes": ["inline"],
+    "root": "root",
+    "components": [
+      { "id": "root", "type": "Stack", "children": ["form"] },
+      {
+        "id": "form",
+        "type": "Form",
+        "bind": "/form",
+        "schema": {
+          "type": "object",
+          "properties": { "bank_account": { "type": "string" } }
+        }
+      }
+    ],
+    "actions": []
+  },
   "data": { "form": { "bank_account": 6222000000000000 } }
 }
 ```
@@ -129,7 +147,25 @@ Form 的字段初值必须使用与 `schema.properties` 中显式 `type` 一致�
 
 ```json
 {
-  "view": { "components": [{ "id": "form", "type": "Form", "bind": "/form", "schema": { "type": "object", "properties": { "bank_account": { "type": "string" } } } }] },
+  "title": "核对收款账号",
+  "summary": "请核对收款账号。",
+  "view": {
+    "modes": ["inline"],
+    "root": "root",
+    "components": [
+      { "id": "root", "type": "Stack", "children": ["form"] },
+      {
+        "id": "form",
+        "type": "Form",
+        "bind": "/form",
+        "schema": {
+          "type": "object",
+          "properties": { "bank_account": { "type": "string" } }
+        }
+      }
+    ],
+    "actions": []
+  },
   "data": { "form": { "bank_account": "6222000000000000" } }
 }
 ```
