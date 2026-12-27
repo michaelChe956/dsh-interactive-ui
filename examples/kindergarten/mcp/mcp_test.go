@@ -1296,6 +1296,129 @@ func TestSubmitStageKeepsExactNumberValuesForSiblingCount(t *testing.T) {
 	}
 }
 
+func TestSubmitStageKeepsExactNumbersAcrossRestartReplayAndStatus(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := httptest.NewServer(newServer(testBearer, st))
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+	first, _ := callStage(t, client, h.URL+"/mcp", session, 2, stageArgs("kg-precision-1", 1, stage1Fields()))
+	flowID, _ := first["flow_id"].(string)
+	secondArgs := stageArgs("kg-precision-2", 2, stage2Fields())
+	secondArgs["fields"].(map[string]any)["siblings_count"] = json.RawMessage("9007199254740993")
+	secondArgs["flow_id"] = flowID
+	if second, _ := callStage(t, client, h.URL+"/mcp", session, 3, secondArgs); second["status"] != "in_progress" {
+		t.Fatalf("stage 2 was not accepted: %#v", second)
+	}
+	h.Close()
+
+	reopened, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := httptest.NewServer(newServer(testBearer, reopened))
+	defer restarted.Close()
+	restartedSession := initialize(t, restarted.Client(), restarted.URL+"/mcp")
+	thirdArgs := stageArgs("kg-precision-3", 3, stage3Fields())
+	thirdArgs["flow_id"] = flowID
+	third, body := callStage(t, restarted.Client(), restarted.URL+"/mcp", restartedSession, 2, thirdArgs)
+	if !strings.Contains(string(body), "9007199254740993") {
+		t.Fatalf("resumed stage 3 lost number fidelity: %s", body)
+	}
+	receipt, ok := third["final_receipt"].(map[string]any)
+	if !ok || receipt["siblings_count"] != float64(9007199254740993) {
+		t.Fatalf("final receipt sibling count = %#v", third["final_receipt"])
+	}
+	resp, body := toolCall(t, restarted.Client(), restarted.URL+"/mcp", testBearer, restartedSession, 3, "request_status", map[string]any{"request_id": "kg-precision-3"})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "9007199254740993") {
+		t.Fatalf("status lookup lost number fidelity: %d %s", resp.StatusCode, body)
+	}
+	_, body = callStage(t, restarted.Client(), restarted.URL+"/mcp", restartedSession, 4, thirdArgs)
+	if !strings.Contains(string(body), "9007199254740993") {
+		t.Fatalf("replayed stage 3 lost number fidelity: %s", body)
+	}
+}
+
+func TestSubmitStageAcceptsIntegralCountsWrittenAsDecimals(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	for index, literal := range []string{"1.0", "1e0"} {
+		first, _ := callStage(t, client, h.URL+"/mcp", session, 10+index*4, stageArgs(fmt.Sprintf("kg-decimal-%d-1", index), 1, stage1Fields()))
+		flowID, _ := first["flow_id"].(string)
+		secondArgs := stageArgs(fmt.Sprintf("kg-decimal-%d-2", index), 2, stage2Fields())
+		secondArgs["fields"].(map[string]any)["siblings_count"] = json.RawMessage(literal)
+		secondArgs["flow_id"] = flowID
+		if second, _ := callStage(t, client, h.URL+"/mcp", session, 11+index*4, secondArgs); second["status"] != "in_progress" {
+			t.Fatalf("stage 2 with count %s was rejected: %#v", literal, second)
+		}
+		thirdArgs := stageArgs(fmt.Sprintf("kg-decimal-%d-3", index), 3, stage3Fields())
+		thirdArgs["flow_id"] = flowID
+		third, _ := callStage(t, client, h.URL+"/mcp", session, 12+index*4, thirdArgs)
+		receipt, ok := third["final_receipt"].(map[string]any)
+		if !ok || receipt["siblings_count"] != float64(1) {
+			t.Fatalf("count %s was not stored as one sibling: %#v", literal, third["final_receipt"])
+		}
+	}
+}
+
+func TestSubmitStageRejectsAnyExplicitFlowIDOnStageOne(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	cases := []struct {
+		name  string
+		flow  any
+		stage int
+	}{
+		{"null", nil, 2},
+		{"empty", "", 3},
+		{"blank", "   ", 4},
+		{"value", "flow_existing", 5},
+	}
+	for _, tc := range cases {
+		args := stageArgs("kg-explicit-"+tc.name, 1, stage1Fields())
+		args["flow_id"] = tc.flow
+		_, body := callStage(t, client, h.URL+"/mcp", session, tc.stage, args)
+		assertStageError(t, body, tc.stage, "flow_id must be omitted for stage 1")
+	}
+	if s.store.requestCount() != 0 || s.store.flowCount() != 0 {
+		t.Fatalf("stage 1 with an explicit flow_id changed stored records: requests=%d flows=%d", s.store.requestCount(), s.store.flowCount())
+	}
+	numeric := stageArgs("kg-numeric-flow", 1, stage1Fields())
+	numeric["flow_id"] = 42
+	_, body := callStage(t, client, h.URL+"/mcp", session, 6, numeric)
+	assertStageError(t, body, 6, "invalid tool arguments")
+}
+
+func TestSubmitStageDistinguishesMissingFlowIDFromExplicitValue(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	if _, body := callStage(t, client, h.URL+"/mcp", session, 2, stageArgs("kg-absent-flow", 1, stage1Fields())); strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("stage 1 without flow_id was rejected: %s", body)
+	}
+	conflict := stageArgs("kg-absent-flow", 1, stage1Fields())
+	conflict["flow_id"] = ""
+	_, body := callStage(t, client, h.URL+"/mcp", session, 3, conflict)
+	assertStageError(t, body, 3, "request_id is already owned by a different request")
+	if s.store.flowCount() != 1 || s.store.requestCount() != 1 {
+		t.Fatalf("explicit flow_id on a used key changed stored records: requests=%d flows=%d", s.store.requestCount(), s.store.flowCount())
+	}
+}
+
 func TestSubmitStageKeepsLegacyStoreWithoutFlowsReadableAndNotifiable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.json")
 	st, err := openStore(path)

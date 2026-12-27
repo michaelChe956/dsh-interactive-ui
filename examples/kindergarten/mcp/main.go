@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -410,14 +411,34 @@ type statusInput struct {
 type stageInput struct {
 	RequestID string          `json:"request_id"`
 	Stage     int             `json:"stage"`
-	FlowID    *string         `json:"flow_id"`
+	FlowID    stageFlowID     `json:"flow_id"`
 	Fields    json.RawMessage `json:"fields"`
 }
 
+// stageFlowID keeps the presence of the flow_id key apart from its value so an
+// explicit null or empty string is never mistaken for an omitted key.
+type stageFlowID struct {
+	present bool
+	value   string
+}
+
+func (f *stageFlowID) UnmarshalJSON(data []byte) error {
+	f.present = true
+	var value *string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if value != nil {
+		f.value = strings.TrimSpace(*value)
+	}
+	return nil
+}
+
 type stageDigest struct {
-	Stage  int            `json:"stage"`
-	FlowID string         `json:"flow_id"`
-	Fields map[string]any `json:"fields"`
+	Stage         int            `json:"stage"`
+	FlowID        string         `json:"flow_id"`
+	FlowIDPresent bool           `json:"flow_id_present"`
+	Fields        map[string]any `json:"fields"`
 }
 
 type stageFieldSpec struct {
@@ -538,13 +559,30 @@ func decodeStageFields(raw json.RawMessage) map[string]any {
 func normalizeStageFields(fields map[string]any) map[string]any {
 	normalized := make(map[string]any, len(fields))
 	for name, value := range fields {
-		if text, ok := value.(string); ok {
-			normalized[name] = strings.TrimSpace(text)
-			continue
+		switch typed := value.(type) {
+		case string:
+			normalized[name] = strings.TrimSpace(typed)
+		case json.Number:
+			if canonical, ok := stageIntegerValue(typed); ok {
+				normalized[name] = json.Number(canonical)
+				continue
+			}
+			normalized[name] = typed
+		default:
+			normalized[name] = value
 		}
-		normalized[name] = value
 	}
 	return normalized
+}
+
+// stageIntegerValue reports the canonical decimal text of a non-negative
+// integer number; 1, 1.0 and 1e0 are the same count, 1.5 and -1 are not.
+func stageIntegerValue(number json.Number) (string, bool) {
+	rat, ok := new(big.Rat).SetString(number.String())
+	if !ok || rat.Sign() < 0 || !rat.IsInt() {
+		return "", false
+	}
+	return rat.Num().String(), true
 }
 
 func validateStageFields(spec stageSpec, fields map[string]any) error {
@@ -567,8 +605,7 @@ func validateStageFields(spec stageSpec, fields map[string]any) error {
 			if !ok {
 				return fmt.Errorf("field %s must be a number", field.name)
 			}
-			count, err := number.Int64()
-			if err != nil || count < 0 {
+			if _, ok := stageIntegerValue(number); !ok {
 				return fmt.Errorf("field %s must be a number", field.name)
 			}
 			continue
@@ -598,19 +635,12 @@ func containsStageOption(options []string, value string) bool {
 	return false
 }
 
-func trimmedFlowID(flowID *string) string {
-	if flowID == nil {
-		return ""
-	}
-	return strings.TrimSpace(*flowID)
-}
-
 func (s *server) submitStage(input stageInput) (map[string]any, error) {
 	if strings.TrimSpace(input.RequestID) == "" {
 		return nil, errors.New("request_id is required")
 	}
 	fields := normalizeStageFields(decodeStageFields(input.Fields))
-	digest, err := requestDigest("submit_stage", stageDigest{Stage: input.Stage, FlowID: trimmedFlowID(input.FlowID), Fields: fields})
+	digest, err := requestDigest("submit_stage", stageDigest{Stage: input.Stage, FlowID: input.FlowID.value, FlowIDPresent: input.FlowID.present, Fields: fields})
 	if err != nil {
 		return nil, err
 	}
@@ -625,9 +655,9 @@ func (s *server) createStage(data *persistedState, input stageInput, fields map[
 	if !ok {
 		return nil, errors.New("stage must be 1, 2, or 3")
 	}
-	flowID := trimmedFlowID(input.FlowID)
+	flowID := input.FlowID.value
 	if input.Stage == 1 {
-		if input.FlowID != nil {
+		if input.FlowID.present {
 			return nil, errors.New("flow_id must be omitted for stage 1")
 		}
 	} else if flowID == "" {

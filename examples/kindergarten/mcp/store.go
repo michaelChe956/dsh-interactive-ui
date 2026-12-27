@@ -87,7 +87,9 @@ func openStore(path string) (*store, error) {
 	}
 	data := persistedState{Requests: make(map[string]requestRecord), Enrollments: make(map[string]enrollment), Inbox: []inboxNotice{}, Flows: make(map[string]flowRecord)}
 	if st.Size() > 0 {
-		if err := json.NewDecoder(file).Decode(&data); err != nil {
+		decoder := json.NewDecoder(file)
+		decoder.UseNumber()
+		if err := decoder.Decode(&data); err != nil {
 			return nil, fmt.Errorf("decode store: %w", err)
 		}
 		if data.Requests == nil || data.Enrollments == nil || data.Inbox == nil {
@@ -116,8 +118,8 @@ func (s *store) apply(requestID, tool, digest string, create func(*persistedStat
 		if existing.Tool != tool || existing.Digest != digest {
 			return nil, false, errRequestConflict
 		}
-		var result map[string]any
-		if err := json.Unmarshal(existing.Result, &result); err != nil {
+		result, err := decodeStoredResult(existing.Result)
+		if err != nil {
 			return nil, false, fmt.Errorf("decode stored result: %w", err)
 		}
 		return result, true, nil
@@ -157,8 +159,8 @@ func (s *store) status(requestID, identity, namespace string) (map[string]any, e
 	if !ok || identity != serviceIdentity || namespace != syntheticNamespace || record.Identity != identity || record.Namespace != namespace {
 		return nil, errRequestNotOwned
 	}
-	var result map[string]any
-	if err := json.Unmarshal(record.Result, &result); err != nil {
+	result, err := decodeStoredResult(record.Result)
+	if err != nil {
 		return nil, fmt.Errorf("decode stored result: %w", err)
 	}
 	return result, nil
@@ -237,6 +239,18 @@ func (s *store) persist(data persistedState) error {
 		}
 	}
 	return nil
+}
+
+// decodeStoredResult keeps stored numbers exact so replayed and looked up
+// results report the same values as the original response.
+func decodeStoredResult(raw json.RawMessage) (map[string]any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var result map[string]any
+	if err := decoder.Decode(&result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func cloneState(data persistedState) (persistedState, error) {
