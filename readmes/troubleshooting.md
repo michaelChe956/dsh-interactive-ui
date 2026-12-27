@@ -2,7 +2,7 @@
 
 ## 卡片没有出现
 
-1. 确认已安装 `@cadence-aria/dsh-iu-plugin@0.1.2`，并在 profile 中看到 `interactive-ui` 生效行。
+1. 确认已安装 `@cadence-aria/dsh-iu-plugin@0.1.3`，并在 profile 中看到 `interactive-ui` 生效行。
 2. 看当前预设是否加载了通用 UI Skill；业务卡片还需要对应业务 Skill。
 3. 查看执行轨迹，确认模型调用了 `ui_present`。如果模型把 JSON 放进普通文本而不是工具参数，请让业务 Skill 明确要求调用 `ui_present`。
 4. 如果工具返回格式错误，按提示让模型修正后重试；不要把坏 JSON 原样反复发送。

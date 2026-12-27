@@ -9,7 +9,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { COMPONENT_TYPES, type Component, type FieldMeta, type HostPort, type SurfaceSnapshot } from '@iui/protocol';
+import { COMPONENT_TYPES, type Component, type FieldMeta, type HostPort, type SurfaceSnapshot, type ValidationState } from '@iui/protocol';
 import { SurfaceController } from '@iui/core';
 import { SurfaceView, hasRenderer } from '../src/index.js';
 import { forgetRefusedInputs, refusedCount } from '../src/catalog.js';
@@ -108,6 +108,51 @@ function editable(fake: FakeSurfaceController): void {
   vi.spyOn(fake, 'updateComposition').mockImplementation(() => undefined);
   vi.spyOn(fake, 'endComposition').mockImplementation((path, text) => fake.edit(path, text));
   vi.spyOn(fake, 'blur').mockImplementation(() => undefined);
+}
+
+/** 组字用例的真实控制器：端口只提供保存，保存由用例显式排空。 */
+function realController(components: Component[], data: Record<string, unknown>): SurfaceController {
+  const validation: ValidationState = {
+    dataRevision: 1,
+    templateFingerprint: 'tf-1',
+    sourceVersion: 'sv-1',
+    ruleVersion: 'r-1',
+    issues: [],
+  };
+  let current: SurfaceSnapshot = {
+    ...snapshot(components, data),
+    origin: { templateFingerprint: 'tf-1', sourceVersion: 'sv-1' },
+    validation,
+  };
+  const port: HostPort = {
+    load: async () => current,
+    save: async (_id, mutation) => {
+      const next = { ...current.data };
+      for (const change of mutation.changes) {
+        if (change.op === 'set') {
+          next[change.path.slice(1)] = change.value;
+        }
+      }
+      current = {
+        ...current,
+        revision: current.revision + 1,
+        data: next,
+        validation: { ...validation, dataRevision: current.revision + 1 },
+      };
+      return current;
+    },
+    dispatch: async () => {
+      throw new Error('用例不派发动作');
+    },
+    getOperation: async () => {
+      throw new Error('用例不查询操作');
+    },
+    subscribe: () => () => {},
+    pickFile: async () => [],
+    openFile: async () => {},
+  };
+  // 不自动保存：由用例显式排空。
+  return new SurfaceController(port, current, { initialData: current.data, schedule: () => () => {} });
 }
 
 /** 没有装 jest-dom：按钮的禁用状态直接读 disabled 属性。 */
@@ -732,6 +777,108 @@ describe('TextInput', () => {
     expect(fake.blur).toHaveBeenCalledWith('/name');
   });
 
+  it('组字中切换宿主视图：输入框重挂，孤立组字被取消，不写半字，之后能正常编辑与提交', async () => {
+    const controller = realController([input('name', '姓名')], { name: '张三' });
+    const { rerender } = render(<SurfaceView controller={controller} mode="inline" />);
+    const box = screen.getByLabelText('姓名') as HTMLInputElement;
+    fireEvent.compositionStart(box);
+    expect(controller.composing).toBe('/name');
+
+    // 宿主强制切到全屏：输入框重挂，这次组字不会再有 composition-end。
+    rerender(<SurfaceView controller={controller} mode="fullscreen" />);
+    // 失去控件的组字被取消：控制器不再卡在组字里，半段文字也没有落库。
+    expect(controller.composing).toBeNull();
+    expect(controller.data['name']).toBe('张三');
+
+    // 之后能正常编辑与提交。
+    const again = screen.getByLabelText('姓名') as HTMLInputElement;
+    fireEvent.input(again, { target: { value: '李四' } });
+    expect(controller.data['name']).toBe('李四');
+    await act(async () => {
+      expect(await controller.flush()).toMatchObject({ ok: true });
+    });
+    expect(controller.canSubmit).toBe(true);
+  });
+
+  it('组字中关闭全屏：组字被取消，再次打开能正常编辑与提交', async () => {
+    const controller = realController([input('name', '姓名')], { name: '张三' });
+    const { unmount } = render(<SurfaceView controller={controller} mode="fullscreen" />);
+    const box = screen.getByLabelText('姓名') as HTMLInputElement;
+    fireEvent.compositionStart(box);
+    expect(controller.composing).toBe('/name');
+
+    // 关闭：对话框收起，输入框卸载，组字随之取消。
+    fireEvent.click(screen.getByRole('button', { name: '关闭全屏' }));
+    expect(controller.composing).toBeNull();
+    expect(controller.data['name']).toBe('张三');
+
+    // 再次打开：能正常编辑与提交。
+    unmount();
+    render(<SurfaceView controller={controller} mode="fullscreen" />);
+    const again = screen.getByLabelText('姓名') as HTMLInputElement;
+    fireEvent.input(again, { target: { value: '李四' } });
+    expect(controller.data['name']).toBe('李四');
+    await act(async () => {
+      expect(await controller.flush()).toMatchObject({ ok: true });
+    });
+    expect(controller.canSubmit).toBe(true);
+  });
+
+  it('组字中卡片变只读：编辑控件卸载，组字被取消，恢复可编辑后能正常编辑', () => {
+    const fake = new FakeSurfaceController(snapshot([input('name', '姓名')], { name: '张三' }), {});
+    editable(fake);
+    // 让假控制器像真实控制器一样记住组字状态。
+    vi.spyOn(fake, 'beginComposition').mockImplementation((path: string) => fake.update({ composing: path, composingText: null }));
+    render(<SurfaceView controller={asController(fake)} mode="inline" />);
+    fireEvent.compositionStart(screen.getByLabelText('姓名'));
+    expect(fake.composing).toBe('/name');
+
+    // 卡片变只读：编辑控件卸载，这次组字不会再有 composition-end。
+    act(() => fake.update({ revoked: true }));
+    expect(fake.composing).toBeNull();
+
+    // 恢复可编辑：字段照常能写。
+    act(() => fake.update({ revoked: false }));
+    fireEvent.input(screen.getByLabelText('姓名'), { target: { value: '李四' } });
+    expect(fake.data['name']).toBe('李四');
+  });
+
+  it('组字中卡片改版隐藏该字段：编辑控件卸载，组字被取消', () => {
+    const fake = new FakeSurfaceController(snapshot([input('name', '姓名')], { name: '张三' }), {});
+    // 让假控制器像真实控制器一样记住组字状态。
+    vi.spyOn(fake, 'beginComposition').mockImplementation((path: string) => fake.update({ composing: path, composingText: null }));
+    render(<SurfaceView controller={asController(fake)} mode="inline" />);
+    fireEvent.compositionStart(screen.getByLabelText('姓名'));
+    expect(fake.composing).toBe('/name');
+
+    // 新快照把该字段改成只在全屏显示：编辑控件卸载，这次组字不会再有 composition-end。
+    act(() => fake.update({ snapshot: snapshot([input('name', '姓名', { showIn: ['fullscreen'] })], { name: '张三' }) }));
+    expect(fake.composing).toBeNull();
+    expect(screen.queryByLabelText('姓名')).toBeNull();
+  });
+
+  it('同一地址上的另一个控件卸载：不取消这次组字', () => {
+    const controller = realController(
+      [input('name', '姓名'), input('alias', '别名', { bind: '/name' })],
+      { name: '张三' },
+    );
+    render(<SurfaceView controller={controller} mode="inline" />);
+    const name = screen.getByLabelText('姓名') as HTMLInputElement;
+    fireEvent.compositionStart(name);
+    expect(controller.composing).toBe('/name');
+
+    // 远端只隐藏另一个控件：这次组字的主人还在，组字不该被取消。
+    act(() => {
+      controller.applyRemote({
+        ...controller.snapshot,
+        revision: controller.snapshot.revision + 1,
+        view: snapshot([input('name', '姓名'), input('alias', '别名', { bind: '/name', showIn: ['fullscreen'] })], { name: '张三' }).view,
+      });
+    });
+    expect(screen.queryByLabelText('别名')).toBeNull();
+    expect(controller.composing).toBe('/name');
+  });
+
   it('清空写回 null；多行用 textarea；意图被拒时说明原因并撤回输入', () => {
     const { fake } = mount([input('name', '姓名'), input('note', '备注', { multiline: true })], { name: '张三', note: '' });
     editable(fake);
@@ -913,6 +1060,31 @@ describe('Form', () => {
     expect(fake.reset).toHaveBeenCalledWith('/name');
     expect(fake.data['name']).toBe('张三');
     expect(name.textContent).toBe('张三');
+  });
+
+  it('组字中切换宿主视图：可编辑文本重挂，孤立组字被取消，不写半字，之后能正常编辑与提交', async () => {
+    const controller = realController([form()], formData);
+    const { rerender } = render(<SurfaceView controller={controller} mode="inline" />);
+    const name = screen.getByRole('textbox', { name: /姓名/ });
+    fireEvent.compositionStart(name);
+    expect(controller.composing).toBe('/name');
+
+    // 宿主强制切到全屏：可编辑文本重挂，这次组字不会再有 composition-end。
+    rerender(<SurfaceView controller={controller} mode="fullscreen" />);
+    // 失去控件的组字被取消：控制器不再卡在组字里，半段文字也没有落库。
+    expect(controller.composing).toBeNull();
+    expect(controller.data['name']).toBe('张三');
+
+    // 之后能正常编辑与提交。
+    const again = screen.getByRole('textbox', { name: /姓名/ });
+    fireEvent.focus(again);
+    again.textContent = '李四';
+    fireEvent.blur(again);
+    expect(controller.data['name']).toBe('李四');
+    await act(async () => {
+      expect(await controller.flush()).toMatchObject({ ok: true });
+    });
+    expect(controller.canSubmit).toBe(true);
   });
 
   it('空值留空并显示占位，清空后提交写回 null；必填字段清空后显示中文校验错误', () => {

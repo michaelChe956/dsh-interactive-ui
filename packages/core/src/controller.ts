@@ -558,22 +558,52 @@ export class SurfaceController {
     if (this.now() >= record.expiresAt) {
       return { ok: false, error: makeError('CONFIRMATION_STALE', '确认凭据已过期') };
     }
-    const waiting = await this.awaitOwnerSettled();
-    if (waiting !== null) {
-      return waiting;
-    }
-    // 等待之后重读当前状态：期限、版本与代次一律与签发记录比对。
-    if (this.now() >= record.expiresAt) {
-      return { ok: false, error: makeError('CONFIRMATION_STALE', '确认凭据已过期') };
-    }
-    if (
-      this.savedSnapshot.revision !== record.revision ||
-      this.editGeneration !== record.generation
-    ) {
-      return {
-        ok: false,
-        error: makeError('CONFIRMATION_STALE', '卡片版本或编辑代次已变化，需要重新确认'),
-      };
+    // 整卡批只能在没有别的在途写者时装上去：等待期间冒出来的新写者
+    // 一律交给原有结算语义了结（等待结清，或按结果不明拒绝），
+    // 绝不与整卡批并发发出第二笔物理写。
+    for (;;) {
+      // 结算之前先核对签发版本与编辑代次：已经失效就立即作废，
+      // 不去等在途写者结算（否则结果不明会吞掉真正的失效原因）。
+      if (
+        this.savedSnapshot.revision !== record.revision ||
+        this.editGeneration !== record.generation
+      ) {
+        return {
+          ok: false,
+          error: makeError('CONFIRMATION_STALE', '卡片版本或编辑代次已变化，需要重新确认'),
+        };
+      }
+      // 已是整卡 writer：同一时刻只允许一笔整卡还原，后来的确认直接作废，
+      // 绝不在前一笔确定失败之后补发第二笔整卡还原。
+      const active = this.owner;
+      if (active !== null && active.kind === 'resetAll' && active.outcome !== 'unknown') {
+        return {
+          ok: false,
+          error: makeError('CONFIRMATION_STALE', '已有一笔整卡还原在进行，需要重新确认'),
+        };
+      }
+      const waiting = await this.awaitOwnerSettled();
+      if (waiting !== null) {
+        return waiting;
+      }
+      // 等待之后重读当前状态：期限、版本与代次一律与签发记录比对。
+      if (this.now() >= record.expiresAt) {
+        return { ok: false, error: makeError('CONFIRMATION_STALE', '确认凭据已过期') };
+      }
+      if (
+        this.savedSnapshot.revision !== record.revision ||
+        this.editGeneration !== record.generation
+      ) {
+        return {
+          ok: false,
+          error: makeError('CONFIRMATION_STALE', '卡片版本或编辑代次已变化，需要重新确认'),
+        };
+      }
+      if (this.owner !== null) {
+        // 等待期间有新的写者抢占：回到结算，绝不在同一时刻并发两笔物理写。
+        continue;
+      }
+      break;
     }
     if (this.conflictState !== null) {
       return { ok: false, error: makeError('REVISION_CONFLICT', '存在未解决的冲突，不能全量还原') };
@@ -599,6 +629,7 @@ export class SurfaceController {
         error: prepared.errors[0] ?? makeError('VALIDATION_BLOCKED', '整卡还原预检未通过'),
       };
     }
+    // 装批与发送之间不再让出执行权：此刻 owner 必为空，整卡批是唯一在途写。
     this.cancelTimer();
     const pendingBefore = [...this.queue];
     this.queue = [];
@@ -651,6 +682,22 @@ export class SurfaceController {
       this.emit();
     }
     return result;
+  }
+
+  /**
+   * 取消组字：编辑控件已经不在树上时清掉组字状态，不写入任何文字。
+   * 半段文字不进保存队列，已经确认的草稿不受影响。
+   */
+  cancelComposition(path: string): void {
+    if (this.disposedFlag) {
+      return;
+    }
+    if (this.compositionPath !== path) {
+      return;
+    }
+    this.compositionPath = null;
+    this.compositionText = null;
+    this.emit();
   }
 
   /** 失焦：该路径没有待发差量时什么都不做，有差量时也不改变合并节奏。 */
@@ -1218,9 +1265,17 @@ export class SurfaceController {
   private async performSave(attempt: AttemptHandle): Promise<void> {
     const mutation: Mutation = buildMutation(attempt.owner);
     const token = this.lifeToken;
+    let pending: Promise<SurfaceSnapshot>;
+    try {
+      pending = this.port.save(this.surfaceId, mutation);
+    } catch (cause) {
+      // 端口同步抛错按同一条异步结算边界归一：写槽不在首次调用栈里就被清掉，
+      // 同 tick 里的后来确认仍能看到这一笔在途写。
+      pending = Promise.reject(cause);
+    }
     let snapshot: SurfaceSnapshot;
     try {
-      snapshot = await this.port.save(this.surfaceId, mutation);
+      snapshot = await pending;
     } catch (cause) {
       if (token !== this.lifeToken) {
         // 终止或释放之后的迟到失败：不再改状态，也不回显私有载荷。

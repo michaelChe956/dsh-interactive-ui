@@ -1062,7 +1062,7 @@ export class RecordTables implements OperationTx {
     return (
       Number(
         this.run(
-          `UPDATE prepares SET consumed = 1 WHERE ${SCOPE_WHERE} AND surface_id = ? AND prepare_id = ? AND consumed = 0`,
+          `UPDATE prepares SET consumed = 1 WHERE ${SCOPE_WHERE} AND surface_id = ? AND prepare_id = ? AND consumed = 0 AND superseded = 0`,
           ...scopeArgs(scope),
           assertText(surfaceId, '卡片 ID'),
           assertText(prepareId, '准备标识'),

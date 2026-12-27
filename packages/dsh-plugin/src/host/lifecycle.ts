@@ -3,11 +3,11 @@
  *
  * 与领域服务共用同一份宿主依赖。外部调用与消息投递永远在数据库事务之外按操作号执行；
  * 每次结果都在事务里与 outbox 任务一并落库，崩溃后只按原快照与原操作号补做或对账：
- * 结果未知时不重发，下游幂等才补做，否则保持未知交由对账。
+ * 结果未知时不重发；能证明从未执行过的才补做，曾被领取过的一律只按原操作号对账。
  */
-import { nextOperationStatus, nextSurfaceStatus, type OperationEvent, type ProviderResult, type SurfaceEvent } from '@iui/core';
+import { nextOperationStatus, nextSurfaceStatus, summarizeItems, type OperationEvent, type ProviderResult, type SurfaceEvent } from '@iui/core';
 import type { HostEvent, IUIErrorCode, OperationStatus } from '@iui/protocol';
-import { IUI_ERRORS } from '@iui/protocol';
+import { canonicalize, IUI_ERRORS } from '@iui/protocol';
 import { withStatus } from './card-material.js';
 import { OUTBOX_BATCH, PENDING_PUBLISH_TIMEOUT_MS } from './constants.js';
 import { isPlainObject, type OperationRecord, type OutboxTask } from './operations.js';
@@ -39,12 +39,27 @@ const RECONCILE_EVENT_BY_STATUS: Partial<Record<OperationStatus, OperationEvent 
   failed: 'reconcile_none',
 };
 
+/**
+ * 生命周期的宿主可选依赖。
+ *
+ * 会话复核是可选能力：宿主没有它时行为与从前完全一致；给了就在首次执行或首次投递前复验一次。
+ */
+export interface LifecycleOptions {
+  /**
+   * 会话当前是否仍可见（授权复核）。失权或复核不可用都不再向该会话发送；
+   * 已在途的结果未知记录仍按原操作号对账，不受复核影响。
+   */
+  sessionVisible?: (sessionId: string) => Promise<boolean>;
+}
+
 export class OperationLifecycle {
   private readonly context: HostContext;
+  private readonly options: LifecycleOptions;
   private running: Promise<void> | null = null;
 
-  constructor(context: HostContext) {
+  constructor(context: HostContext, options: LifecycleOptions = {}) {
     this.context = context;
+    this.options = options;
   }
 
   private get store() {
@@ -200,6 +215,18 @@ export class OperationLifecycle {
       await this.executeAgentTask(operation, task);
       return;
     }
+    // 曾被领取过的任务：前一持有人可能已经把请求发出去，重领只按原操作号对账，不再执行
+    if (task.attempt >= 2) {
+      const result = await this.context.providers.reconcile(operation);
+      await this.settle(operation, result, task);
+      return;
+    }
+    // 首次执行前复核会话：失权或复核不可用都不再向该会话发送
+    const allowed = await this.checkSession(operation.scope.sessionId);
+    if (!allowed.ok) {
+      await this.refuseOrHold(operation, allowed, task);
+      return;
+    }
     const result = await this.context.providers.executeFrozen(operation);
     await this.settle(operation, result, task);
   }
@@ -225,6 +252,12 @@ export class OperationLifecycle {
     // 同一消息还在收件箱或已进入日志：只结算，不重复排队
     if (target.inboxHas(message.id) || target.logHasMessage(message.id)) {
       await this.settle(operation, { status: 'succeeded', receipt: { delivered: true, messageId: message.id } }, task);
+      return;
+    }
+    // 首次投递前复核会话：失权或复核不可用都不再向该会话投递
+    const allowed = await this.checkSession(operation.scope.sessionId);
+    if (!allowed.ok) {
+      await this.refuseOrHold(operation, allowed, task);
       return;
     }
     const reserved = await this.reserveDelivery(operation, task);
@@ -264,12 +297,54 @@ export class OperationLifecycle {
   }
 
   /**
+   * 复核未通过时的处置：首次领取的请求确定还没发出，直接拒绝；
+   * 过期重领的请求前一持有人可能已经执行，不能终结为失败——保持未知并交原操作号对账，不再发送。
+   */
+  private async refuseOrHold(
+    operation: OperationRecord,
+    allowed: { code: IUIErrorCode; message: string },
+    task: OutboxTask,
+  ): Promise<void> {
+    if (task.attempt <= 1) {
+      await this.settle(operation, { status: 'failed', receipt: { code: allowed.code, message: allowed.message } }, task);
+      return;
+    }
+    // 曾被领取过：结果未判定，保持未知等原操作号对账，不重发也不判定失败
+    await this.settle(operation, { status: 'unknown', receipt: { code: 'OUTCOME_UNKNOWN', reason: allowed.message } }, task);
+  }
+
+  /**
+   * 权威状态：固定 tool 给出逐项结果时，逐项汇算是唯一权威——任一未知即未知，
+   * 成功与失败混合为部分，显式空列表为失败；没有逐项结果时才用顶层状态。
+   */
+  private settledStatus(operation: OperationRecord, result: ProviderResult): Exclude<OperationStatus, 'pending'> {
+    if (operation.kind !== 'tool' || result.items === undefined) return result.status;
+    // summarizeItems 只给出 succeeded / partial / failed / unknown 四种终态
+    return summarizeItems(result.items) as Exclude<OperationStatus, 'pending'>;
+  }
+
+  /**
+   * 首次执行或投递前的会话复核：宿主没给复核能力就按原样放行；给了就复验一次。
+   * 失权与复核不可用都按「不再发送」处理，分别记为无权与宿主不可用。
+   */
+  private async checkSession(sessionId: string): Promise<{ ok: true } | { ok: false; code: IUIErrorCode; message: string }> {
+    const visible = this.options.sessionVisible;
+    if (visible === undefined) return { ok: true };
+    try {
+      if (await visible(sessionId)) return { ok: true };
+      return { ok: false, code: 'ACCESS_DENIED', message: '会话已失权，不再向该会话发送' };
+    } catch {
+      return { ok: false, code: 'HOST_UNAVAILABLE', message: '会话授权复核不可用，不再向该会话发送' };
+    }
+  }
+
+  /**
    * 把一次执行结果落库：操作进入对应状态，终结型写操作同时驱动卡片状态，
    * 与 outbox 任务的完成在同一事务里提交。状态版本按期望值条件更新，低版本不倒退。
    */
   private async settle(operation: OperationRecord, result: ProviderResult, task: OutboxTask | null): Promise<void> {
     const from = operation.status;
-    const status = result.status;
+    const status = this.settledStatus(operation, result);
     const event = from === 'unknown' ? RECONCILE_EVENT_BY_STATUS[status] : status;
     if (event === undefined) {
       // 结果仍是未知：状态与状态版本都不动，只把回执与失败原因写回，并通知浏览器这次结果未知
@@ -316,6 +391,38 @@ export class OperationLifecycle {
   }
 
   /**
+   * 逐项证据里有未知时的落库：状态保持未知，只把逐项证据写回账本。
+   * 公开回执正文确有变化时递增状态版本，让已取得旧版本的控制器能认到新正文；
+   * 只有内部逐项证据变化时保留原版本，也不发重复通知。
+   */
+  private async noteUnknownItems(operation: OperationRecord, result: ProviderResult): Promise<void> {
+    const receipt = result.receipt ?? operation.receipt;
+    const visible = !sameReceipt(receipt, operation.receipt);
+    const now = this.context.now();
+    const noted: OperationRecord = {
+      ...operation,
+      status: 'unknown',
+      statusVersion: visible ? operation.statusVersion + 1 : operation.statusVersion,
+      receipt,
+      items: (result.items ?? []).map((item) => ({ ...item })),
+      errorCode: 'OUTCOME_UNKNOWN',
+      updatedAt: now,
+    };
+    const surface = await this.store.getSurface(operation.scope, operation.surfaceId);
+    await this.store.transaction(async (tx) => {
+      tx.updateOperation(operation.scope, operation.surfaceId, operation.operationId, operation.statusVersion, noted);
+    });
+    if (!visible) return;
+    this.emit(operation.scope.sessionId, {
+      type: 'ui_operation',
+      surfaceId: operation.surfaceId,
+      revision: surface?.revision ?? operation.baseRevision,
+      operationId: operation.operationId,
+      statusVersion: noted.statusVersion,
+    });
+  }
+
+  /**
    * 未知结果的落库：状态与状态版本都不动，只把回执与失败原因写回，并通知浏览器这次结果未知。
    * 投递在预留之后抛错时走这里：浏览器据此知道这次投递结果未知，而不是停在处理中。
    */
@@ -323,7 +430,7 @@ export class OperationLifecycle {
     const now = this.context.now();
     const noted: OperationRecord = {
       ...operation,
-      receipt: result.receipt ?? null,
+      receipt: result.receipt ?? operation.receipt,
       items: (result.items ?? []).map((item) => ({ ...item })),
       errorCode: 'OUTCOME_UNKNOWN',
       updatedAt: now,
@@ -357,7 +464,13 @@ export class OperationLifecycle {
       }
       if (operation.status === 'unknown') {
         const result = await this.context.providers.reconcile(operation);
-        if (result.status !== 'unknown') await this.settle(operation, result, null);
+        // 逐项证据优先：顶层未知但逐项已能判定时按逐项汇总结算，不丢掉已给出的证据
+        if (this.settledStatus(operation, result) !== 'unknown') {
+          await this.settle(operation, result, null);
+          continue;
+        }
+        // 逐项结果里有未知：状态保持未知，只把逐项证据写回账本
+        if (result.items !== undefined) await this.noteUnknownItems(operation, result);
         continue;
       }
       const binding = this.context.providers.bindingFor(operation.actionId);
@@ -454,6 +567,17 @@ export function deliveryMessageOf(operation: OperationRecord): DeliveryMessage |
 function failureCodeOf(result: ProviderResult): IUIErrorCode | null {
   const code = isPlainObject(result.receipt) ? result.receipt.code : undefined;
   return typeof code === 'string' && Object.hasOwn(IUI_ERRORS, code) ? (code as IUIErrorCode) : null;
+}
+
+/** 两份公开回执正文是否等价：按规范化形式比较，正文确实变了才算变化。 */
+function sameReceipt(left: Record<string, unknown> | null, right: Record<string, unknown> | null): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  try {
+    return canonicalize(left) === canonicalize(right);
+  } catch {
+    return false;
+  }
 }
 
 /** 状态机拒绝了结果对应的事件：属于宿主内部错误，不让它被当成普通失败吞掉。 */
