@@ -41,17 +41,25 @@ Metric 展示一个关键数值，加上它的单位和变化幅度，适合放�
 
 ## 卡片规则
 - 组件：用 `Metric` 的 `label` 写指标名，`value` 或 `bind` 提供数值，`unit` 写单位，`delta` 写变化说明，`trend` 选择 `up`、`down` 或 `flat`。
+- 数据来源（本页示例）：每个数值都来自只读业务 MCP 的统计返回，不得由 Agent 编造。
+  - 展示前调用只读工具 `get_reimbursement_stats`（工具名以当前会话实际可见的 MCP 工具清单为准），传入统计周期，返回形如 `{"approved_amount": 3280.5, "approved_amount_delta_text": "较上月 +12.5%", "approved_amount_trend": "up", "pending_count": 4}`。
+  - 映射规则：`label` 用固定指标名“本月已通过金额”“待审批笔数”；第一个指标的 `value` 取 `approved_amount`，千分位由 Agent 侧格式化成 `"3,280.50"`（不带货币符号、不带“元”字）；`unit` 固定为“元”；`delta` 取返回的 `approved_amount_delta_text`（必须自带方向文字）；`trend` 取返回的 `approved_amount_trend`，只接受 `up`/`down`/`flat`。
+  - 第二个指标用 `bind` 绑到 `/pendingCount`，`data.pendingCount` 写返回的 `pending_count`（数字 `4`），`unit` 固定为“笔”；不要给这个指标写 `value`，否则 `value` 会盖掉绑定值。
+  - 本页基础示例的 `3,280.50`、`4`、`较上月 +12.5%` 是演示数据，实际业务必须换成 `get_reimbursement_stats` 的真实返回值，不得伪造数值或变化幅度。数值缺失时留空或传 `null`（渲染成 `—`），不要用 `0` 冒充。
 - 数据与权限：`bind` 路径必须在 `data` 中存在；`value` 与 `bind` 同时出现时以 `value` 为准。`Metric` 只读，不接受 `writable`。
 - 动作与确认：指标不声明动作；需要查看明细或提交操作时，在父 `Stack` 或 `Grid` 中另放 `Button`，并声明对应动作。
 
 ## 之后怎么做
-展示统计数据后继续说明或等待用户操作；不要把变化趋势当作业务写入结果。
+展示统计数据后继续说明或等待用户操作；不要把变化趋势当作业务写入结果。统计数字需要刷新时重新调用 `get_reimbursement_stats`，并用 `ui_present` 另建一张卡，不要在旧卡上改写已经展示过的历史数值。
 
 ## 渲染自检
 - 不要把单位写进 `value`（例如 `1280 元`），应拆成 `value: 1280` 和 `unit: 元`；不要编造 `delta` 或 `trend`，数值来源要可核实。
+- 没有 `get_reimbursement_stats`（或等价只读统计工具）的真实返回时，不要填任何数值、`delta` 或 `trend`；`delta` 与 `trend` 的方向必须一致，且方向要同时出现在 `delta` 文字里。
 - 所有 `bind` 路径都在 `data` 中有初值；组件 `id`、`children`、`actionId` 的引用一致。
 - 只有真实业务工具返回才写成功；结果未知时保留待核对，用原请求键查询，不自动重发。
 ```
+
+实际业务必须写清只读统计工具返回的哪个字段对应每个 `Metric` 的哪个属性（`approved_amount` → `value`、`approved_amount_delta_text` → `delta`、`approved_amount_trend` → `trend`、`unit` 固定成什么）、以及千分位格式化由谁做；只写“展示指标”而不给真实字段来源和映射，Agent 会编造数值。
 
 ## 给 Coding Agent 的 Skill 编写指令
 
@@ -63,12 +71,12 @@ Metric 展示一个关键数值，加上它的单位和变化幅度，适合放�
 必须写清以下内容：
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要快速展示一个关键数值、单位和变化趋势，例如本月已通过金额或待审批笔数；说明只在对应业务意图下使用这个 Skill。
-3. 卡片规范：用 `Metric` 的 `label` 写指标名，`value` 或 `bind` 提供数值，`unit` 写单位，`delta` 写变化说明，`trend` 选择 `up`、`down` 或 `flat`。
-4. 数据与权限：`bind` 路径必须在 `data` 中存在；`value` 与 `bind` 同时出现时以 `value` 为准。`Metric` 只读，不接受 `writable`。
-5. 动作与确认：指标不声明动作；需要查看明细或提交操作时，在父 `Stack` 或 `Grid` 中另放 `Button`，并声明对应动作。
-6. 结果处理：展示统计数据后继续说明或等待用户操作；不要把变化趋势当作业务写入结果。
+3. 卡片规范：用 `Metric` 的 `label` 写指标名，`value` 或 `bind` 提供数值，`unit` 写单位，`delta` 写变化说明，`trend` 选择 `up`、`down` 或 `flat`。业务 Skill 必须列出每个指标的只读数据来源：调用哪个只读业务 MCP 工具（例如 `get_reimbursement_stats`，工具名以当前会话实际可见的 MCP 工具清单为准）、读它的哪个返回字段、哪个字段进 `value`、哪个进 `delta`、哪个进 `trend`、`unit` 固定成什么。没有真实返回时不得给出任何数值、`delta` 或 `trend`，也不能让 Agent 猜。
+4. 数据与权限：`bind` 路径必须在 `data` 中存在；`value` 与 `bind` 同时出现时以 `value` 为准。`Metric` 只读，不接受 `writable`。绑定到 `data` 的数值必须是只读工具真实返回的值，不能先用占位数字建卡再补。
+5. 动作与确认：指标不声明动作；需要查看明细或提交操作时，在父 `Stack` 或 `Grid` 中另放 `Button`，并声明对应动作。这个动作在用户确认并收到 `IUI_AGENT_ACTION/1` 之后才调用对应的只读明细工具，`request_id` 使用该动作的 `operationId`；指标本身不产生动作，也不要在确认前发起查询。
+6. 结果处理：展示统计数据后继续说明或等待用户操作；不要把变化趋势当作业务写入结果。统计值需要刷新时重新调用只读工具并另建卡片，不要就地改写已展示的历史数值。
 7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Metric`、字段路径、权限和动作。
-8. 自检：不要把单位写进 `value`（例如 `1280 元`），应拆成 `value: 1280` 和 `unit: 元`；不要编造 `delta` 或 `trend`，数值来源要可核实。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
+8. 自检：不要把单位写进 `value`（例如 `1280 元`），应拆成 `value: 1280` 和 `unit: 元`；不要编造 `delta` 或 `trend`，数值来源要可核实。 不要在没有只读工具真实返回时填数值、单位或变化幅度；`delta` 与 `trend` 方向必须一致，且方向要写进 `delta` 文字。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
 ```

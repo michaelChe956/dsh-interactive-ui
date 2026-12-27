@@ -39,17 +39,22 @@ Alert 是一块带色调的整条提示，用来在卡片里播报"当前处于�
 
 ## 卡片规则
 - 组件：用 `Alert` 的 `label` 写标题、`text` 写正文，`tone` 选择 `info`、`success`、`warning` 或 `danger`；可为不同视图模式设置 `showIn`。
+- 数据来源：提示内容必须来自业务工具的真实返回。先调用只读工单工具（示例用 `list_tickets`，参数如 `ticket_ids` 或 `status`），读取每条工单返回的 `ticket_id`、`status` 和后端返回的 `message`/`reason`；`label` 写结论标题（如「处理完成」「还差一步」），`text` 写真实的工单号与原因。只有写入工具（示例用 `update_ticket_status`）返回成功后，才把对应工单写成 `success` 提示。工具名以当前会话实际可见的 MCP 工具清单为准。
+- 状态 → `tone` 的固定映射（按工具返回的 `status` 值判断，不要凭感觉写）：`resolved`/`closed` → `success`；`pending`/`waiting_customer` → `warning`；`failed`/`overdue` → `danger`；其余状态（含 `in_progress`、`dispatching`）→ `info`。
+- 本页示例的工单号与结论是合成的：示例中的「工单 A-1024」「A-1031」「A-1042」以及「需要先联系现场确认灯线路径」只是演示文案，底部那句「以上为本次操作的合成结果」也只属于文档示例。实际业务必须替换为工具返回的真实工单号和真实原因，禁止硬编码合成结论。
 - 数据与权限：`Alert` 不接受 `writable`，也不读取 `bind`；提示内容由 Agent 根据真实状态写在 `text` 中。
-- 动作与确认：`Alert` 不触发动作；需要用户确认时，在下方放 `Button` 或在 `ActionBar` 中声明动作。
+- 动作与确认：`Alert` 不触发动作；本页示例的 `view.actions` 是空数组，不要凭空补一个写入动作。需要用户确认后续写入时，另建一张卡用 `Button` 或在 `ActionBar` 中声明 `kind: "agent"` 的动作，并在用户收到 `IUI_AGENT_ACTION/1` 后才调用写入工具。
 
 ## 之后怎么做
-把“已完成”“待处理”“有风险”如实展示；不要在没有工具结果时使用成功提示，也不要靠提示条阻止提交。
+把“已完成”“待处理”“有风险”如实展示；不要在没有工具结果时使用成功提示，也不要靠提示条阻止提交；不要伪造工单号、状态或成功文案。
 
 ## 渲染自检
 - 不要写超过两三句的长说明（改用 Text 或 Group）；不要用 `bind` 期待动态更新，也不要在 Alert 上声明 `writable` 或 `actionId`。
 - 所有 `bind` 路径都在 `data` 中有初值；组件 `id`、`children`、`actionId` 的引用一致。
 - 只有真实业务工具返回才写成功；结果未知时保留待核对，用原请求键查询，不自动重发。
 ```
+
+实际业务必须写清提示文案来自哪个只读或业务 MCP 工具的哪个返回字段，并给出状态值 → `tone` 的固定映射；只写“根据真实状态写 text”而没有具体来源与映射，Agent 只能编造工单号和结论。
 
 ## 给 Coding Agent 的 Skill 编写指令
 
@@ -61,13 +66,13 @@ Alert 是一块带色调的整条提示，用来在卡片里播报"当前处于�
 必须写清以下内容：
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要看到哪些操作已完成、哪些还差一步或存在风险；说明只在对应业务意图下使用这个 Skill。
-3. 卡片规范：用 `Alert` 的 `label` 写标题、`text` 写正文，`tone` 选择 `info`、`success`、`warning` 或 `danger`；可为不同视图模式设置 `showIn`。
+3. 卡片规范：用 `Alert` 的 `label` 写标题、`text` 写正文，`tone` 选择 `info`、`success`、`warning` 或 `danger`；可为不同视图模式设置 `showIn`。Skill 必须写明提示内容的真实来源：调用哪个只读或业务 MCP 工具、读取返回的哪些字段（如 `ticket_id`、`status`、`message`），以及状态值 → `tone` 的固定映射表；示例里的工单号与结论必须标注为合成数据，不能让 Agent 硬编码。
 4. 数据与权限：`Alert` 不接受 `writable`，也不读取 `bind`；提示内容由 Agent 根据真实状态写在 `text` 中。
-5. 动作与确认：`Alert` 不触发动作；需要用户确认时，在下方放 `Button` 或在 `ActionBar` 中声明动作。
-6. 结果处理：把“已完成”“待处理”“有风险”如实展示；不要在没有工具结果时使用成功提示，也不要靠提示条阻止提交。
+5. 动作与确认：`Alert` 不触发动作；需要用户确认时，在下方放 `Button` 或在 `ActionBar` 中声明动作。若该 Skill 还会触发写入，必须写出 `projection[...]` → 业务 MCP 参数的具体映射，并写明 `request_id` 使用 `IUI_AGENT_ACTION/1` 的 `operationId`；不把 `label` 展示文案当业务值，用户确认前不调用写入工具。
+6. 结果处理：把“已完成”“待处理”“有风险”如实展示；不要在没有工具结果时使用成功提示，也不要靠提示条阻止提交；不要伪造工单号、状态或成功文案。
 7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Alert`、字段路径、权限和动作。
 8. 自检：不要写超过两三句的长说明（改用 Text 或 Group）；不要用 `bind` 期待动态更新，也不要在 Alert 上声明 `writable` 或 `actionId`。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
-9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
+9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀（示例里的 `list_tickets`、`update_ticket_status` 只是占位业务名，实际以会话可见清单为准）；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
 ```
 

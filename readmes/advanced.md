@@ -43,101 +43,287 @@
 4. **根据 MCP 结果继续**：第 1 阶段调用成功后，MCP 返回 `flow_id` 和 `next_stage`（包含第 2 阶段的 `schema`、`title`、`defaults`）。Agent 使用返回结果创建第 2 阶段卡片，不要在 Skill 中提前写死后续阶段的字段。
 5. **重复直到完成**：每个阶段重复「确认 → MCP → 下一阶段」。直到 MCP 返回 `final_receipt`，再创建 [Receipt 回执](components/Receipt.md)；真实业务结果返回前不要声称流程已成功。
 
-## 第 1 阶段卡片示例
+## 三个阶段的卡片示例
 
-下面是一张合法的第 1 阶段卡片：只有当前阶段的姓名和住宿晚数两个字段。第 2 阶段字段不会出现在这张卡里。
+下面用仓库的幼儿园三阶段示例（`examples/kindergarten-staged`）给出三个阶段的完整卡片。阶段 1 的字段写在卡片里；阶段 2、阶段 3 的 schema、初值和 `read` 路径都来自上一阶段 MCP 返回的 `next_stage`，Agent 不自己写死。
+
+### 阶段 1 卡片
 
 ```json
 {
-  "title": "差旅登记 · 第 1 阶段",
-  "summary": "先核对基本信息，确认后才会调用业务 MCP。",
+  "title": "阶段 1/3 · 幼儿基本信息",
+  "summary": "请核对并填写幼儿基本信息。确认后只提交阶段 1，监护人字段由业务 MCP 返回。",
   "view": {
     "modes": ["inline"],
     "root": "root",
     "components": [
-      { "id": "root", "type": "Stack", "children": ["form", "submit"] },
+      { "id": "root", "type": "Stack", "children": ["intro", "form", "submit"] },
+      { "id": "intro", "type": "Text", "text": "三阶段流程：1 幼儿基本信息 → 2 监护人信息 → 3 健康与接送信息。当前仅提交阶段 1。" },
       {
         "id": "form",
         "type": "Form",
         "bind": "/stage1",
-        "label": "基本信息",
+        "label": "阶段 1 幼儿基本信息",
         "schema": {
           "type": "object",
-          "required": ["applicant_name", "hotel_nights"],
+          "required": ["child_name", "birth_date", "gender", "class_name"],
           "properties": {
-            "applicant_name": { "type": "string", "title": "申请人姓名", "minLength": 2 },
-            "hotel_nights": { "type": "number", "title": "住宿晚数", "minimum": 1 }
+            "child_name": { "type": "string", "title": "幼儿姓名" },
+            "birth_date": { "type": "string", "format": "date", "title": "出生日期" },
+            "gender": { "type": "string", "title": "性别", "enum": ["男", "女"] },
+            "class_name": { "type": "string", "title": "班级名称" }
           }
         }
       },
-      {
-        "id": "submit",
-        "type": "Button",
-        "label": "确认并提交阶段 1",
-        "actionId": "submit_stage_1",
-        "variant": "primary"
-      }
+      { "id": "submit", "type": "Button", "label": "确认并提交阶段 1", "actionId": "submit_stage_1", "variant": "primary" }
     ],
     "actions": [
       {
         "id": "submit_stage_1",
         "kind": "agent",
-        "read": ["/stage1/applicant_name", "/stage1/hotel_nights"]
+        "read": ["/stage1/child_name", "/stage1/birth_date", "/stage1/gender", "/stage1/class_name"]
       }
     ]
   },
   "data": {
     "stage1": {
-      "applicant_name": "张三",
-      "hotel_nights": 5
+      "child_name": "林小满",
+      "birth_date": "2022-08-20",
+      "gender": "女",
+      "class_name": "中班"
     }
   }
 }
 ```
 
-第 1 阶段 MCP 成功返回后，下一阶段的字段来自后端结果：
+阶段 1 提交成功后，MCP 返回 `flow_id` 和阶段 2 的 `next_stage`；下一阶段的字段、schema、初值和 `read` 路径都在这个返回里：
 
 ```json
 {
   "flow_id": "flow_example_001",
-  "accepted": true,
+  "stage": 1,
   "status": "in_progress",
+  "summary": "阶段 1 已受理，共 4 个字段；请继续填写下一阶段。",
   "next_stage": {
     "stage": 2,
-    "title": "行程与偏好",
+    "title": "阶段 2/3 · 监护人信息",
+    "summary": "已接收中班幼儿 林小满 的基本信息，请补充监护人信息。",
     "schema": {
       "type": "object",
-      "required": ["airline"],
+      "required": ["guardian_name", "guardian_relation", "guardian_phone", "siblings_count"],
       "properties": {
-        "airline": { "type": "string", "title": "航空公司" }
+        "guardian_name": { "type": "string", "title": "监护人姓名" },
+        "guardian_relation": { "type": "string", "title": "与幼儿关系", "enum": ["父亲", "母亲", "其他监护人"] },
+        "guardian_phone": { "type": "string", "title": "联系电话" },
+        "siblings_count": { "type": "number", "title": "兄弟姐妹数量" }
       }
     },
     "defaults": {
-      "airline": "示例航空"
+      "guardian_name": "林海",
+      "guardian_relation": "父亲",
+      "guardian_phone": "138-0000-0000",
+      "siblings_count": 1
+    },
+    "submit_label": "确认并提交阶段 2",
+    "read_paths": ["/stage2/guardian_name", "/stage2/guardian_relation", "/stage2/guardian_phone", "/stage2/siblings_count"]
+  }
+}
+```
+
+### 阶段 2 卡片（字段来自阶段 1 返回的 `next_stage`）
+
+收到上面这段返回后，Agent 才用 `next_stage` 的 `title`、`summary`、`schema`、`defaults`、`submit_label` 和 `read_paths` 创建阶段 2 卡片；这些值不能由 Agent 自己写死：
+
+```json
+{
+  "title": "阶段 2/3 · 监护人信息",
+  "summary": "已接收中班幼儿 林小满 的基本信息，请补充监护人信息。",
+  "view": {
+    "modes": ["inline"],
+    "root": "root",
+    "components": [
+      { "id": "root", "type": "Stack", "children": ["intro", "form", "submit"] },
+      { "id": "intro", "type": "Text", "text": "三阶段流程：1 幼儿基本信息 → 2 监护人信息 → 3 健康与接送信息。当前仅提交阶段 2。" },
+      {
+        "id": "form",
+        "type": "Form",
+        "bind": "/stage2",
+        "label": "阶段 2 监护人信息",
+        "schema": {
+          "type": "object",
+          "required": ["guardian_name", "guardian_relation", "guardian_phone", "siblings_count"],
+          "properties": {
+            "guardian_name": { "type": "string", "title": "监护人姓名" },
+            "guardian_relation": { "type": "string", "title": "与幼儿关系", "enum": ["父亲", "母亲", "其他监护人"] },
+            "guardian_phone": { "type": "string", "title": "联系电话" },
+            "siblings_count": { "type": "number", "title": "兄弟姐妹数量" }
+          }
+        }
+      },
+      { "id": "submit", "type": "Button", "label": "确认并提交阶段 2", "actionId": "submit_stage_2", "variant": "primary" }
+    ],
+    "actions": [
+      {
+        "id": "submit_stage_2",
+        "kind": "agent",
+        "read": ["/stage2/guardian_name", "/stage2/guardian_relation", "/stage2/guardian_phone", "/stage2/siblings_count"]
+      }
+    ]
+  },
+  "data": {
+    "stage2": {
+      "guardian_name": "林海",
+      "guardian_relation": "父亲",
+      "guardian_phone": "138-0000-0000",
+      "siblings_count": 1
     }
   }
 }
 ```
 
-Agent 应使用这个 `next_stage` 原样构建第 2 阶段 `ui_present` 卡片，而不是复用第 1 阶段的 schema，也不要自行编造 MCP 没有返回的字段。
+`siblings_count` 是 number：卡片初值写 `1`，提交时 `fields.siblings_count` 也传数字 `1`，不要写成字符串 `"1"`。
+
+阶段 2 提交成功后，MCP 返回阶段 3 的 `next_stage`：
+
+```json
+{
+  "flow_id": "flow_example_001",
+  "stage": 2,
+  "status": "in_progress",
+  "summary": "阶段 2 已受理，共 4 个字段；请继续填写下一阶段。",
+  "next_stage": {
+    "stage": 3,
+    "title": "阶段 3/3 · 健康与接送信息",
+    "summary": "已接收监护人 林海（父亲）信息，请补充健康与接送信息。",
+    "schema": {
+      "type": "object",
+      "required": ["allergy_note", "health_note", "pickup_person", "meal_preference"],
+      "properties": {
+        "allergy_note": { "type": "string", "title": "过敏史（合成）" },
+        "health_note": { "type": "string", "title": "健康备注（合成）" },
+        "pickup_person": { "type": "string", "title": "接送人" },
+        "meal_preference": { "type": "string", "title": "餐食偏好", "enum": ["普通餐", "素食", "清真餐"] }
+      }
+    },
+    "defaults": {
+      "allergy_note": "无已知过敏（合成）",
+      "health_note": "健康，无特殊照护（合成）",
+      "pickup_person": "林海",
+      "meal_preference": "普通餐"
+    },
+    "submit_label": "确认并提交阶段 3",
+    "read_paths": ["/stage3/allergy_note", "/stage3/health_note", "/stage3/pickup_person", "/stage3/meal_preference"]
+  }
+}
+```
+
+### 阶段 3 卡片（字段来自阶段 2 返回的 `next_stage`）
+
+```json
+{
+  "title": "阶段 3/3 · 健康与接送信息",
+  "summary": "已接收监护人 林海（父亲）信息，请补充健康与接送信息。",
+  "view": {
+    "modes": ["inline"],
+    "root": "root",
+    "components": [
+      { "id": "root", "type": "Stack", "children": ["intro", "form", "submit"] },
+      { "id": "intro", "type": "Text", "text": "三阶段流程：1 幼儿基本信息 → 2 监护人信息 → 3 健康与接送信息。当前仅提交阶段 3。" },
+      {
+        "id": "form",
+        "type": "Form",
+        "bind": "/stage3",
+        "label": "阶段 3 健康与接送信息",
+        "schema": {
+          "type": "object",
+          "required": ["allergy_note", "health_note", "pickup_person", "meal_preference"],
+          "properties": {
+            "allergy_note": { "type": "string", "title": "过敏史（合成）" },
+            "health_note": { "type": "string", "title": "健康备注（合成）" },
+            "pickup_person": { "type": "string", "title": "接送人" },
+            "meal_preference": { "type": "string", "title": "餐食偏好", "enum": ["普通餐", "素食", "清真餐"] }
+          }
+        }
+      },
+      { "id": "submit", "type": "Button", "label": "确认并提交阶段 3", "actionId": "submit_stage_3", "variant": "primary" }
+    ],
+    "actions": [
+      {
+        "id": "submit_stage_3",
+        "kind": "agent",
+        "read": ["/stage3/allergy_note", "/stage3/health_note", "/stage3/pickup_person", "/stage3/meal_preference"]
+      }
+    ]
+  },
+  "data": {
+    "stage3": {
+      "allergy_note": "无已知过敏（合成）",
+      "health_note": "健康，无特殊照护（合成）",
+      "pickup_person": "林海",
+      "meal_preference": "普通餐"
+    }
+  }
+}
+```
+
+阶段 3 提交成功后，MCP 返回 `final_receipt`，不再有 `next_stage`：
+
+```json
+{
+  "flow_id": "flow_example_001",
+  "stage": 3,
+  "status": "completed",
+  "next_stage": null,
+  "final_receipt": {
+    "receipt_id": "receipt_example_001",
+    "flow_id": "flow_example_001",
+    "enrollment_id": "enroll_example_001",
+    "status": "completed",
+    "completed_stages": 3,
+    "completed_fields": 12,
+    "child_name": "林小满",
+    "birth_date": "2022-08-20",
+    "class_name": "中班",
+    "guardian_name": "林海",
+    "guardian_relation": "父亲",
+    "meal_preference": "普通餐",
+    "completed_at": "2026-01-05T09:00:00.000Z"
+  }
+}
+```
+
+Agent 收到 `final_receipt` 后才创建 [Receipt 回执](components/Receipt.md) 卡片（`status: "succeeded"`，`items` 用返回里的真实 `flow_id`、`enrollment_id`、`child_name`、`class_name`、`guardian_name`、`meal_preference`）。回执里的编号、完成阶段数和完成字段数都来自 MCP 返回，不要自己编；没有真实返回就不建回执卡片。
+
+阶段 2、阶段 3 卡片的 schema、初值与 `read` 路径必须逐字来自上一阶段返回的 `next_stage`，`read_paths` 原样复制成 `view.actions[].read`；不要复用阶段 1 的 schema，也不要自行编造 MCP 没有返回的字段。
 
 ## 业务 Skill 要写清的事
 
+把下面这段复制到业务 `SKILL.md`（替换场景、阶段字段和工具名），让 Agent 逐阶段建卡、逐阶段调用业务 MCP。
+
 ```skill
-# 业务 Skill 片段：分阶段差旅登记
+# 业务 Skill 片段：分阶段幼儿登记
 
 ## 何时使用
-当用户要办理需要多阶段确认的差旅登记时使用；先展示阶段 1，不要一次展示全部阶段。
+当用户要办理需要多阶段确认的登记（例如幼儿园三阶段信息收集）时使用；先展示阶段 1，不要一次展示全部阶段。
 
 ## 每个阶段的规则
 - 只用 `ui_present` 展示当前阶段；等用户点击卡片上的确认按钮，收到 `IUI_AGENT_ACTION/1` 后才调用业务 MCP。
-- 把当次 `IUI_AGENT_ACTION/1` 的 `operationId` 作为 `request_id`。第 1 阶段调用 `submit_stage` 时由 MCP 生成 `flow_id`；后续阶段带上同一个 `flow_id`。
-- `fields` 只包含当前阶段字段，键名不要带 `/stageN/` 前缀；字段值保持原始 JSON 类型，数字传数字，字符串传字符串。
-- MCP 返回 `next_stage` 后，用它的 `title`、`schema` 和 `defaults` 创建下一阶段卡片；不要提前渲染后续阶段，也不要凭空补字段。
-- MCP 返回 `final_receipt` 后才创建真实回执并结束流程；结果未知时使用原 `request_id` 查询，不要生成新请求键重复写入。
+- 阶段字段写清楚，不要让 Agent 猜：阶段 1 是 `child_name`、`birth_date`、`gender`、`class_name`（`bind: "/stage1"`）；阶段 2 是 `guardian_name`、`guardian_relation`、`guardian_phone`、`siblings_count`（`bind: "/stage2"`，其中 `siblings_count` 是 number）；阶段 3 是 `allergy_note`、`health_note`、`pickup_person`、`meal_preference`（`bind: "/stage3"`）。阶段 2、阶段 3 的实际 schema、初值和 `read` 路径以上一阶段 MCP 返回的 `next_stage` 为准，这里只写键名和类型。
+- 投影到 MCP 参数的映射：按当前阶段的 `read` 路径取 `projection` 的值，去掉 `/stageN/` 前缀后放进 `fields`：
+  - `projection["/stage1/child_name"]` → `fields.child_name`，`projection["/stage1/birth_date"]` → `fields.birth_date`，`projection["/stage1/gender"]` → `fields.gender`，`projection["/stage1/class_name"]` → `fields.class_name`
+  - `projection["/stage2/guardian_name"]` → `fields.guardian_name`，`projection["/stage2/guardian_relation"]` → `fields.guardian_relation`，`projection["/stage2/guardian_phone"]` → `fields.guardian_phone`，`projection["/stage2/siblings_count"]` → `fields.siblings_count`
+  - `projection["/stage3/allergy_note"]` → `fields.allergy_note`，`projection["/stage3/health_note"]` → `fields.health_note`，`projection["/stage3/pickup_person"]` → `fields.pickup_person`，`projection["/stage3/meal_preference"]` → `fields.meal_preference`
+- 工具调用参数：把当次 `IUI_AGENT_ACTION/1` 的 `operationId` 作为 `request_id`。
+  - 阶段 1：`submit_stage({ stage: 1, request_id: "<operationId>", fields: { child_name, birth_date, gender, class_name } })`，不传 `flow_id`；MCP 在返回里生成 `flow_id`。
+  - 阶段 2：`submit_stage({ flow_id: "<阶段 1 返回的 flow_id>", stage: 2, request_id: "<operationId>", fields: { guardian_name, guardian_relation, guardian_phone, siblings_count } })`。
+  - 阶段 3：`submit_stage({ flow_id: "<同一个 flow_id>", stage: 3, request_id: "<operationId>", fields: { allergy_note, health_note, pickup_person, meal_preference } })`。
+  - 工具名以当前会话实际可见的 MCP 工具清单为准；只读查询用 `stage_status`（或 `request_status`），传同一个 `flow_id` 或 `request_id`。
+- `fields` 只包含当前阶段字段，键名不要带 `/stageN/` 前缀；字段值保持原始 JSON 类型，`siblings_count` 传数字而不是字符串，日期 `birth_date` 传 `YYYY-MM-DD` 字符串。
+- MCP 返回 `next_stage` 后，用它的 `title`、`summary`、`schema`、`defaults`、`submit_label` 和 `read_paths` 创建下一阶段卡片（`data` 用 `defaults`，`view.actions[].read` 用 `read_paths`）；不要提前渲染后续阶段，也不要凭空补字段。
+- MCP 返回 `final_receipt`（含 `flow_id`、`enrollment_id`、`completed_stages`、`completed_fields`）后才创建真实回执并结束流程；结果未知时使用原 `request_id` 或 `flow_id` 查询，不要生成新请求键重复写入。
 ```
 
-Skill 可以描述业务阶段顺序、每个阶段的含义和调用哪个工具，但不能把本应由 MCP 返回的后续字段 schema 写死；否则就退化成固定表单，失去按业务结果动态渲染的能力。
+Skill 可以描述业务阶段顺序、每个阶段的含义和调用哪个工具，但不能把本应由 MCP 返回的后续字段 schema 写死；否则就退化成固定表单，失去按业务结果动态渲染的能力。反过来，当前阶段的字段名、`projection` 路径到 `fields` 键的映射、`submit_stage` 的参数和 `flow_id` 的传递方式必须写具体：只写“分阶段确认”而没有这些，模型只能猜，运行时就会传错字段或漏传 `flow_id`。
 
 ## 业务 MCP 接口约定
 

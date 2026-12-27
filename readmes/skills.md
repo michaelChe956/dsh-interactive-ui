@@ -16,7 +16,7 @@
 
 1. **触发场景**：用户要登记新生时，不直接声称已登记；
 2. **首张卡**：列出客户需要的字段和字段数据路径，使用 [Form](components/Form.md) 或输入组件；可以包含不会提交的附加信息；
-3. **动作边界**：按钮只能声明一个 `agent` 动作，标题和说明必须告诉用户「确认后才会登记」；
+3. **动作边界**：按钮只能声明一个 `agent` 动作，标题和说明必须告诉用户「确认后才会登记」；动作的 `read` 路径要写清，确认后哪个投影路径对应 MCP 的哪个参数也要写清；
 4. **回执**：工具返回真实的 `enrollment_id`、`recipient_id` 和状态后，才生成 [Receipt](components/Receipt.md)；不确定时用 `request_status` 查询，不重发写入。
 
 示意片段：
@@ -25,7 +25,10 @@
 用户要求登记时：
 1. 先渲染登记卡，data 中包含 child_name、birth_date、class_name、guardian_name；
 2. 等待用户点击「确认提交」；
-3. 收到 IUI_AGENT_ACTION/1 后，调用 mcp__kindergarten__student_enroll；
+3. 收到 IUI_AGENT_ACTION/1 后，调用当前会话可见的登记写入工具（如 student_enroll）：
+   request_id 用这次动作的 operationId；
+   projection["/child_name"] → child_name，projection["/birth_date"] → birth_date，
+   projection["/class_name"] → class_name，projection["/guardian_name"] → guardian_name；
 4. 使用返回的 enrollment_id、recipient_id 生成 Receipt；
 5. 不把确认卡上的本地演示值直接当业务成功。
 ```
@@ -88,7 +91,7 @@
 1. frontmatter 写清 name 和 description；正文分为触发场景、卡片结构、数据与权限、动作与确认、工具调用、成功/失败/未知处理。
 2. 每个卡片给出完整、合法的 `ui_present` 参数 JSON 示例；调用工具时直接传对象，不要把对象字符串化或在外层包 Markdown 代码围栏。
 3. 组件 id、root、children、bind、actionId、view.actions[].read 必须和示例、data 初值一致；数据路径要存在，用户确认前不调用写入工具。
-4. 写清每个动作的 actionId 对应哪个业务场景，以及收到 `IUI_AGENT_ACTION/1` 后使用当前会话可见的哪个 MCP 工具；不要硬编码宿主工具前缀。
+4. 写清每个动作的 actionId 对应哪个业务场景，以及收到 `IUI_AGENT_ACTION/1` 后使用当前会话可见的哪个 MCP 工具；写清 `projection` 路径到 MCP 参数的映射，`request_id` 使用动作的 `operationId`，不传展示用的 `label`；不要硬编码宿主工具前缀。
 5. 只有真实 MCP 返回才能生成成功回执；不确定时保留待核对并用原请求键查询，不重发写入，不伪造业务 ID。
 6. 组件属性遵循组件页的协议和权限说明；不要发明未声明的属性、HTML、脚本或直接数据库操作。
 7. 完成后按组件页的 JSON 示例自检，确保能通过 validateIntent，并在回复中列出触发条件、动作边界和未确认事项。

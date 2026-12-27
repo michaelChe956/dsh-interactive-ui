@@ -36,17 +36,26 @@
 
 ## 卡片规则
 - 组件：用 `Text` 的 `text` 展示静态说明；需要强调时用 `segments`；要显示数据里的只读值，用 `bind` 指向路径（例如 `/status`），并用 `tone` 控制语气。
+- 本场景的两个文本块：`intro` 用静态 `text` 展示引导说明（例如「请核对以下登记信息。」，属于固定文案，可以照抄）；`status` 用 `bind: "/status"`、`tone: "muted"` 展示真实状态，`data` 里必须有 `status` 初值。
+- 状态文本的真实来源（只读 MCP）：状态不要写死在 Skill 里。先调用只读业务 MCP（示例为 `get_enrollment_status`，工具名以当前会话实际可见的 MCP 工具清单为准）取回状态，例如返回 `{"status_code":"pending_review","status_text":"资料已保存，等待老师核对。","checked_at":"2026-01-05T09:00:00.000Z"}`，再按下面拼装展示：
+  - `data.status` ← `status_text`（后端返回什么就显示什么，不要自己改写成「已保存」这类文案）
+  - `tone` ← 由 `status_code` 决定：`pending_review` → `muted`，`need_supplement` → `warn`，`rejected` → `err`，`on_hold` → `muted`；不要用固定的 `muted` 冒充状态。
+  - 需要拼接时用 `segments`：先写 `{"text":"登记状态："}`，再接 `{"text":"<status_text>","strong":true}`，其中 `<status_text>` 来自 MCP 返回；`checked_at` 要展示时再加一个 `bind: "/checked_at"` 的文本块。
+- 不要把示例里的「资料已保存，等待老师核对。」当成真实状态写进卡片；只有只读 MCP 返回了这个状态才显示它。查询失败或结果未知时显示「待核对」，不要编造成功或失败状态。
 - 数据与权限：`bind` 路径必须在 `data` 中已有初值；`Text` 只读，不能声明 `writable`。需要用户编辑时改用 `TextInput`、`Choice` 或其他输入组件。
-- 动作与确认：`Text` 不声明动作；需要继续或确认时，另放 `Button` 或 `ActionBar` 并声明对应 `agent` 动作。
+- 动作与确认：`Text` 不声明动作；需要继续或确认时，另放 `Button` 或 `ActionBar` 并声明对应 `agent` 动作，并把要交给 MCP 的业务标识单独放在 `data` 里（例如 `enrollment_id` 来自只读 MCP 返回）。用户确认并收到 `IUI_AGENT_ACTION/1` 后，才按 `read` 路径取值调用业务 MCP（例如 `projection["/enrollment_id"]` → `check_enrollment` 的 `enrollment_id`），`request_id` 使用 `operationId`；不要把展示文案当业务参数。
 
 ## 之后怎么做
 只读展示数据；不要把静态说明当作真实业务结果，成功或失败必须来自工具返回或查询结果。
 
 ## 渲染自检
 - 不要把 HTML 或脚本放进文本（组件只显示纯文本）；不要在文字里写密码、token 或真实个人敏感信息；不要用占位文案冒充动态状态。
+- 检查每个 `bind` 路径都能对上只读 MCP 的返回字段，`data` 初值来自真实返回；缺字段时先补查只读 MCP，不要用示例文案补位。
 - 所有 `bind` 路径都在 `data` 中有初值；组件 `id`、`children`、`actionId` 的引用一致。
 - 只有真实业务工具返回才写成功；结果未知时保留待核对，用原请求键查询，不自动重发。
 ```
+
+实际业务必须写明状态文本来自哪个只读 MCP 的哪个返回字段、状态码到 `tone` 的对应关系，以及需要写入时 `projection` 路径到 MCP 参数的映射；只写“展示只读状态”而没有具体来源，Agent 只能把示例文案当成真实状态。
 
 ## 给 Coding Agent 的 Skill 编写指令
 
@@ -58,13 +67,13 @@
 必须写清以下内容：
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要展示说明、核对摘要或只读状态，例如“资料已保存，等待老师核对”；说明只在对应业务意图下使用这个 Skill。
-3. 卡片规范：用 `Text` 的 `text` 展示静态说明；需要强调时用 `segments`；要显示数据里的只读值，用 `bind` 指向路径（例如 `/status`），并用 `tone` 控制语气。
+3. 卡片规范：用 `Text` 的 `text` 展示静态说明；需要强调时用 `segments`；要显示数据里的只读值，用 `bind` 指向路径（例如 `/status`），并用 `tone` 控制语气。业务 Skill 必须列出本场景的具体绑定路径（例如 `/status`）、每个路径对应哪个只读 MCP 的哪个返回字段（例如 `status_text`）、状态码到 `tone` 的对应关系，并写明拼接展示时用 `segments` 还是 `text`；不能把示例状态文案当成真实状态写死。
 4. 数据与权限：`bind` 路径必须在 `data` 中已有初值；`Text` 只读，不能声明 `writable`。需要用户编辑时改用 `TextInput`、`Choice` 或其他输入组件。
-5. 动作与确认：`Text` 不声明动作；需要继续或确认时，另放 `Button` 或 `ActionBar` 并声明对应 `agent` 动作。
+5. 动作与确认：`Text` 不声明动作；需要继续或确认时，另放 `Button` 或 `ActionBar` 并声明对应 `agent` 动作。需要写入时，把要交给 MCP 的业务标识单独放进 `data`（例如 `enrollment_id`），收到 `IUI_AGENT_ACTION/1` 并确认后，才把 `projection["/enrollment_id"]` 映射到业务 MCP 的具体参数（例如 `check_enrollment` 的 `enrollment_id`），`request_id` 使用 `operationId`；不要把展示文案当业务值，用户确认前不得调用写入工具。
 6. 结果处理：只读展示数据；不要把静态说明当作真实业务结果，成功或失败必须来自工具返回或查询结果。
 7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Text`、字段路径、权限和动作。
-8. 自检：不要把 HTML 或脚本放进文本（组件只显示纯文本）；不要在文字里写密码、token 或真实个人敏感信息；不要用占位文案冒充动态状态。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
-9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
+8. 自检：不要把 HTML 或脚本放进文本（组件只显示纯文本）；不要在文字里写密码、token 或真实个人敏感信息；不要用占位文案冒充动态状态。检查 `data` 初值都来自只读 MCP 的真实返回，不要伪造状态、编号或成功结果。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
+9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；只读查询工具（如 `get_enrollment_status`）与写入工具分开，用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
 ```
 

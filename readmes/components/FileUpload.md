@@ -38,7 +38,7 @@
 
 ## 在业务 Skill 里怎么用
 
-把下面这段复制到业务 `SKILL.md`（替换场景、字段和工具名），让 Agent 用自然语言规则调用 `ui_present` 和 `FileUpload`；字段与 JSON 配置保持和上面的基础示例一致。
+把下面这段复制到业务 `SKILL.md`（替换场景、字段和工具名），让 Agent 用自然语言规则调用 `ui_present` 和 `FileUpload`；字段与 JSON 配置保持和上面的基础示例一致。示例中的两张发票是合成数据，实际业务必须由宿主或只读业务 MCP 返回的真实文件引用替换。
 
 ```skill
 # 业务 Skill 片段：补充报销发票
@@ -47,9 +47,12 @@
 当用户需要补充或选择文件，例如发票、截图或额外材料时，调用 `ui_present` 用 `FileUpload` 创建卡片。不要只用文字追问，也不要先声称业务已经写入。
 
 ## 卡片规则
-- 组件：用 `FileUpload` 绑定 `bind` 路径（例如 `/files`），可设置 `label`、`accept`（每项一个允许的 MIME 字符串数组）、`multiple`、`maxFiles`、`busy`；需要选择入口时声明 `actionId` 指向宿主本地动作。
+- 组件：用 `FileUpload` 绑定 `bind` 路径（本场景固定为 `/files`），`label` 固定为 `"发票"`，`accept` 固定为 `["application/pdf","image/*"]`（数组里每项一个 MIME 字符串，不要写成逗号分隔字符串），`description` 固定为 `"单张不超过 10 MB"`；可选 `multiple`、`maxFiles`、`busy`。需要选择入口时声明 `actionId` 指向宿主本地动作。
 - 数据与权限：`data.files` 放已有文件引用数组，每项至少有 `name`；组件不接受 `writable`。用户选完后由宿主把新引用写回绑定路径，组件本身不上传文件，也不读取文件字节。
+- 数据来源：`/files` 里的每一项是宿主已经存好的文件引用，不是 Agent 编的：先调用只读工具 `get_reimbursement_files`（工具名以当前会话实际可见的 MCP 工具清单为准），再把返回字段映射进 `/files`——`file_id` → `id`、`file_name` → `name`、`mime_type` → `mimeType`、`size_bytes` → `size`。示例里的 `inv-hotel`、`酒店发票.pdf`、`189440` 是合成数据，实际业务一律用真实返回值替换；没有真实附件时 `/files` 留空数组，不要虚构文件名、文件 ID 或大小。
+- 上传由宿主管理：字节传输、存储与解析都在宿主和后端，组件只发意图。宿主把新引用写回 `/files` 之后清单才会更新；不要声称组件自己完成了上传或存储。
 - 动作与确认：需要选择入口时，`view.actions` 只能声明当前宿主支持的 `local` 动作（例如 `id: "pick"`）；如果宿主没有文件选择能力（例如官方 DSH 0.2.2-rc.3 未实现本地 `pickFile`），不要承诺按钮可用；可省略 `actionId` 作为纯展示附件区。不要用 `agent` 写入工具冒充文件上传。
+- 提交附件：`FileUpload` 自己没有提交动作。要把附件提交到报销单时，另放一个 `Button` 或 `ActionBar`，在 `view.actions` 声明 `kind: "agent"` 的动作（例如 `id: "submit"`）并把 `read` 设为 `["/files"]`；用户确认并收到 `IUI_AGENT_ACTION/1` 后，才把 `projection["/files"]` 作为附件列表传给业务 MCP（例如 `submit_reimbursement` 的 `attachments` 参数，`request_id` 使用这次 `operationId`），每项只取 `id`、`name`、`mimeType`、`size`，不要把展示文案当业务值，也不要在用户确认前调用写入工具。
 
 ## 之后怎么做
 只有宿主把文件引用写回后，清单才会更新；随后根据业务需要再走确认/提交，并区分“文件已选”和“业务已保存”。
@@ -59,6 +62,8 @@
 - 所有 `bind` 路径都在 `data` 中有初值；组件 `id`、`children`、`actionId` 的引用一致。
 - 只有真实业务工具返回才写成功；结果未知时保留待核对，用原请求键查询，不自动重发。
 ```
+
+实际业务必须把 `label`、`accept`、`description` 的具体取值写清，并说明 `/files` 的真实来源以及提交时 `projection["/files"]` → 业务 MCP 参数的映射；只写“调用业务 MCP 上传文件”而不写清 `accept` 与投影映射，Agent 无法可靠执行。
 
 ## 给 Coding Agent 的 Skill 编写指令
 
@@ -70,14 +75,17 @@
 必须写清以下内容：
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要补充或选择文件，例如发票、截图或额外材料；说明只在对应业务意图下使用这个 Skill。
-3. 卡片规范：用 `FileUpload` 绑定 `bind` 路径（例如 `/files`），可设置 `label`、`accept`（每项一个允许的 MIME 字符串数组）、`multiple`、`maxFiles`、`busy`；需要选择入口时声明 `actionId` 指向宿主本地动作。
+3. 卡片规范：用 `FileUpload` 绑定 `bind` 路径（本场景固定为 `/files`），`label` 固定为 `"发票"`，`accept` 固定为 `["application/pdf","image/*"]`（每项一个允许的 MIME 字符串数组，不要写成逗号分隔字符串），`description` 固定为 `"单张不超过 10 MB"`；可选 `multiple`、`maxFiles`、`busy`；需要选择入口时声明 `actionId` 指向宿主本地动作。
 4. 数据与权限：`data.files` 放已有文件引用数组，每项至少有 `name`；组件不接受 `writable`。用户选完后由宿主把新引用写回绑定路径，组件本身不上传文件，也不读取文件字节。
-5. 动作与确认：需要选择入口时，`view.actions` 只能声明当前宿主支持的 `local` 动作（例如 `id: "pick"`）；如果宿主没有文件选择能力（例如官方 DSH 0.2.2-rc.3 未实现本地 `pickFile`），不要承诺按钮可用；可省略 `actionId` 作为纯展示附件区。不要用 `agent` 写入工具冒充文件上传。
-6. 结果处理：只有宿主把文件引用写回后，清单才会更新；随后根据业务需要再走确认/提交，并区分“文件已选”和“业务已保存”。
-7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `FileUpload`、字段路径、权限和动作。
-8. 自检：不要把 `accept` 写成逗号分隔字符串；不要写 `writable`；不要依赖 `maxFiles` 自动裁剪已有列表；不要声称 FileUpload 自己完成了上传或存储。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
-9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
-10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
+5. 数据来源：必须写明 `/files` 的真实来源——调用哪个只读业务 MCP 工具（工具名以当前会话实际可见的 MCP 工具清单为准）、它返回哪些文件字段、这些字段分别映射到 `/files` 项的哪个键（例如 `file_id` → `id`、`file_name` → `name`、`mime_type` → `mimeType`、`size_bytes` → `size`）；不许让 Agent 硬编码示例里的文件名与 ID，也不许虚构文件引用。
+6. 上传边界：明确上传由宿主管理——字节传输、存储与解析都在宿主和后端，组件只发意图；只有宿主把引用写回 `/files` 之后清单才更新，不要声称组件自己完成了上传。
+7. 动作与确认：需要选择入口时，`view.actions` 只能声明当前宿主支持的 `local` 动作（例如 `id: "pick"`）；如果宿主没有文件选择能力（例如官方 DSH 0.2.2-rc.3 未实现本地 `pickFile`），不要承诺按钮可用；可省略 `actionId` 作为纯展示附件区。不要用 `agent` 写入工具冒充文件上传。
+8. 提交附件：`FileUpload` 没有提交动作。需要提交时另放 `Button` 或 `ActionBar`，在 `view.actions` 声明 `kind: "agent"` 动作并 `read: ["/files"]`；必须写出 `projection["/files"]` → 业务 MCP 参数的映射（例如 `submit_reimbursement` 的 `attachments`），`request_id` 使用 `IUI_AGENT_ACTION/1` 的 `operationId`，不传展示文案，用户确认前不得调用写入工具。
+9. 结果处理：只有宿主把文件引用写回后，清单才会更新；随后根据业务需要再走确认/提交，并区分“文件已选”和“业务已保存”。
+10. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `FileUpload`、字段路径、权限和动作。
+11. 自检：不要把 `accept` 写成逗号分隔字符串；不要写 `writable`；不要依赖 `maxFiles` 自动裁剪已有列表；不要声称 FileUpload 自己完成了上传或存储。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
+12. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
+13. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
 ```
 
 ## 属性
