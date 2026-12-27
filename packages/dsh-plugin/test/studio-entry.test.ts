@@ -165,6 +165,12 @@ describe('bridgeSink', () => {
         path: '/form/count',
         expected: '应为 number',
       },
+      {
+        schema: { type: 'object', properties: { day: { type: 'string', format: 'date' } } },
+        form: { day: 20261220 },
+        path: '/form/day',
+        expected: '应为 string',
+      },
     ];
     for (const testCase of cases) {
       const args = {
@@ -217,11 +223,38 @@ describe('bridgeSink', () => {
       },
       data: { form: { note: '000123', count: 5 } },
     };
+    const expected = structuredClone(args);
+    const sending = sink.accept({ tool: 'ui_present', args }, CONTEXT);
+    const frame = JSON.parse(await p.host.next()) as RequestFrame;
+    expect(frame.payload).toEqual(expected);
+    expect(frame.payload).toEqual({
+      ...expected,
+      data: { form: { note: '000123', count: 5 } },
+    });
+    p.toPlugin.write(ackLine({ requestId: frame.requestId, surfaceId: 'sf_10', revision: 1 }));
+    expect(await sending).toEqual({ surfaceId: 'sf_10', revision: 1, anchorCallId: 'call_1' });
+    channel.close();
+  });
+
+  it('省略 data 的根 Form 标量 Schema 与原生一致，仍发送帧', async () => {
+    const p = pipes();
+    const channel = new StudioChannel({ read: p.toPlugin, write: p.toHost, generation: GENERATION });
+    const sink = bridgeSink(channel);
+    const args = {
+      title: '省略数据',
+      summary: '测试',
+      view: {
+        modes: ['inline'],
+        root: 'form',
+        components: [{ id: 'form', type: 'Form', schema: { type: 'string' } }],
+        actions: [],
+      },
+    };
     const sending = sink.accept({ tool: 'ui_present', args }, CONTEXT);
     const frame = JSON.parse(await p.host.next()) as RequestFrame;
     expect(frame.payload).toEqual(args);
-    p.toPlugin.write(ackLine({ requestId: frame.requestId, surfaceId: 'sf_10', revision: 1 }));
-    expect(await sending).toEqual({ surfaceId: 'sf_10', revision: 1, anchorCallId: 'call_1' });
+    p.toPlugin.write(ackLine({ requestId: frame.requestId, surfaceId: 'sf_11', revision: 1 }));
+    expect(await sending).toEqual({ surfaceId: 'sf_11', revision: 1, anchorCallId: 'call_1' });
     channel.close();
   });
 
