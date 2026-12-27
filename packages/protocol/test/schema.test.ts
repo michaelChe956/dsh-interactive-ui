@@ -1654,6 +1654,7 @@ describe('Form 建卡初值类型校验', () => {
       properties: {
         note: { type: 'string', enum: ['a'], minLength: 2 },
         count: { type: 'number', minimum: 10 },
+        bank_account: { type: 'string' },
       },
     };
     expect(validateIntent(formIntent(schema, { note: 'b', count: 1 }), CAPS).ok).toBe(true);
@@ -1667,10 +1668,61 @@ describe('Form 建卡初值类型校验', () => {
         ],
         actions: [],
       },
-      data: { form: { note: 'b', count: 1 } },
+      data: { form: { note: 'b', count: 1, bank_account: 123 } },
       actions: [],
     });
     expect(validateSnapshot(snapshot, CAPS).ok).toBe(true);
+  });
+
+  it('声明为数组的节点在现值不是数组时不回落到对象属性检查', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        lines: {
+          type: 'array',
+          items: { type: 'object', properties: { amount: { type: 'number' } } },
+          properties: { reserve: { type: 'number' } },
+        },
+      },
+    };
+    expect(
+      validateIntent(formIntent(schema, { lines: { reserve: 'legacy-object' } }), CAPS).ok,
+    ).toBe(true);
+  });
+
+  it('省略 data 时不因根 Form 的标量 Schema 误拒绝', () => {
+    const intent = {
+      kind: 'present',
+      title: '省略数据',
+      summary: '测试',
+      view: {
+        modes: ['inline'],
+        root: 'form',
+        components: [{ id: 'form', type: 'Form', schema: { type: 'string' } }],
+        actions: [],
+      },
+    };
+    expect(validateIntent(intent, CAPS).ok).toBe(true);
+  });
+
+  it('声明了格式的字段收到错误 JSON 类型时优先返回类型冲突提示', () => {
+    const schema = {
+      type: 'object',
+      properties: { day: { type: 'string', format: 'date' } },
+    };
+    const error = expectCode(
+      validateIntent(formIntent(schema, { day: 20261220 }), CAPS),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toBe('/form/day');
+    expect(error.message).toContain('表单初值类型不符');
+    expect(error.message).toContain('应为 string');
+    const badFormat = expectCode(
+      validateIntent(formIntent(schema, { day: 'not-a-date' }), CAPS),
+      'INVALID_FIELD',
+    );
+    expect(badFormat.path).toBe('/form/day');
+    expect(badFormat.message).not.toContain('表单初值类型不符');
   });
 });
 

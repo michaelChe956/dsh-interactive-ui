@@ -1089,7 +1089,10 @@ function formInitialTypeErrorBelow(schema: unknown, value: unknown, path: string
       );
     }
   }
-  if (Array.isArray(value)) {
+  if (declared === 'array') {
+    if (!Array.isArray(value)) {
+      return null;
+    }
     const { items } = schema;
     if (!isPlainObject(items)) {
       return null;
@@ -1102,17 +1105,22 @@ function formInitialTypeErrorBelow(schema: unknown, value: unknown, path: string
     }
     return null;
   }
-  const { properties } = schema;
-  if (!isPlainObject(properties) || !isPlainObject(value)) {
-    return null;
-  }
-  for (const [key, sub] of Object.entries(properties)) {
-    if (!hasOwn(value, key)) {
-      continue;
+  if (declared === 'object') {
+    if (!isPlainObject(value)) {
+      return null;
     }
-    const error = formInitialTypeErrorBelow(sub, value[key], `${path}/${key}`);
-    if (error) {
-      return error;
+    const { properties } = schema;
+    if (!isPlainObject(properties)) {
+      return null;
+    }
+    for (const [key, sub] of Object.entries(properties)) {
+      if (!hasOwn(value, key)) {
+        continue;
+      }
+      const error = formInitialTypeErrorBelow(sub, value[key], `${path}/${key}`);
+      if (error) {
+        return error;
+      }
     }
   }
   return null;
@@ -2236,6 +2244,7 @@ function validateInlineView(
   path: string,
   formRecords: Map<string, FormFieldRecord[]>,
   origin: ActionOrigin,
+  presentRawData?: { value: unknown },
 ): { ok: true; value: ViewValidation } | { ok: false; error: IUIError } {
   if (!isPlainObject(raw)) {
     return { ok: false, error: fail('INVALID_FIELD', '视图必须是普通对象', { path }) };
@@ -2349,6 +2358,12 @@ function validateInlineView(
       ok: false,
       error: fail('INVALID_FIELD', `同一路径的写权限声明冲突：${conflict}`, { path: conflict }),
     };
+  }
+  if (presentRawData !== undefined) {
+    const formTypeError = validatePresentFormTypes(view, presentRawData.value);
+    if (formTypeError) {
+      return { ok: false, error: formTypeError };
+    }
   }
   // 取值格式是协议的值约束：按绑定路径核对当前数据，错误指向实际叶子。
   const formatError = validateFormFormats(view.components, data);
@@ -3172,13 +3187,11 @@ function validatePresentIntent(
   if (dataError) {
     return { ok: false, error: dataError };
   }
-  const viewResult = validateInlineView(view, data, caps, effective, '/view', precheck.formRecords, 'model');
+  const viewResult = validateInlineView(view, data, caps, effective, '/view', precheck.formRecords, 'model', {
+    value: rawData,
+  });
   if (!viewResult.ok) {
     return { ok: false, error: viewResult.error };
-  }
-  const formTypeError = validatePresentFormTypes(viewResult.value.view, data);
-  if (formTypeError) {
-    return { ok: false, error: formTypeError };
   }
   const intent: PresentIntent = {
     kind: 'present',
