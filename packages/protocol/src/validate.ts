@@ -1073,6 +1073,76 @@ export function validateFormFormats(
   return null;
 }
 
+function formInitialTypeErrorBelow(schema: unknown, value: unknown, path: string): IUIError | null {
+  if (!isPlainObject(schema) || value === null || value === undefined) {
+    return null;
+  }
+  const declared = schemaTypeOf(schema);
+  if (declared === 'string' || declared === 'number' || declared === 'integer' || declared === 'boolean') {
+    const expected = declared === 'integer' ? 'number' : declared;
+    const actual = dataTypeOf(value);
+    if (actual !== expected) {
+      return fail(
+        'INVALID_FIELD',
+        `表单初值类型不符：${path}，应为 ${declared}，实际为 ${actual}。请核对原始数据后重新调用 ui_present。`,
+        { path },
+      );
+    }
+  }
+  if (Array.isArray(value)) {
+    const { items } = schema;
+    if (!isPlainObject(items)) {
+      return null;
+    }
+    for (let index = 0; index < value.length; index += 1) {
+      const error = formInitialTypeErrorBelow(items, value[index], `${path}/${index}`);
+      if (error) {
+        return error;
+      }
+    }
+    return null;
+  }
+  const { properties } = schema;
+  if (!isPlainObject(properties) || !isPlainObject(value)) {
+    return null;
+  }
+  for (const [key, sub] of Object.entries(properties)) {
+    if (!hasOwn(value, key)) {
+      continue;
+    }
+    const error = formInitialTypeErrorBelow(sub, value[key], `${path}/${key}`);
+    if (error) {
+      return error;
+    }
+  }
+  return null;
+}
+
+/**
+ * 建卡前核对 Form 显式声明的标量 JSON 类型与初值是否一致；只拒绝冲突，不转换或改写数据。
+ * 路径沿用数据根下的实际地址，供模型按错误路径核对原始资料后重新调用 ui_present。
+ */
+export function validatePresentFormTypes(view: unknown, data: unknown): IUIError | null {
+  if (!isPlainObject(view) || !Array.isArray(view.components) || !isPlainObject(data)) {
+    return null;
+  }
+  for (const component of view.components) {
+    if (!isPlainObject(component) || component.type !== 'Form') {
+      continue;
+    }
+    const bind = typeof component.bind === 'string' ? component.bind : '';
+    const resolved = bind === '' ? { found: true, value: data } : resolvePointer(data, bind);
+    if (!resolved.found) {
+      continue;
+    }
+    const error = formInitialTypeErrorBelow(component.schema, resolved.value, bind);
+    if (error) {
+      return error;
+    }
+  }
+  return null;
+}
+
 /**
  * 一条 set 的取值按表单 Schema 核对格式：指针落在哪张表单的绑定子树内，就从该表单在指针处的节点
  * 往下递归，整对象与整数组替换因此逐叶核对。
@@ -3105,6 +3175,10 @@ function validatePresentIntent(
   const viewResult = validateInlineView(view, data, caps, effective, '/view', precheck.formRecords, 'model');
   if (!viewResult.ok) {
     return { ok: false, error: viewResult.error };
+  }
+  const formTypeError = validatePresentFormTypes(viewResult.value.view, data);
+  if (formTypeError) {
+    return { ok: false, error: formTypeError };
   }
   const intent: PresentIntent = {
     kind: 'present',

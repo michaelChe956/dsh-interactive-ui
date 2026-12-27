@@ -65,6 +65,7 @@ export {
   validateConfirmation,
   validateIntent,
   validateIntentText,
+  validatePresentFormTypes,
   validateSnapshot,
 } from './validate.js';
 

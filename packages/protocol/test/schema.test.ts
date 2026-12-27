@@ -1565,6 +1565,115 @@ describe('限额边界', () => {
   });
 });
 
+describe('Form 建卡初值类型校验', () => {
+  function formIntent(schema: Record<string, unknown>, form: Record<string, unknown>): Record<string, unknown> {
+    return {
+      kind: 'present',
+      title: '初值类型校验',
+      summary: '校验表单初值类型。',
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          { id: 'form', type: 'Form', bind: '/form', writable: 'both', schema },
+        ],
+        actions: [],
+      },
+      data: { form },
+    };
+  }
+
+  it('string 字段收到 number 时在建卡前拒绝并指向实际路径', () => {
+    const error = expectCode(
+      validateIntent(
+        formIntent(
+          { type: 'object', properties: { bank_account: { type: 'string' } } },
+          { bank_account: 6222000000000000 },
+        ),
+        CAPS,
+      ),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toBe('/form/bank_account');
+    expect(error.message).toContain('表单初值类型不符：/form/bank_account');
+    expect(error.message).toContain('应为 string');
+    expect(error.message).toContain('实际为 number');
+    expect(error.message).not.toContain('6222000000000000');
+  });
+
+  it('number 和 integer 字段收到 string 时在建卡前拒绝', () => {
+    const schema = {
+      type: 'object',
+      properties: { count: { type: 'number' }, total: { type: 'integer' } },
+    };
+    const numberError = expectCode(validateIntent(formIntent(schema, { count: '5' }), CAPS), 'INVALID_FIELD');
+    expect(numberError.path).toBe('/form/count');
+    expect(numberError.message).toContain('应为 number');
+    const integerError = expectCode(validateIntent(formIntent(schema, { total: '5' }), CAPS), 'INVALID_FIELD');
+    expect(integerError.path).toBe('/form/total');
+    expect(integerError.message).toContain('应为 integer');
+  });
+
+  it('对象数组逐项检查并返回实际下标路径', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        lines: {
+          type: 'array',
+          items: { type: 'object', properties: { amount: { type: 'number' } } },
+        },
+      },
+    };
+    const error = expectCode(
+      validateIntent(formIntent(schema, { lines: [{ amount: 1 }, { amount: '2' }] }), CAPS),
+      'INVALID_FIELD',
+    );
+    expect(error.path).toBe('/form/lines/1/amount');
+  });
+
+  it('boolean 不接受字符串或数字，合法的 false、0、null 与纯数字字符串保持可建卡', () => {
+    const schema = {
+      type: 'object',
+      properties: { confirmed: { type: 'boolean' }, count: { type: 'number' }, note: { type: 'string' } },
+    };
+    expect(
+      expectCode(validateIntent(formIntent(schema, { confirmed: 'false' }), CAPS), 'INVALID_FIELD').path,
+    ).toBe('/form/confirmed');
+    expect(
+      expectCode(validateIntent(formIntent(schema, { confirmed: 1 }), CAPS), 'INVALID_FIELD').path,
+    ).toBe('/form/confirmed');
+    expect(validateIntent(formIntent(schema, { confirmed: false, count: 0, note: null }), CAPS).ok).toBe(true);
+    expect(validateIntent(formIntent(schema, { count: null, note: '000123' }), CAPS).ok).toBe(true);
+  });
+
+  it('不新增 required、enum、范围等 Schema 值校验，也不改变快照校验', () => {
+    const schema = {
+      type: 'object',
+      required: ['note'],
+      properties: {
+        note: { type: 'string', enum: ['a'], minLength: 2 },
+        count: { type: 'number', minimum: 10 },
+      },
+    };
+    expect(validateIntent(formIntent(schema, { note: 'b', count: 1 }), CAPS).ok).toBe(true);
+    const snapshot = snapshotWith({
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          { id: 'form', type: 'Form', bind: '/form', writable: 'both', schema },
+        ],
+        actions: [],
+      },
+      data: { form: { note: 'b', count: 1 } },
+      actions: [],
+    });
+    expect(validateSnapshot(snapshot, CAPS).ok).toBe(true);
+  });
+});
+
 describe('变更校验', () => {
   it('清空后的字段按声明类型判定，不能改写成别的类型', () => {
     const raw = snapshotWith({
