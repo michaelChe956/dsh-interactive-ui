@@ -16,6 +16,25 @@
 
 分阶段流程适合字段多、前后阶段有业务依赖、或后续字段必须由后端决定的场景，例如差旅登记、多步审批、资料补录。字段少且一次能填完的表单，继续使用基础的 [Form 表单](components/Form.md) 即可。
 
+## 幼儿园三阶段信息收集示例
+
+仓库提供了一个非核心示例，把幼儿入园信息拆成三个阶段。完整文件见 [examples/kindergarten-staged](https://github.com/michaelChe956/dsh-interactive-ui/tree/main/examples/kindergarten-staged)：
+
+| 阶段 | 当前阶段字段 | 确认后的 MCP 调用 | MCP 返回 |
+| --- | --- | --- | --- |
+| 阶段 1 · 幼儿基本信息 | `child_name`、`birth_date`、`gender`、`class_name` | `submit_stage({ stage: 1, request_id, fields })` | `flow_id` + 阶段 2 的 `next_stage` |
+| 阶段 2 · 监护人信息 | `guardian_name`、`guardian_relation`、`guardian_phone`、`siblings_count`（number） | `submit_stage({ flow_id, stage: 2, request_id, fields })` | 阶段 3 的 `next_stage` |
+| 阶段 3 · 健康与接送信息 | `allergy_note`、`health_note`、`pickup_person`、`meal_preference` | `submit_stage({ flow_id, stage: 3, request_id, fields })` | `final_receipt`（含 `enrollment_id`、3 个阶段、12 个字段） |
+
+示例包含：
+
+- `examples/kindergarten-staged/skills/kindergarten-staged-enrollment/SKILL.md`：业务 Skill；
+- `examples/kindergarten-staged/mcp/server.mjs`：零依赖 Node MCP 合成服务，实现 `submit_stage`、`stage_status` 与幂等状态文件；
+- `examples/kindergarten-staged/mcp/server.test.mjs`：三阶段、幂等、乱序和类型冲突的自动化测试；
+- `examples/kindergarten-staged/README.md`：Harness Studio / 官方 DSH 接入步骤与验收方式。
+
+这个示例与现有的单卡 `examples/kindergarten` 相互独立：原有 `student_enroll` 是一次性登记；三阶段版本需要业务 MCP 提供阶段工具，并在最后把阶段结果合并为真实登记回执。示例只使用合成数据。
+
 ## 推荐流程
 
 1. **展示第 1 阶段**：Agent 用 `ui_present` 创建当前阶段的卡片，只包含第 1 阶段字段和一个提交按钮。
@@ -132,6 +151,136 @@ Skill 可以描述业务阶段顺序、每个阶段的含义和调用哪个工�
 - `request_id` 必须按「可信租户/主体 + 工具名 + request_id」做幂等；同一个 `request_id` 重复调用应返回原结果，不能重复写入。
 - 写操作只有在 MCP 返回成功或明确的 `next_stage` / `final_receipt` 后才算成功；MCP 失败或超时不能继续渲染后续阶段。
 - 业务鉴权、字段合法性、阶段顺序和最终写入由 MCP 负责；插件只负责展示表单、回传用户确认过的字段和创建卡片。
+- 示例中的只读查询工具叫 `stage_status`；业务也可以统一使用 `request_status`，但 Skill 必须引用当前会话实际可见的真实工具名。
+
+## JSON、业务 Skill 与 Prompt 怎么配合（以 Choice radio 为例）
+
+交互卡片里没有独立的 `Radio` 组件：`Choice` 设置 `display: "radio"`（默认值）就是单选按钮。下面用“领取方式”说明一份完整的 JSON、业务 Skill 和 Prompt 各自负责什么。
+
+### 1. JSON 是卡片运行时的 `ui_present` 参数
+
+```json
+{
+  "title": "领取入园资料",
+  "summary": "请选择资料领取方式。",
+  "view": {
+    "modes": ["inline"],
+    "root": "root",
+    "components": [
+      { "id": "root", "type": "Stack", "children": ["method", "submit"] },
+      {
+        "id": "method",
+        "type": "Choice",
+        "display": "radio",
+        "label": "领取方式",
+        "bind": "/method",
+        "writable": "user",
+        "options": [
+          { "value": "pickup", "label": "到园领取" },
+          { "value": "digital", "label": "电子版" }
+        ]
+      },
+      { "id": "submit", "type": "Button", "label": "确认继续", "actionId": "continue", "variant": "primary" }
+    ],
+    "actions": [{ "id": "continue", "kind": "agent", "read": ["/method"] }]
+  },
+  "data": { "method": "pickup" }
+}
+```
+
+- `label` 只用于显示；`value` 是写入 `data` 和业务函数的稳定值。
+- `bind: "/method"` 表示用户选择的值写入 `data.method`；初始 `data.method` 是默认选中项。
+- 用户改选“电子版”后，卡片草稿里的 `/method` 变成 `"digital"`。
+- 只有写在 `actions[].read` 里的路径才会进入确认投影；没写 `/method` 就收不到用户选择。
+
+用户点击按钮并确认后，宿主向同一 Agent 发送 `IUI_AGENT_ACTION/1`，Agent 才会看到类似：
+
+```text
+IUI_AGENT_ACTION/1
+{"actionId":"continue","operationId":"op_example","projection":{"/method":"digital"}}
+```
+
+Agent 再按业务 Skill 调用 MCP，例如（工具名为示意）：
+
+```js
+submit_delivery({
+  request_id: "op_example",
+  delivery_method: "digital"
+});
+```
+
+MCP 服务随后用 `delivery_method: "digital"` 调用后端 API 或写入业务存储。`label` 不会作为业务值传给后端。
+
+### 2. 业务 Skill 是运行时 Agent 读取的规则
+
+组件页里的 `skill` 代码块是**可复制的模板**，不是已经完成的业务 Skill。你要把它复制到自己的 `SKILL.md`，并把里面“替换场景、字段和工具名”的部分补全：
+
+- **固定选项**：把具体 `value` / `label` 写进业务 Skill，或者把完整 `options` 写进 Skill 内的 `ui_present` 示例。只写“value 是稳定业务值”而没有任何具体值，模型只能猜。
+- **动态选项**：如果领取方式、班级或时间段由后端决定，让 Agent 先调用只读 MCP（例如 `list_delivery_methods`），再把返回的 `options` 原样放进 `ui_present`；后端提交时必须再次校验 `value` 合法。
+- **动作映射**：写清楚用户确认后调用哪个 MCP 工具、`projection` 中的哪个路径对应哪个参数。例如：“收到 `IUI_AGENT_ACTION/1` 后调用 `submit_delivery`，`request_id` 使用 `operationId`，`delivery_method` 使用 `projection["/method"]`，不要传 `label`。”
+- 业务 Skill 不直接执行代码，也不直接访问后端；它指导 Agent 何时建卡、如何组装 `ui_present`、如何调用 MCP。
+
+### 3. Prompt 是给 Coding Agent 的编写提示
+
+组件页的 `prompt` 代码块（例如 [Choice 页面](components/Choice.md) 的“给 Coding Agent 的 Skill 编写指令”）是给 Claude Code、Codex 等 coding agent 的提示词，让它生成或修改业务 `SKILL.md`。它不是业务 Agent 的运行提示词，也不会被插件执行。业务运行时的规则来源是业务上挂载的 Skill 和业务 MCP 工具。
+
+## MCP 服务如何调用最终后端 API
+
+MCP 服务是你自己的业务适配层。以“用户选了电子版”为例，完整链路是：
+
+```text
+Choice value "digital"
+  -> 卡片 data.method = "digital"
+  -> IUI_AGENT_ACTION/1 projection["/method"] = "digital"
+  -> Agent 调用 MCP submit_delivery({ request_id:"op_example", delivery_method:"digital" })
+  -> MCP 服务调用后端 API / 写数据库
+  -> MCP 返回真实结果
+  -> Agent 生成 Receipt 回执
+```
+
+MCP handler 通常做以下事情：
+
+1. 按当前工具 `inputSchema` 校验参数类型、必填项和枚举值；
+2. 使用服务端配置的凭据和可信租户上下文，调用后端 API；不要让模型传入或自报租户/权限；
+3. 把 `request_id` 传给后端或写入 `Idempotency-Key`，保证同一请求重放不重复写入；
+4. 解析后端的成功响应、业务错误和超时，返回 `structuredContent` / `content`；
+5. 结果不确定时提供只读查询工具（`request_status` 或 `stage_status`），不要自动换新请求键重试。
+
+示意代码（不是完整实现，凭据只从服务端环境或密钥文件读取）：
+
+```js
+async function handleSubmitDelivery(args) {
+  if (!['pickup', 'digital'].includes(args.delivery_method)) {
+    return toolError('INVALID_FIELD', 'delivery_method must be pickup or digital');
+  }
+  const response = await fetch(`${process.env.BACKEND_URL}/deliveries`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${process.env.BACKEND_TOKEN}`,
+      'Idempotency-Key': args.request_id
+    },
+    body: JSON.stringify({ delivery_method: args.delivery_method })
+  });
+  if (!response.ok) return toolError('BACKEND_ERROR', `backend status ${response.status}`);
+  return toolSuccess(await response.json());
+}
+```
+
+仓库两个本地示例（`examples/kindergarten/mcp` 和 `examples/kindergarten-staged/mcp`）为了离线测试，把最终写入简化成了本地 `state.json`。真实接入时，把对应的持久化位置替换为后端 API 或数据库调用即可；工具名、参数、幂等和错误映射保持稳定。
+
+## Harness Studio 预设白名单
+
+Harness Studio 中让分阶段卡片真正出现，除了配置 Skills、MCP 和预设外，还要把预设 ID 加入服务端 `runtime.dsh.iui.preset_ids` 白名单（本地 5273 开发栈对应 `.podman-dev/config/harness-server.yaml`）。配置后重启 `harness-api`。
+
+常用检查项：
+
+- `tool_profile` 使用 `mcp_and_readonly_skill`（或允许 UI 工具的策略）；
+- 预设的 `required_skills` 同时引用 `dsh-interactive-ui` 与业务 Skill；
+- 预设的 `default_mcp_ids` 引用业务 MCP 连接器，并在 `tool_policy.allowlist` 放行阶段工具；
+- 预设 ID 在 `runtime.dsh.iui.preset_ids` 内。
+
+如果漏掉白名单，模型能看到 Skills 和业务 MCP，但工具清单里没有 `ui_present` / `ui_update` / `ui_close`，通常会退化成 `ask_user_question` 或普通文字提问。官方 DSH 原生 Web 没有这个 Studio 白名单配置，但同样要确认目标 Agent 能看到 UI 插件工具和业务 MCP 工具。
 
 ## Form 初值类型的建卡前严格校验
 
@@ -158,6 +307,8 @@ Skill 可以描述业务阶段顺序、每个阶段的含义和调用哪个工�
 - [ ] MCP 返回 `final_receipt` 前没有生成成功回执；回流显示真实的 `flow_id`、阶段数和完成字段数。
 - [ ] 重复使用同一个 `request_id` 调用不会产生重复业务写入。
 - [ ] 用错误类型构造 Form 初值时，建卡前返回 `INVALID_FIELD` 并包含字段路径；修正类型后能正常建卡。
+- [ ] 业务 Skill 写清楚固定选项的具体 `value` / `label`（或指定只读查询 MCP），并写明 `projection` 路径到 MCP 参数的映射；不要把 `label` 当作业务值。
+- [ ] Harness Studio 预设 ID 已加入 `runtime.dsh.iui.preset_ids`，会话轨迹里实际可见 `ui_present` 工具。
 
 ## 常见问题
 

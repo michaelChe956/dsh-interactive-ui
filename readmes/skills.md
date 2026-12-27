@@ -75,6 +75,8 @@
 
 **验收**：先在组件页的交互预览里确认 JSON 示例能渲染，再把 Skill 放进 `.dsh/skills/<name>/SKILL.md`（原生 DSH）或 Studio Skills，最后检查四件事：读取了哪个 Skill、实际调用了哪个工具、用户确认了什么、真实结果是什么。
 
+**三种片段的关系**：`json` 是 `ui_present` 的协议参数示例；`skill` 是业务 Skill 的模板，复制后必须把具体字段、固定选项的 `value`/`label`（或只读查询 MCP）和工具参数映射写全；`prompt` 是给 Coding Agent 编写 Skill 的提示词，不是业务 Agent 的运行时规则。完整的 `value → 确认投影 → Agent → MCP → 后端 API` 链路见[高级功能](advanced.md)。
+
 ## 7. 给 Coding Agent 的通用提示词
 
 当一次业务需要组合多个组件时，把下面整段交给 Claude Code 或 Codex，并把相关组件页的 JSON 示例一起作为上下文；组件级细节还可以从对应页面的 `prompt` 代码块补充。

@@ -1,6 +1,6 @@
 # Choice 选择
 
-让用户从一组选项里单选或多选。值是业务选项的稳定值，而不是显示标签；适合选择领取方式、班级或通知渠道。
+让用户从一组选项里单选或多选。值是业务选项的稳定值，而不是显示标签；适合选择领取方式、班级或通知渠道。选中的 `value` 如何经过确认投影传给 Agent、MCP 和后端，见[高级功能](../advanced.md)中的“JSON、业务 Skill 与 Prompt 怎么配合”。
 
 ## 基础用法
 
@@ -36,7 +36,7 @@
 
 ## 在业务 Skill 里怎么用
 
-把下面这段复制到业务 `SKILL.md`（替换场景、字段和工具名），让 Agent 用自然语言规则调用 `ui_present` 和 `Choice`；字段与 JSON 配置保持和上面的基础示例一致。
+把下面这段复制到业务 `SKILL.md`（替换场景、字段和工具名），让 Agent 用自然语言规则调用 `ui_present` 和 `Choice`；字段与 JSON 配置保持和上面的基础示例一致。实际业务要把下面示例中的具体 `value`/`label` 同步替换成自己的选项。
 
 ```skill
 # 业务 Skill 片段：入园资料领取方式
@@ -46,8 +46,9 @@
 
 ## 卡片规则
 - 组件：用 `Choice` 设置 `options`（每项 `{value,label}`，`value` 是稳定业务值）、`bind`、`writable`；可选 `multi`、`display`（`radio` 或 `select`）、`inline`。单选的初值是字符串，多选的初值是数组，清空单选写回 `null`。
+- 固定选项示例：本页示例的选项固定为 `{"value":"pickup","label":"到园领取"}` 与 `{"value":"digital","label":"电子版"}`；创建卡片时把这两项原样放进 `ui_present` 的 `options`。选项由后端决定时，先调用只读 MCP 获取 `{value,label}` 列表，不能猜。
 - 数据与权限：`bind` 路径必须在 `data` 中存在；用户只能修改 `writable: "user"` 或 `"both"` 的字段。选项显示用 `label`，交回 Agent 的值必须是稳定的 `value`，不要把显示文案作为业务值。
-- 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"` 及最小 `read` 路径（例如只读 `/method`）。用户确认并收到 `IUI_AGENT_ACTION/1` 后，才按选择值调用业务 MCP；不要把选项写死为工具名，也不要在确认前调用写入工具。
+- 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"` 及最小 `read` 路径（例如只读 `/method`）。用户确认并收到 `IUI_AGENT_ACTION/1` 后，才按选择值调用业务 MCP（例如把 `projection["/method"]` 作为 `delivery_method` 参数传入，`request_id` 使用 `operationId`）；不要把显示 `label` 传给 MCP，也不要在确认前调用写入工具。
 
 ## 之后怎么做
 工具返回后才生成回执；结果未知时用原业务请求键查询，未确认或预检失败时不要继续写入。
@@ -57,6 +58,8 @@
 - 所有 `bind` 路径都在 `data` 中有初值；组件 `id`、`children`、`actionId` 的引用一致。
 - 只有真实业务工具返回才写成功；结果未知时保留待核对，用原请求键查询，不自动重发。
 ```
+
+实际业务必须把 `options` 的具体 `value`/`label` 写清楚，或者明确让 Agent 先调用只读 MCP 获取；只写“使用稳定 value”而没有具体值，Agent 无法可靠生成本场景的选项。
 
 ## 给 Coding Agent 的 Skill 编写指令
 
@@ -68,9 +71,9 @@
 必须写清以下内容：
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要从一组稳定的业务选项里单选或多选，例如领取方式、班级或通知渠道；说明只在对应业务意图下使用这个 Skill。
-3. 卡片规范：用 `Choice` 设置 `options`（每项 `{value,label}`，`value` 是稳定业务值）、`bind`、`writable`；可选 `multi`、`display`（`radio` 或 `select`）、`inline`。单选的初值是字符串，多选的初值是数组，清空单选写回 `null`。
+3. 卡片规范：用 `Choice` 设置 `options`（每项 `{value,label}`，`value` 是稳定业务值）、`bind`、`writable`；可选 `multi`、`display`（`radio` 或 `select`）、`inline`。单选的初值是字符串，多选的初值是数组，清空单选写回 `null`。业务 Skill 必须列出具体 `options` 的 `value`/`label`，或要求先调用只读 MCP 查询，不能让 Agent 猜。
 4. 数据与权限：`bind` 路径必须在 `data` 中存在；用户只能修改 `writable: "user"` 或 `"both"` 的字段。选项显示用 `label`，交回 Agent 的值必须是稳定的 `value`，不要把显示文案作为业务值。
-5. 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"` 及最小 `read` 路径（例如只读 `/method`）。用户确认并收到 `IUI_AGENT_ACTION/1` 后，才按选择值调用业务 MCP；不要把选项写死为工具名，也不要在确认前调用写入工具。
+5. 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"` 及最小 `read` 路径（例如只读 `/method`）。用户确认并收到 `IUI_AGENT_ACTION/1` 后，才按选择值调用业务 MCP（例如把 `projection["/method"]` 作为 `delivery_method` 参数传入）；不要把显示 `label` 传给 MCP，也不要在确认前调用写入工具。
 6. 结果处理：工具返回后才生成回执；结果未知时用原业务请求键查询，未确认或预检失败时不要继续写入。
 7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Choice`、字段路径、权限和动作。
 8. 自检：不要写没有 `options` 的 Choice，不要让 `value` 随显示文案变化；不要省略 `view.actions`，不要把 `read` 写成模型看不到的字段。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。

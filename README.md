@@ -4,7 +4,8 @@
 
 第一次使用？先选下面对应宿主的手册。插件负责显示卡片和接续对话，业务逻辑由你提供的 Skills 与 MCP 实现。示例文件仅在[源码仓库](examples/kindergarten/README.md)中，不随 npm 包安装。
 - [在线使用手册（GitBook）](https://michaelche956.github.io/dsh-interactive-ui/)：组件用法与交互示例、官方 DSH / Harness Studio 接入、幼儿园三功能案例与排错。手册源文件在 [`readmes/`](readmes/README.md)。
-- [高级功能：分阶段动态表单](readmes/advanced.md)：用业务 MCP 驱动分阶段表单，包含 Form 初值类型的建卡前严格校验与验收清单。
+- [高级功能：分阶段动态表单](readmes/advanced.md)：用业务 MCP 驱动分阶段表单，包含 Form 初值类型的建卡前严格校验、JSON/Skill/Prompt 分工、MCP 调后端 API 与验收清单。
+- [幼儿园三阶段信息收集示例](examples/kindergarten-staged/README.md)：分阶段动态表单的端到端业务示例，含业务 Skill 与 Node MCP 合成服务。
 - [贡献指南](CONTRIBUTING.md)：新增或修改组件必须同步编写使用文档、示例和目录登记，与组件实现同一个 PR 交付。
 
 **版本说明**：以下命令使用 npm `0.1.1` 与 DSH `0.2.2-rc.3`。相比 `0.1.0`，本版在原生会话恢复时按消息日志核对投递状态，并允许用户缩短超限内容后重新预检。Studio 的提交按钮使用独立的 Web 渲染包，升级服务端插件时也要核对前端版本。

@@ -2,6 +2,8 @@
 
 本目录是一个**端到端业务案例**，不是 `dsh-interactive-ui` 核心协议、共享核心、React 渲染器或 DSH 插件源码的一部分。核心包不依赖本目录，核心构建与发布也不包含这里的内容。
 
+需要由业务 MCP 返回下一阶段字段的三阶段版本时，见 [examples/kindergarten-staged](../kindergarten-staged/README.md)。
+
 案例演示如何把通用 UI 插件与三份业务 Skills、一个测试 MCP 服务组合到同一个 Agent：
 
 1. **幼儿入园登记**：首张动态卡片覆盖全部 22 类 IUI 组件和全屏核对；用户确认后调用 `student_enroll`。
