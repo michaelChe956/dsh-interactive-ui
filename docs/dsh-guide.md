@@ -1,6 +1,6 @@
 # DSH 原生使用手册：`@cadence-aria/dsh-iu-plugin` + 幼儿园案例
 
-本手册描述在**官方 DSH** `@deepseek-ai/dsh@0.2.2-rc.3` 原生 Web profile 中使用 `@cadence-aria/dsh-iu-plugin`，示例统一使用 [`examples/kindergarten/`](../examples/kindergarten/README.md) 的三功能幼儿园案例。
+本手册描述在**官方 DSH** `@deepseek-ai/dsh@0.2.2-rc.3` 原生 Web profile 中使用 `@cadence-aria/dsh-iu-plugin`，示例统一使用 [`examples/kindergarten/`](../examples/kindergarten/README.md) 的幼儿园单预设案例：**三阶段入园登记 → 入园登记信息查看（只读）→ 家长通知**。这条流程与 Harness Studio 手册一致，只是换宿主。
 
 > 只使用官方 DSH 的插件、Skills、MCP 和 Profile 机制；不要 fork、修改 DSH 源码、子包或编译产物。需要修改 DSH 本身时，向 DSH 上游提交 issue/PR。DSH 版本可以保持当前版本或跟随官方升级，但插件需重新验证兼容性。
 
@@ -65,7 +65,7 @@ dsh --profile kindergarten-demo --dump-config | grep -A1 "^- id: interactive-ui"
 
 ```text
 examples/kindergarten/skills/
-├── kindergarten-enrollment/SKILL.md
+├── kindergarten-staged-enrollment/SKILL.md
 ├── kindergarten-enrollment-view/SKILL.md
 └── kindergarten-parent-notice/SKILL.md
 ```
@@ -73,10 +73,12 @@ examples/kindergarten/skills/
 在**目标项目工作目录**放置：
 
 ```text
-<项目根>/.dsh/skills/kindergarten-enrollment/SKILL.md
+<项目根>/.dsh/skills/kindergarten-staged-enrollment/SKILL.md
 <项目根>/.dsh/skills/kindergarten-enrollment-view/SKILL.md
 <项目根>/.dsh/skills/kindergarten-parent-notice/SKILL.md
 ```
+
+`examples/kindergarten/skills/kindergarten-enrollment/SKILL.md` 是历史单步登记 Skill，当前流程不使用，不要放进项目目录。
 
 项目根需要能被 DSH 识别（建议在项目目录执行 `git init`）。通用 UI Skill 不需要再放到项目目录，它由插件 runtime 注册；不要在项目目录放一个同名 `dsh-interactive-ui` Skill 覆盖它。
 
@@ -135,7 +137,7 @@ examples/kindergarten/skills/
 - 测试环境中 preset scope 使用 `${credential:...}` + `expandTemplates: true` 会报 `MCP credential templates require a credentials provider`；因此这里使用 `expandTemplates: false`，并让运行时从 0600 token 文件读取 Authorization。
 - DSH 和 MCP 分属不同容器时，`127.0.0.1` 指向 DSH 自己。改用共享网络上的服务地址（实测为 `http://kindergarten-mcp:8080/mcp`），让 DSH 以只读方式访问相同凭据，`KGMCP_TOKEN_FILE` 指向容器内的实际路径。
 - 如果目标部署提供 preset scope 可见的 credentials provider，可以改用 `${credential:...}` + `expandTemplates: true`，但仍不要把值写进配置。
-- 在目标会话确认发现了 `student_enroll`、`request_status`、`parent_notice_send`。Studio 的连接器白名单不是原生预设配置项。
+- 在目标会话确认发现了 `submit_stage`、`request_status`、`parent_notice_send`。Studio 的连接器白名单不是原生预设配置项。
 
 ## 5. 启动并验证原生会话
 
@@ -150,38 +152,49 @@ test -s "$KGMCP_TOKEN_FILE" && dsh --profile kindergarten-demo --host 127.0.0.1 
 
 - `ui_present`、`ui_update`、`ui_close`
 - `skill`
-- `mcp__kindergarten__student_enroll`
+- `mcp__kindergarten__submit_stage`
 - `mcp__kindergarten__request_status`
 - `mcp__kindergarten__parent_notice_send`
 
 只在本机使用终端打印的登录地址，不要把含令牌的地址复制到聊天、截图或报告。
 
-## 6. 幼儿园三功能验收
+## 6. 幼儿园案例验收
 
-只使用合成数据，例如「测试小沐、2022-08-20、小班、测试家长」。在同一个原生会话按顺序发送：
+只使用合成数据，例如「测试小沐、2022-08-20、小班、测试家长」。在同一个原生会话按顺序发送。
+
+### 6.1 三阶段登记
 
 ```text
 你好，我想登记一名新生入园小朋友的信息
 ```
 
-在卡片中填写登记字段，点击提交，检查确认面板中的字段，勾选适用警告并确认执行。等 MCP 返回实际登记和收件人编号后，在同一会话发送：
+1. 只出现阶段 1 卡，卡上只有阶段 1 的四个字段；确认前轨迹里**没有** `submit_stage`。
+2. 填写阶段 1 字段、点击提交，在确认面板核对字段并勾选适用警告后确认执行 → 出现阶段 2 卡，字段来自返回的 `next_stage.fields[]`。
+3. 确认阶段 2 → 出现阶段 3 卡。
+4. 确认阶段 3 → 出现回执卡，含真实 `enrollment_id` / `recipient_id`。
+
+三次 `submit_stage` 的 `request_id` 分别等于对应动作消息的 `operationId`；全程没有 `student_enroll` 调用。
+
+### 6.2 只读查看
 
 ```text
 请查看刚才的入园登记信息
 ```
 
-查看卡只读，无需点击确认。核对轨迹是否使用原登记 `request_id` 调用了 `mcp__kindergarten__request_status`；然后发送：
+查看卡只读，无需点击确认。核对轨迹是否用**阶段 3 的 `request_id`** 调用了 `mcp__kindergarten__request_status`；登记与通知记录数不变。
+
+### 6.3 家长通知
 
 ```text
 给刚登记孩子的家长发一条入园提醒，先生成通知确认卡片，不要直接发送。
 ```
 
-检查通知确认卡并确认后，执行轨迹应调用 `mcp__kindergarten__parent_notice_send`，并出现通知回执。
+检查通知确认卡并确认后，执行轨迹应调用 `mcp__kindergarten__parent_notice_send`，并出现通知回执；通知使用独立于登记和三个阶段的请求键。
 
 预期：
 
-- 全组件登记卡包含 41 个组件、全部 22 类组件，支持 inline + fullscreen；
-- 登记卡和回执卡保留在同一会话；
+- 三张阶段卡 + 回执卡的组件类型并集等于协议 22 类，每张阶段卡支持 inline + fullscreen；
+- 阶段 2、阶段 3 卡只在上一阶段返回 `next_stage` 后创建，旧卡保留未关闭；
 - `request_status` 是只读查询，不重新登记；
 - 通知确认前不调用发送工具；
 - 登记输入来自合成数据；业务编号与写入结果必须来自真实 MCP 回执。UI 操作成功只说明续接消息已投递。
@@ -196,17 +209,19 @@ DSH 原生模式不使用 Harness Studio 的 REST API，而是由插件包内的
 - 用户点击 `agent` 类动作时，DSH Host 弹出确认面板显示动作摘要和获准字段投影；确认后把 `IUI_AGENT_ACTION/1` 文本作为同一会话的后续回合交给同一 Agent；
 - Agent 在后续回合读取适用业务 Skill，调用当前 preset 中的 MCP 工具（模型看到 `mcp__<serverName>__<原始工具名>`），再用 `ui_present` 展示回执；卡片确认本身不是 MCP 授权，授权在 MCP 服务端/连接器执行。
 
-用户可见效果：登记请求先生成「全组件登记卡」（inline + fullscreen），确认前不调用登记写工具；查看请求只生成只读详情卡；通知请求先生成确认卡，确认后才写入本地测试 inbox 并出现回执卡。
+用户可见效果：登记请求先生成「阶段 1/3 · 幼儿基本信息」卡（inline + fullscreen），确认前不调用登记写工具，也不提前展示后续阶段；查看请求只生成只读详情卡；通知请求先生成确认卡，确认后才写入本地测试 inbox 并出现回执卡。
 
-## 8. 实测结果（2026-12-25）
+## 8. 实测结果（2026-12-25，历史）
 
-官方 `@deepseek-ai/dsh@0.2.2-rc.3` 的隔离 Web profile 已通过 npm 安装 `@cadence-aria/dsh-iu-plugin@0.1.1`。默认 DeepSeek 路由缺少凭据时，安装成功也不能调用模型。按 §4.1 配好实际网关与凭据后再创建会话。本次使用真实 DeepSeek Flash 和幼儿园 MCP。
+官方 `@deepseek-ai/dsh@0.2.2-rc.3` 的隔离 Web profile 曾通过 npm 安装 `@cadence-aria/dsh-iu-plugin@0.1.1`。默认 DeepSeek 路由缺少凭据时，安装成功也不能调用模型。按 §4.1 配好实际网关与凭据后再创建会话。当时使用真实 DeepSeek Flash 和幼儿园 MCP。
+
+以下结论属于**旧单步登记**案例，是历史记录：
 
 - 同一会话读取通用 UI Skill 和三份业务 Skill，5 个回合完成。用户确认后才调用写工具；`student_enroll`、`request_status` 和 `parent_notice_send` 各调用一次。
 - 登记卡包含 41 个组件、22 类组件。全屏按 Esc 返回仍可编辑；超限后缩短内容能重新预检。查看不增加记录，通知只写入本地收件箱。
 - 模型在通知后额外尝试改写用户字段 `/body`，插件按权限拒绝；随后正常建回执卡，未重复发通知。刷新页面和重启 DSH 后，5 张卡片仍在。
 
-完整环境、卡片结构、工具轨迹与 Studio 对照见 [`kindergarten-case-test-report.md`](kindergarten-case-test-report.md)。
+当前三阶段流程（`submit_stage` 三次调用、阶段卡逐张创建、阶段 3 的 `final_receipt`）在原生 DSH 上的真实实测结果另行记录，本节不改写为新结论。完整环境、卡片结构、工具轨迹与 Studio 对照见 [`kindergarten-case-test-report.md`](kindergarten-case-test-report.md)。
 
 ## 9. 注意事项与排障
 

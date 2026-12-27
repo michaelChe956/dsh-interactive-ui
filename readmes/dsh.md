@@ -163,7 +163,7 @@ dsh --profile kindergarten-demo --host 127.0.0.1 --port 5273 --no-open
 一项业务一个目录，目录名不参与识别，以 frontmatter 的 `name` 为准：
 
 ```text
-<项目根>/.dsh/skills/kindergarten-enrollment/SKILL.md
+<项目根>/.dsh/skills/kindergarten-staged-enrollment/SKILL.md
 <项目根>/.dsh/skills/kindergarten-enrollment-view/SKILL.md
 <项目根>/.dsh/skills/kindergarten-parent-notice/SKILL.md
 ```
@@ -288,7 +288,7 @@ ui_present
 ui_update
 ui_close
 skill
-mcp__kindergarten__student_enroll
+mcp__kindergarten__submit_stage
 mcp__kindergarten__request_status
 mcp__kindergarten__parent_notice_send
 ```
@@ -301,17 +301,20 @@ mcp__kindergarten__parent_notice_send
 
 | 顺序 | 你的操作 | 实际发生的事 | 你看到的结果 |
 |---|---|---|---|
-| 1 | 你好，我想登记一名新生入园小朋友的信息 | 模型读通用 UI Skill 与登记业务 Skill，调用 `ui_present` | 一张全组件登记卡，可内联显示也可全屏核对；此时还没有任何写入 |
-| 2 | 在登记卡里填好四个字段，点提交并确认 | 宿主弹出确认面板显示动作摘要与获准字段；确认后以 `IUI_AGENT_ACTION/1` 续接同一 Agent，Agent 调用 `mcp__kindergarten__student_enroll` | 登记回执卡，回执里的编号来自 MCP 的真实返回 |
-| 3 | 请查看刚才的入园登记信息 | Agent 读查看业务 Skill，用**原登记的** `request_id` 调用 `mcp__kindergarten__request_status` | 一张只读详情卡，不新增任何记录 |
-| 4 | 给刚登记孩子的家长发一条入园提醒，先生成通知确认卡片，不要直接发送。 | Agent 只建卡，不调用发送工具 | 通知确认卡，正文与收件人来自登记结果 |
-| 5 | 在通知确认卡上点确认 | 续接后 Agent 调用 `mcp__kindergarten__parent_notice_send` | 通知回执卡 |
+| 1 | 你好，我想登记一名新生入园小朋友的信息 | 模型读通用 UI Skill 与三阶段登记业务 Skill，调用 `ui_present` | 一张阶段 1 卡，可内联显示也可全屏核对；此时还没有任何写入，也没有后续阶段的卡 |
+| 2 | 在阶段 1 卡里填好四个字段，点提交并确认 | 宿主弹出确认面板显示动作摘要与获准字段；确认后以 `IUI_AGENT_ACTION/1` 续接同一 Agent，Agent 调用 `mcp__kindergarten__submit_stage` | 阶段 2 卡，字段来自 MCP 返回的下一阶段 |
+| 3 | 依次确认阶段 2、阶段 3 | 每次确认各调用一次 `submit_stage`，阶段 2、3 带上同一个 `flow_id` | 阶段 3 卡，随后是回执卡，编号来自 MCP 的真实返回 |
+| 4 | 请查看刚才的入园登记信息 | Agent 读查看业务 Skill，用**阶段 3 的** `request_id` 调用 `mcp__kindergarten__request_status` | 一张只读详情卡，不新增任何记录 |
+| 5 | 给刚登记孩子的家长发一条入园提醒，先生成通知确认卡片，不要直接发送。 | Agent 只建卡，不调用发送工具 | 通知确认卡，正文与收件人来自登记结果 |
+| 6 | 在通知确认卡上点确认 | 续接后 Agent 调用 `mcp__kindergarten__parent_notice_send`，用独立请求键 | 通知回执卡 |
 
 几个容易误判的点：
 
 - 卡片确认只表示“继续这一回合”，不是对业务操作的授权。授权发生在 MCP 服务端。
 - UI 操作成功只说明续接消息已投递；业务是否真的写入，要看 MCP 返回值和服务端持久状态。
-- 查看是只读查询，用原登记的 `request_id`，不会重新登记；不要拿登记编号或通知请求键代替。
+- 登记分三次提交，每次只提交本阶段字段；跳过阶段或重复提交同一阶段都会被服务端拒绝。
+- 每张阶段卡的请求键固定为该卡第一次提交动作的 `operationId`；结果未知时只按原键查询，不重发、不换键。
+- 查看是只读查询，用阶段 3 的 `request_id`，不会重新登记；不要拿阶段 1、阶段 2 的键、登记编号或通知请求键代替。
 - 通知确认之前不会调用发送工具；确认之后也不会重复调用。
 
 会话日志在 `<DSH_HOME>/sessions/<cwd>/<sessionId>/session.v4.jsonl.zstd`（zstd 分帧）。落盘晚于续接调用返回，核对日志要等本轮空闲之后再读。卡片本身持久化在 `<DSH_HOME>/profiles/<profile>/interactive-ui/store.sqlite`，刷新页面或重启 DSH 后同一会话的卡片仍在。

@@ -29,7 +29,7 @@ docker build --build-arg IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.3 \
   -f server/Dockerfile.all-in-one -t harness-studio:iui .
 ```
 
-然后把模型、通用 UI Skill、租户和预设配置好（含 `runtime.dsh.iui.preset_ids` 白名单，见 [Harness Studio](studio.md)）。Studio 的服务端镜像负责安装插件；工作台前端的渲染包由 Studio 镜像的 `web/vendor/iui` 提供，二者需要同时更新。
+然后把模型、通用 UI Skill、租户和预设配置好（含 `runtime.dsh.iui.preset_ids` 白名单，见 [Harness Studio](studio.md)）。白名单是**追加**语义：新增业务预设时保留原有的通用助手预设。Studio 的服务端镜像负责安装插件；工作台前端的渲染包由 Studio 镜像的 `web/vendor/iui` 提供，二者需要同时更新。
 
 ## 2. 让 Agent 生成卡片
 

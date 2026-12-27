@@ -3,16 +3,16 @@
 本仓库提供通用交互卡片插件（`ui_present` / `ui_update` / `ui_close`）与随包发行的通用 UI Skill `dsh-interactive-ui`。本指南说明怎样把**通用 UI Skill、业务 Skills、业务 MCP 工具**装到**同一个 Agent**，以及怎样证明模型在本轮确实读取、调用了它们。
 
 第一次使用？先选下面对应宿主的手册。插件负责显示卡片和接续对话，业务逻辑由你提供的 Skills 与 MCP 实现。示例文件仅在[源码仓库](examples/kindergarten/README.md)中，不随 npm 包安装。
-- [在线使用手册（GitBook）](https://michaelche956.github.io/dsh-interactive-ui/)：组件用法与交互示例、官方 DSH / Harness Studio 接入、幼儿园三功能案例与排错。手册源文件在 [`readmes/`](readmes/README.md)。
+- [在线使用手册（GitBook）](https://michaelche956.github.io/dsh-interactive-ui/)：组件用法与交互示例、官方 DSH / Harness Studio 接入、幼儿园单预设案例与排错。手册源文件在 [`readmes/`](readmes/README.md)。
 - [高级功能：分阶段动态表单](readmes/advanced.md)：用业务 MCP 驱动分阶段表单，包含 Form 初值类型的建卡前严格校验、JSON/Skill/Prompt 分工、MCP 调后端 API 与验收清单。
-- [幼儿园三阶段信息收集示例](examples/kindergarten-staged/README.md)：分阶段动态表单的端到端业务示例，含业务 Skill 与 Node MCP 合成服务。
+- [幼儿园单预设三阶段案例](examples/kindergarten/README.md)：可部署的业务案例，一个预设 `kindergarten_collector` 走完**三阶段登记 → 只读查看 → 家长通知**；另有 [Node 教学示例](examples/kindergarten-staged/README.md) 演示同一机制，两者字段契约不同、不要混用。
 - [贡献指南](CONTRIBUTING.md)：新增或修改组件必须同步编写使用文档、示例和目录登记，与组件实现同一个 PR 交付。
 
 **版本说明**：以下命令使用 npm `0.1.3` 与 DSH `0.2.2-rc.3`。自 `0.1.2` 起，Studio 与原生两条建卡入口支持 Form 初值类型建卡前校验：初值类型与 `schema.properties` 的显式 `type` 不符时返回 `INVALID_FIELD` 与实际字段路径，不做自动类型转换；随包通用 UI Skill 同步补充该约束。`0.1.1` 的会话恢复投递核对与超限后重新预检修复保持不变。Studio 的提交按钮使用独立的 Web 渲染包，升级服务端插件时也要核对前端版本。
 
-- [Harness Studio 标准使用手册](docs/harness-studio-guide.md)：通过 npm 安装 `@cadence-aria/dsh-iu-plugin`，装配幼儿园三功能案例，包含前端交互、后端 API、MCP 对接与 Skills 编排说明。
-- [官方 DSH 原生使用手册](docs/dsh-guide.md)：在 DSH `0.2.2-rc.3` Web profile 中安装 npm 插件并运行幼儿园案例。
-- [幼儿园案例双宿主测试报告](docs/kindergarten-case-test-report.md)：2026-12-25 使用 npm 发布包在 Harness Studio 与官方 DSH 原生 Web 的实测结果与证据摘要。
+- [Harness Studio 标准使用手册](docs/harness-studio-guide.md)：通过 npm 安装 `@cadence-aria/dsh-iu-plugin`，装配幼儿园单预设案例，包含前端交互、后端 API、MCP 对接与 Skills 编排说明。
+- [官方 DSH 原生使用手册](docs/dsh-guide.md)：在 DSH `0.2.2-rc.3` Web profile 中安装 npm 插件并运行同一幼儿园案例。
+- [幼儿园案例双宿主测试报告](docs/kindergarten-case-test-report.md)：2026-12-25 使用 npm 发布包在 Harness Studio 与官方 DSH 原生 Web 的实测结果与证据摘要（**旧单步登记**结论，属历史记录）。
 
 | 标记 | 含义 |
 |---|---|
@@ -38,7 +38,7 @@
 
 主链固定为 `DispatchIntent → 同一 Agent → 业务 Skill → MCP`。UIProvider 直达只保留既有固定绑定，不作主链兜底（见 §5）。
 
-非核心端到端案例见 [`examples/kindergarten/`](examples/kindergarten/README.md)：它包含幼儿园登记、登记信息查看、家长通知三份业务 Skills 和一个本地合成测试 MCP，用于演示上述装配方式，不属于核心包。
+非核心端到端案例见 [`examples/kindergarten/`](examples/kindergarten/README.md)：它是一个单预设幼儿园案例，包含三阶段登记、登记信息查看、家长通知三份业务 Skills 和一个本地合成测试 MCP，用于演示上述装配方式，不属于核心包。
 
 ## 2. DSH 原生（`0.2.2-rc.3`）
 
@@ -396,7 +396,7 @@ IUI_AGENT_ACTION/1
 **Agent 在续接回合要做的事。**
 
 1. 按 `actionId` 对应的业务 Skill 继续。`actionId` 不是工具名；从当轮实际可用的工具清单里选名称，不凭猜测拼前缀，也不从卡片动作直达连接器。工具缺失或有歧义时停止写入并说明原因。
-2. 为一次业务写入选择稳定的 `request_id`。可以约定直接使用 `operationId`，也可以由业务 Skill 分配。幼儿园案例对登记、通知分别生成独立的请求键；查看用原登记键。下游按可信主体、授权域和请求键执行幂等：同键同动作同参数返回原结果，换动作或参数则拒绝。`request_id`、`actionId` 和模型自报的主体都不是授权凭证。
+2. 为一次业务写入选择稳定的 `request_id`。可以约定直接使用 `operationId`，也可以由业务 Skill 分配。幼儿园案例的三阶段登记里，每张阶段卡的请求键固定为**该卡第一次提交动作的 `operationId`**（待核期间不换键）；查看用**阶段 3** 的请求键；通知另用独立请求键。下游按可信主体、授权域和请求键执行幂等：同键同动作同参数返回原结果，换动作或参数则拒绝。`request_id`、`actionId` 和模型自报的主体都不是授权凭证。
 3. **IUI 确认只同意一次 Agent 回合，不是业务授权。** 宿主不代模型注入幂等键，也不保证模型选对工具或只发一次。
 4. 结果成功：按真实返回值用 `ui_present` 新建回执卡（幼儿园案例），或用 `ui_update` 写入原卡预留的 AI 可写字段；明确未生效：说明原因并保留输入；**结果未知：告知待核对，只用同一 `request_id` 调下游只读查询工具，禁止自动重发**。`ui_close` 只关展示卡，不表示业务撤销或成功。
 
@@ -432,6 +432,6 @@ IUI_AGENT_ACTION/1
 ## 7. 可复查的资料
 
 - [双宿主测试报告](docs/kindergarten-case-test-report.md)：发行包身份、环境、操作、真实工具调用与测试边界。
-- [幼儿园案例](examples/kindergarten/README.md)：三份业务 Skill、Go MCP 服务和本地合成数据验证步骤。
+- [幼儿园案例](examples/kindergarten/README.md)：三份业务 Skill、Go MCP 服务、三阶段契约和本地合成数据验证步骤。
 - 随包 Skill：[`packages/dsh-plugin/skills/dsh-interactive-ui/SKILL.md`](packages/dsh-plugin/skills/dsh-interactive-ui/SKILL.md)。
 - Studio 配置与字段：`harness-studio/server/internal/config/config.go`、`internal/catalog/types.go`、`internal/orchestrator/planner.go`、`internal/runtime/skill_materialize.go`、`internal/runtime/mcp_prepare.go`、`internal/api/server.go`（位于同级仓库 `harness-studio`）。

@@ -12,8 +12,8 @@ Harness Studio 是受管工作台：插件、技能、业务 MCP、租户预设�
 | 服务端镜像 | 安装 `@cadence-aria/dsh-iu-plugin@0.1.3`，提供 DSH 运行时桥接 |
 | Web 前端 | 使用 `@iui/react` 渲染交互卡片、确认面板和全屏核对 |
 | Skills 目录 | 通用 UI Skill 和三份幼儿园业务 Skill |
-| MCP 连接器 | 通过受管凭据访问 `student_enroll`、`request_status`、`parent_notice_send` |
-| 预设 | 把模型、允许的 Skills、MCP 连接器和租户权限组合起来 |
+| MCP 连接器 | 通过受管凭据访问 `submit_stage`、`request_status`、`parent_notice_send` |
+| 预设 | 把模型、允许的 Skills、MCP 连接器和租户权限组合起来；本案例只用一个业务预设 `kindergarten_collector` |
 
 ## 2. 部署与配置
 
@@ -29,19 +29,19 @@ docker build --build-arg IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.3 \
 配置顺序建议如下：
 
 1. 启用默认模型提供方，确认模型列表可读；
-2. 导入通用 UI Skill（随 npm 包）和三份业务 Skill（来自 [幼儿园案例](kindergarten.md)），并启用版本；
-3. 登记幼儿园 MCP 连接器，填入服务地址和凭据，运行检查确认三个工具；
-4. 创建或发布预设，引用上面的 Skill 和 MCP 连接器；
-5. 用实际返回的预设 ID 配置租户放行，重启运行时；
-6. 在工作台新建会话，选择「幼儿园信息收集员」预设开始测试。
+2. 导入通用 UI Skill（随 npm 包，导入前按文件摘要核对）和三份业务 Skill（来自 [幼儿园案例](kindergarten.md)），每份使用新的不可变版本并启用；
+3. 复用已有的幼儿园 MCP 连接器，把工具白名单改成 `submit_stage`、`request_status`、`parent_notice_send`，运行检查确认这三个工具；
+4. 复用租户预设、发布并启用新版本，引用上面的 Skill 和 MCP 连接器；
+5. 用实际返回的预设 ID 配置租户放行，**并保留原有的通用助手预设**，重启运行时；
+6. 在工作台新建会话，选择幼儿园预设开始测试。
 
 ## 3. 在工作台里操作
 
 1. 登录工作台，选择包含通用 UI Skill 和业务 Skill 的预设；
 2. 用自然语言描述登记、查看或通知；
-3. 卡片出现在会话中，输入字段可编辑，证据和校验问题会同步显示；
+3. 登记时一次只出现当前阶段的卡片，输入字段可编辑，证据和校验问题会同步显示；
 4. 点击按钮后，确认面板会展示将发送的字段；勾选适用警告并确认；
-5. 等待 Agent 返回真实 MCP 回执卡。查看功能只读，不会增加登记记录。
+5. 等待 Agent 返回真实 MCP 回执卡。登记分三次提交才完成；查看功能只读，不会增加登记记录。
 
 工作台的 **全屏核对** 与内联卡片共用同一份草稿；关闭全屏不会丢失未提交的修改。提交按钮在超限、校验阻断或权限不足时会禁用，修正数据后可以重新预检。
 

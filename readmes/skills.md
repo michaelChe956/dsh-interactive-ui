@@ -19,27 +19,30 @@
 3. **动作边界**：按钮只能声明一个 `agent` 动作，标题和说明必须告诉用户「确认后才会登记」；动作的 `read` 路径要写清，确认后哪个投影路径对应 MCP 的哪个参数也要写清；
 4. **回执**：工具返回真实的 `enrollment_id`、`recipient_id` 和状态后，才生成 [Receipt](components/Receipt.md)；不确定时用 `request_status` 查询，不重发写入。
 
-示意片段：
+示意片段（以三阶段登记为例）：
 
 ```text
 用户要求登记时：
-1. 先渲染登记卡，data 中包含 child_name、birth_date、class_name、guardian_name；
-2. 等待用户点击「确认提交」；
-3. 收到 IUI_AGENT_ACTION/1 后，调用当前会话可见的登记写入工具（如 student_enroll）：
+1. 先渲染当前阶段的登记卡，data 中包含本阶段的字段（如 child_name、birth_date、gender、class_name）；
+2. 等待用户点击「确认提交阶段 1」；
+3. 收到 IUI_AGENT_ACTION/1 后，调用当前会话可见的登记写入工具（如 submit_stage）：
    request_id 用这次动作的 operationId；
-   projection["/child_name"] → child_name，projection["/birth_date"] → birth_date，
-   projection["/class_name"] → class_name，projection["/guardian_name"] → guardian_name；
-4. 使用返回的 enrollment_id、recipient_id 生成 Receipt；
-5. 不把确认卡上的本地演示值直接当业务成功。
+   projection["/stage1/child_name"] → fields.child_name，projection["/stage1/birth_date"] → fields.birth_date，
+   projection["/stage1/gender"] → fields.gender，projection["/stage1/class_name"] → fields.class_name；
+4. 按返回的下一阶段字段继续下一张卡，直到拿到最终回执；
+5. 使用返回的 enrollment_id、recipient_id 生成 Receipt；
+6. 不把确认卡上的本地演示值直接当业务成功。
 ```
 
 ## 3. 幼儿园的三份业务 Skill
 
 | Skill | 触发 | 行为 |
 | --- | --- | --- |
-| `kindergarten-enrollment` | 「登记新生」| 生成包含四个核心字段的全组件登记卡，确认后调用 `student_enroll` |
-| `kindergarten-enrollment-view` | 「查看登记」| 使用原登记请求键调用只读 `request_status`，生成只读查看卡 |
-| `kindergarten-parent-notice` | 「通知家长」| 生成通知确认卡，用户确认后调用 `parent_notice_send` |
+| `kindergarten-staged-enrollment` | 「登记新生」| 一次只展示当前阶段的卡，确认后调用 `submit_stage` 提交该阶段，按返回的下一阶段继续 |
+| `kindergarten-enrollment-view` | 「查看登记」| 使用阶段 3 的请求键调用只读 `request_status`，生成只读查看卡 |
+| `kindergarten-parent-notice` | 「通知家长」| 生成通知确认卡，用户确认后用独立请求键调用 `parent_notice_send` |
+
+三阶段登记 Skill 还要写清这些约束：每张阶段卡的 `request_id` 固定为该卡第一次提交动作的 `operationId`；结果未知时只用原键查 `request_status`，不重发、不换键；下一阶段的字段取自返回的 `next_stage`，不写死在 Skill 里。
 
 业务 Skill 中的动作名、字段路径和 MCP 工具名要一致，但工具名前缀由当前宿主决定。不要在 Skill 里硬编码某个环境的完整工具别名；告诉 Agent 使用当前轮次工具清单中的实际名称。
 
@@ -48,7 +51,7 @@
 在原生 DSH 中，每个业务 Skill 放在项目根：
 
 ```text
-<项目根>/.dsh/skills/kindergarten-enrollment/SKILL.md
+<项目根>/.dsh/skills/kindergarten-staged-enrollment/SKILL.md
 <项目根>/.dsh/skills/kindergarten-enrollment-view/SKILL.md
 <项目根>/.dsh/skills/kindergarten-parent-notice/SKILL.md
 ```

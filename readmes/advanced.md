@@ -16,36 +16,41 @@
 
 分阶段流程适合字段多、前后阶段有业务依赖、或后续字段必须由后端决定的场景，例如差旅登记、多步审批、资料补录。字段少且一次能填完的表单，继续使用基础的 [Form 表单](components/Form.md) 即可。
 
-## 幼儿园三阶段信息收集示例
+## 两个三阶段示例：教学用 Node 案例与可部署的 Go 案例
 
-仓库提供了一个非核心示例，把幼儿入园信息拆成三个阶段。完整文件见 [examples/kindergarten-staged](https://github.com/michaelChe956/dsh-interactive-ui/tree/main/examples/kindergarten-staged)：
+仓库里有两个三阶段示例，**机制相同、字段契约不同，不要混用**：
 
-| 阶段 | 当前阶段字段 | 确认后的 MCP 调用 | MCP 返回 |
+| 示例 | 定位 | MCP 实现 | `next_stage` 的形状 |
 | --- | --- | --- | --- |
-| 阶段 1 · 幼儿基本信息 | `child_name`、`birth_date`、`gender`、`class_name` | `submit_stage({ stage: 1, request_id, fields })` | `flow_id` + 阶段 2 的 `next_stage` |
-| 阶段 2 · 监护人信息 | `guardian_name`、`guardian_relation`、`guardian_phone`、`siblings_count`（number） | `submit_stage({ flow_id, stage: 2, request_id, fields })` | 阶段 3 的 `next_stage` |
-| 阶段 3 · 健康与接送信息 | `allergy_note`、`health_note`、`pickup_person`、`meal_preference` | `submit_stage({ flow_id, stage: 3, request_id, fields })` | `final_receipt`（含 `enrollment_id`、3 个阶段、12 个字段） |
+| [`examples/kindergarten-staged`](https://github.com/michaelChe956/dsh-interactive-ui/tree/main/examples/kindergarten-staged) | **教学用** Node 示例，零依赖、随读随跑 | `mcp/server.mjs`（Node） | `schema`（JSON Schema 对象）+ `defaults` + `read_paths` |
+| [`examples/kindergarten`](https://github.com/michaelChe956/dsh-interactive-ui/tree/main/examples/kindergarten) | **可部署的单预设案例**：一个业务预设 `kindergarten_collector`，含登记 → 查看 → 通知全链路 | `mcp/main.go`（Go） | `fields[]`（字段名/标题/类型/输入方式）+ `defaults` + `read_paths` |
 
-示例包含：
+**要装配到 Harness Studio 或官方 DSH 的，走 Go 案例。** 本页下面的 JSON 片段取自 Node 教学示例，用来说明「上一阶段 MCP 决定下一阶段字段」这件事本身；换成 Go 案例时，把 `next_stage.schema` 换成 `next_stage.fields[]` 即可，其余（`title`、`summary`、`defaults`、`submit_label`、`read_paths`）用法一致。
+
+Go 案例额外提供：与登记配套的只读查看与家长通知两份 Skill、独立的通知请求键、`final_receipt` 的两种来源、阶段 3 的 `FileUpload` 只作展示区，以及 `request_id` 幂等与冲突的完整服务端实现。完整装配步骤见[案例说明](kindergarten.md)。
+
+Node 教学示例包含：
 
 - `examples/kindergarten-staged/skills/kindergarten-staged-enrollment/SKILL.md`：业务 Skill；
 - `examples/kindergarten-staged/mcp/server.mjs`：零依赖 Node MCP 合成服务，实现 `submit_stage`、`stage_status` 与幂等状态文件；
 - `examples/kindergarten-staged/mcp/server.test.mjs`：三阶段、幂等、乱序和类型冲突的自动化测试；
 - `examples/kindergarten-staged/README.md`：Harness Studio / 官方 DSH 接入步骤与验收方式。
 
-这个示例与现有的单卡 `examples/kindergarten` 相互独立：原有 `student_enroll` 是一次性登记；三阶段版本需要业务 MCP 提供阶段工具，并在最后把阶段结果合并为真实登记回执。示例只使用合成数据。
+两个示例都只使用合成数据。
 
 ## 推荐流程
 
 1. **展示第 1 阶段**：Agent 用 `ui_present` 创建当前阶段的卡片，只包含第 1 阶段字段和一个提交按钮。
 2. **用户确认**：按钮动作只声明当前阶段需要回传的字段。用户确认后，同一会话收到 `IUI_AGENT_ACTION/1`，其中包含 `actionId`、`baseRevision`、`operationId`、`projection` 和 `surfaceId`（当前阶段投影在 `projection` 中）。
 3. **调用业务 MCP**：Agent 使用 `operationId` 作为该阶段的 `request_id` 调用 `submit_stage`，只提交本阶段字段，并保持字段的 JSON 类型。
-4. **根据 MCP 结果继续**：第 1 阶段调用成功后，MCP 返回 `flow_id` 和 `next_stage`（包含第 2 阶段的 `schema`、`title`、`defaults`）。Agent 使用返回结果创建第 2 阶段卡片，不要在 Skill 中提前写死后续阶段的字段。
+4. **根据 MCP 结果继续**：第 1 阶段调用成功后，MCP 返回 `flow_id` 和 `next_stage`（包含第 2 阶段的字段定义、`title`、`defaults`、`read_paths`）。Agent 使用返回结果创建第 2 阶段卡片，不要在 Skill 中提前写死后续阶段的字段。字段定义在 Node 教学示例里是 `next_stage.schema`，在 Go 案例里是 `next_stage.fields[]`——按实际后端的形状读，不要混用。
 5. **重复直到完成**：每个阶段重复「确认 → MCP → 下一阶段」。直到 MCP 返回 `final_receipt`，再创建 [Receipt 回执](components/Receipt.md)；真实业务结果返回前不要声称流程已成功。
 
 ## 三个阶段的卡片示例
 
-下面用仓库的幼儿园三阶段示例（`examples/kindergarten-staged`）给出三个阶段的完整卡片。阶段 1 的字段写在卡片里；阶段 2、阶段 3 的 schema、初值和 `read` 路径都来自上一阶段 MCP 返回的 `next_stage`，Agent 不自己写死。
+下面用 Node 教学示例（`examples/kindergarten-staged`）给出三个阶段的完整卡片。阶段 1 的字段写在卡片里；阶段 2、阶段 3 的 schema、初值和 `read` 路径都来自上一阶段 MCP 返回的 `next_stage`，Agent 不自己写死。
+
+> Go 案例（`examples/kindergarten`）的卡片结构不同：阶段字段用 `TextInput` / `DateInput` / `Choice` / `NumberInput` 逐个绑定，而不是把四个字段塞进一个 `Form`；下一阶段取自 `next_stage.fields[]` 与 `next_stage.read_paths`。字段契约与卡片形态都不同，不要把两边的 JSON 混着写。
 
 ### 阶段 1 卡片
 
@@ -320,6 +325,8 @@ Agent 收到 `final_receipt` 后才创建 [Receipt 回执](components/Receipt.md
   - 工具名以当前会话实际可见的 MCP 工具清单为准；只读查询用 `stage_status`（或 `request_status`），传同一个 `flow_id` 或 `request_id`。
 - `fields` 只包含当前阶段字段，键名不要带 `/stageN/` 前缀；字段值保持原始 JSON 类型，`siblings_count` 传数字而不是字符串，日期 `birth_date` 传 `YYYY-MM-DD` 字符串。
 - MCP 返回 `next_stage` 后，用它的 `title`、`summary`、`schema`、`defaults`、`submit_label` 和 `read_paths` 创建下一阶段卡片（`data` 用 `defaults`，`view.actions[].read` 用 `read_paths`）；不要提前渲染后续阶段，也不要凭空补字段。
+- **每张阶段卡的 `request_id` 固定为该卡第一次提交动作的 `operationId`**：同一张卡在待核期间只认这一个键，用户再次点击不换键。待核期间只查不写——只用原 `request_id` 调只读查询，不重发、不换键、不跳步；阶段 1 换键会新建一条流程与一条登记。
+- `final_receipt` 有两个来源：阶段 3 直接返回的 `final_receipt`，或用同一 `request_id` 调只读查询得到的含 `final_receipt` 的结果；两者同等对待。
 - MCP 返回 `final_receipt`（含 `flow_id`、`enrollment_id`、`completed_stages`、`completed_fields`）后才创建真实回执并结束流程；结果未知时使用原 `request_id` 或 `flow_id` 查询，不要生成新请求键重复写入。
 ```
 
@@ -332,7 +339,9 @@ Skill 可以描述业务阶段顺序、每个阶段的含义和调用哪个工�
 | 工具 | 作用 | 关键入参 | 成功返回 |
 | --- | --- | --- | --- |
 | `submit_stage` | 校验并保存当前阶段 | `stage`、`request_id`、`fields`；后续阶段带 `flow_id` | `flow_id`、`status`、`next_stage` 或 `final_receipt` |
-| `request_status` | 只读查询流程结果 | `request_id` 或 `flow_id` | 已保存阶段、当前状态或最终结果 |
+| `request_status` | 只读查询流程结果 | `request_id`（Go 案例）或 `request_id` / `flow_id`（Node 教学示例） | 已保存阶段、当前状态或最终结果 |
+
+`next_stage` 的形状按后端实现而定：Node 教学示例给 `schema`，Go 案例给 `fields[]`；`read_paths` 两者都有。
 
 - `request_id` 必须按「可信租户/主体 + 工具名 + request_id」做幂等；同一个 `request_id` 重复调用应返回原结果，不能重复写入。
 - 写操作只有在 MCP 返回成功或明确的 `next_stage` / `final_receipt` 后才算成功；MCP 失败或超时不能继续渲染后续阶段。
@@ -453,7 +462,7 @@ async function handleSubmitDelivery(args) {
 }
 ```
 
-仓库两个本地示例（`examples/kindergarten/mcp` 和 `examples/kindergarten-staged/mcp`）为了离线测试，把最终写入简化成了本地 `state.json`。真实接入时，把对应的持久化位置替换为后端 API 或数据库调用即可；工具名、参数、幂等和错误映射保持稳定。
+仓库两个本地示例（`examples/kindergarten/mcp`（Go，可部署案例）和 `examples/kindergarten-staged/mcp`（Node，教学示例））为了离线测试，把最终写入简化成了本地 `state.json`。真实接入时，把对应的持久化位置替换为后端 API 或数据库调用即可；工具名、参数、幂等和错误映射保持稳定。
 
 ## Harness Studio 预设白名单
 
@@ -490,13 +499,14 @@ Harness Studio 中让分阶段卡片真正出现，除了配置 Skills、MCP 和
 
 - [ ] 第 1 阶段卡片只展示当前阶段字段；用户确认前没有调用 `submit_stage`。
 - [ ] 用户确认后，轨迹中只有一次当前阶段的 `submit_stage` 调用，`request_id` 与卡片 `operationId` 一致。
+- [ ] 每张阶段卡的 `request_id` 固定为该卡第一次提交动作的 `operationId`；待核期间没有第二次写入调用。
 - [ ] 第 N 阶段卡片由第 N-1 阶段 MCP 返回的 `next_stage` 生成；字段数量、标题和默认值与返回结果一致。
 - [ ] 每个阶段只提交本阶段字段，字段的 JSON 类型与 MCP 返回的 schema/defaults 一致。
 - [ ] MCP 返回 `final_receipt` 前没有生成成功回执；回流显示真实的 `flow_id`、阶段数和完成字段数。
 - [ ] 重复使用同一个 `request_id` 调用不会产生重复业务写入。
 - [ ] 用错误类型构造 Form 初值时，建卡前返回 `INVALID_FIELD` 并包含字段路径；修正类型后能正常建卡。
 - [ ] 业务 Skill 写清楚固定选项的具体 `value` / `label`（或指定只读查询 MCP），并写明 `projection` 路径到 MCP 参数的映射；不要把 `label` 当作业务值。
-- [ ] Harness Studio 预设 ID 已加入 `runtime.dsh.iui.preset_ids`，会话轨迹里实际可见 `ui_present` 工具。
+- [ ] Harness Studio 预设 ID 已加入 `runtime.dsh.iui.preset_ids`（**追加**，并保留原有的通用助手预设），会话轨迹里实际可见 `ui_present` 工具。
 
 ## 常见问题
 
