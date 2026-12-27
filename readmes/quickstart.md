@@ -16,7 +16,7 @@ npm install -g @deepseek-ai/dsh@0.2.2-rc.3
 umask 077
 export DSH_HOME="$(mktemp -d)"
 dsh --profile iui-demo --from-default-profile web --dump-config > "$DSH_HOME/initial.yml"
-dsh plugin --profile iui-demo add @cadence-aria/dsh-iu-plugin@0.1.2
+dsh plugin --profile iui-demo add @cadence-aria/dsh-iu-plugin@0.1.3
 dsh --profile iui-demo --dump-config | grep -A1 '^- id: interactive-ui'
 ```
 
@@ -25,7 +25,7 @@ dsh --profile iui-demo --dump-config | grep -A1 '^- id: interactive-ui'
 在已有 Studio 的镜像构建中从 npm 安装固定版本：
 
 ```sh
-docker build --build-arg IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.2 \
+docker build --build-arg IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.3 \
   -f server/Dockerfile.all-in-one -t harness-studio:iui .
 ```
 

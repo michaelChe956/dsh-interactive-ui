@@ -97,16 +97,43 @@ function harness(options: { profileDir?: string; skills?: FakeSkills | null } = 
   const tools: ToolDefinition[] = [];
   let disposed = 0;
   const skills = options.skills === undefined ? new FakeSkills() : options.skills;
+  /**
+   * 锁版形状的连接服务：admit(req) 返回准入的 owner Peer；请求带 x-peer: guest 时拒绝。
+   * 主控指定的两种属性形状都给出：ctx.get('connection') 与 ctx.connection 指向同一个服务。
+   */
+  const connection = {
+    admit: (request: { readonly headers: Record<string, string | string[] | undefined> }):
+      | { readonly peer: { readonly principal: { readonly kind: string } } }
+      | { readonly rejection: 401 | 403 } => {
+      const who = request.headers['x-peer'];
+      // 没有有效凭据：连接层直接拒绝
+      if (who === 'anon') return { rejection: 401 };
+      // 有凭据但不是主人：准入通过，身份不是 owner
+      if (who === 'guest') return { peer: { principal: { kind: 'guest' } } };
+      return { peer: { principal: { kind: 'owner' } } };
+    },
+  };
+  /** 锁版形状的持久层：stat(id) 返回可见普通会话的元数据；不在集合里时返回 undefined。 */
+  const visibleSessions = new Set<string>(['session-1']);
+  const sessionPersistence = {
+    stat: async (id: string): Promise<{ header: Record<string, unknown> } | undefined> =>
+      visibleSessions.has(id) ? { header: { id, cwd: '/tmp/iui-work' } } : undefined,
+  };
   const services: Record<string, unknown> = {
     agents: undefined,
     profileContext: options.profileDir === undefined ? undefined : { name: 'test', dir: options.profileDir },
     // skills 为 null 时宿主没有这个可选服务
     skills: skills ?? undefined,
+    connection,
+    sessionPersistence,
   };
   const ctx = {
     get(name: string): unknown {
       return services[name];
     },
+    // 两种属性形状：ctx.connection 与 ctx.get('connection') 指向同一个服务
+    connection,
+    sessionPersistence,
     effect(execute: () => (() => unknown) | void): void {
       const dispose = execute();
       if (typeof dispose === 'function') disposers.push(dispose);

@@ -6,6 +6,8 @@
  * `/api/interactive-ui/v1/` 路径与固定方法，其余请求原样交给下游。
  *
  * 准入在宿主认证之上再加几道：
+ * - 请求必须由宿主的所有者发起：真实准入之后身份不是 owner 一律拒绝；
+ * - 路径里的会话必须是当前仍可见的本地普通会话：持久层没有这条会话、或它不是普通会话，一律按不存在处理；
  * - 卡片按路径里的会话定位；别的会话、未发布、调用号不符的卡片一律按不存在处理，不泄露它是否存在；
  * - 写请求必须带同源凭据（Sec-Fetch-Site 同源，或 Origin 等于 Host）与自定义防伪头，且是 JSON；
  * - 请求体有上限、读取有超时；应答不带缓存。
@@ -15,6 +17,8 @@
 import { TextDecoder } from 'node:util';
 import { parseStrictJSON, type HostEvent, type Mutation } from '@iui/protocol';
 import type { Context } from '@deepseek-ai/cordis';
+import type { HostConnectionHandle } from '@deepseek-ai/dsh-client-connection';
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { API_PREFIX, MAX_REQUEST_BYTES, REQUEST_TIMEOUT_MS } from './constants.js';
 import { HostError, hostError, toHostError } from './error.js';
 import { OperationLifecycle, type ResultEvidence } from './lifecycle.js';
@@ -135,6 +139,16 @@ export interface WebHostOptions extends Omit<SurfaceServiceOptions, 'providers'>
   providers?: ProviderHost;
   /** 宿主建好后同步回调：入口用它取回宿主，安排周期任务并登记工具。 */
   onReady?: (host: WebHost) => void;
+  /**
+   * 会话可见性判定：以宿主持久层的真实记录为准，判断这条会话当前是否仍可见。
+   * 判定不可用（宿主没有这项能力或查询失败）时抛错，按宿主不可用拒绝；会话不在或不是普通会话时返回 false。
+   */
+  sessionVisible?: (sessionId: string) => Promise<boolean>;
+  /**
+   * owner 判定：以宿主的真实准入为准，判断这次请求的调用者是不是宿主所有者。
+   * 判定不可用时抛错，按宿主不可用拒绝；不是所有者时返回 false。
+   */
+  admitOwner?: (request: DshConnectionRequest) => Promise<boolean>;
 }
 
 export interface WebHost {
@@ -215,6 +229,9 @@ function frameField(frame: Record<string, unknown>, key: string): { present: boo
 /** 创建 Web 宿主：领域服务、操作生命周期与命令接收方共用一份依赖；不含任何 Cordis 接线。 */
 export function createWebHost(options: WebHostOptions): WebHost {
   const listeners = new Map<string, Set<(event: HostEvent) => void>>();
+  const openStreams = new Set<() => void>();
+  // 宿主是否已经卸载：卸载后不再开新的流。
+  let disposed = false;
   const providers = options.providers ?? createProviderHost();
   const service = new SurfaceService({
     ...options,
@@ -224,7 +241,11 @@ export function createWebHost(options: WebHostOptions): WebHost {
       for (const listener of listeners.get(notice.sessionId) ?? []) listener(notice.event);
     },
   });
-  const lifecycle = new OperationLifecycle(service.context);
+  // 会话可见性判定与宿主取的是同一个函数：HTTP 准入与后台首次投递用同一判据。
+  const lifecycle = new OperationLifecycle(
+    service.context,
+    options.sessionVisible === undefined ? {} : { sessionVisible: options.sessionVisible },
+  );
 
   const sink: CommandSink = {
     async accept(command, context: CommandContext): Promise<CommandReceipt> {
@@ -245,6 +266,56 @@ export function createWebHost(options: WebHostOptions): WebHost {
       'cache-control': 'no-store',
     });
     response.end(JSON.stringify(body));
+  }
+
+  /**
+   * owner 判定：宿主没有这项能力或判定过程失败都按受控不可用拒绝，不放行。
+   * 身份确实不是所有者时按访问拒绝处理。
+   */
+  async function requireOwner(request: DshConnectionRequest): Promise<void> {
+    const admitOwner = options.admitOwner;
+    if (admitOwner === undefined) {
+      throw hostError('HOST_UNAVAILABLE', '宿主没有可用的身份判定能力', { detail: 'admission_unavailable' });
+    }
+    let admitted: boolean;
+    try {
+      admitted = await admitOwner(request);
+    } catch {
+      throw hostError('HOST_UNAVAILABLE', '身份判定不可用', { detail: 'admission_unavailable' });
+    }
+    if (!admitted) throw hostError('ACCESS_DENIED', '当前身份无权访问该会话', { detail: 'not_owner' });
+  }
+
+  /**
+   * 会话可见性判定：宿主没有这项能力或查询失败都按受控不可用拒绝，不放行。
+   * 会话不在或不是普通会话时按不存在处理，不泄露它是否存在。
+   */
+  async function requireVisibleSession(sessionId: string): Promise<void> {
+    const sessionVisible = options.sessionVisible;
+    if (sessionVisible === undefined) {
+      throw hostError('HOST_UNAVAILABLE', '宿主没有可用的会话可见性判定', { detail: 'session_visibility_unavailable' });
+    }
+    let visible: boolean;
+    try {
+      visible = await sessionVisible(sessionId);
+    } catch {
+      throw hostError('HOST_UNAVAILABLE', '会话可见性判定不可用', { detail: 'session_visibility_unavailable' });
+    }
+    if (!visible) throw hostError('ACCESS_DENIED', '会话不存在或不可见', { detail: 'not_found' });
+  }
+
+  /**
+   * 会话当前是否仍可见：判定不可用时按不可见处理，不放行。
+   * 只用于已建立的连接上决定要不要继续投递，不产生应答。
+   */
+  async function stillVisible(sessionId: string): Promise<boolean> {
+    const sessionVisible = options.sessionVisible;
+    if (sessionVisible === undefined) return false;
+    try {
+      return await sessionVisible(sessionId);
+    } catch {
+      return false;
+    }
   }
 
   /** 写请求的同源与防伪检查：跨站或非浏览器请求拿不到自定义头，也过不了同源判定。 */
@@ -317,6 +388,8 @@ export function createWebHost(options: WebHostOptions): WebHost {
       case 'save': {
         admitWrite(request);
         const body = await readJsonBody(request);
+        // 请求体可能读得很久：调用服务前再验一次会话，上传期间会话消失就不写。
+        await requireVisibleSession(sessionId);
         const mutation: Mutation = {
           baseRevision: requireInteger(body.baseRevision, '/baseRevision'),
           mutationId: requireText(body.mutationId, '/mutationId'),
@@ -331,6 +404,8 @@ export function createWebHost(options: WebHostOptions): WebHost {
         const frame = parseActionFrame(await readRawBody(request));
         // 显式 null 先于取值判定：帧损坏时不得构造任何动作命令
         const input = frameField(frame, 'input');
+        // 请求体可能读得很久：调用服务前再验一次会话，上传期间会话消失就不写。
+        await requireVisibleSession(sessionId);
         respond(
           response,
           200,
@@ -361,6 +436,8 @@ export function createWebHost(options: WebHostOptions): WebHost {
           if (!Array.isArray(acknowledged.value)) throw shapeError('/acknowledgedWarningIds', '必须是字符串数组');
           command.acknowledgedWarningIds = acknowledged.value.map((id) => requireText(id, '/acknowledgedWarningIds'));
         }
+        // 请求体可能读得很久：调用服务前再验一次会话，上传期间会话消失就不受理。
+        await requireVisibleSession(sessionId);
         const receipt = await service.accept(sessionId, surfaceId ?? '', command);
         respond(response, 200, receipt);
         // 应答已发出，再去执行：外部调用在事务之外，不拖住浏览器
@@ -377,8 +454,23 @@ export function createWebHost(options: WebHostOptions): WebHost {
     }
   }
 
-  /** 同源的事件流：只推本会话的卡片通知，连接关闭即退订。 */
+  /**
+   * 同源的事件流：只推本会话的卡片通知，连接关闭即退订。
+   *
+   * 打开时验过会话可见性，连接期间每次投递与每次心跳都重新验一次：
+   * 会话在宿主里消失（被删除、被摘除）就停止投递并断开这条流，已经建立的连接不再补发。
+   * 复验是异步的，写帧按投递顺序排队：前一次复验没有结论就不写下一帧。
+   */
   function stream(sessionId: string, response: DshConnectionResponse): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    // 开流前的门禁：授权期间请求可能已经结束或断开，宿主也可能已经卸载。
+    // 请求结束（writableEnded）与连接断开（destroyed）是两回事，但都意味着这条连接
+    // 不能再承载事件流；宿主卸载是第三件事，与响应状态分开判。
+    // 这时若继续开流，close 监听还没挂上，订阅就成了没人收的孤儿。
+    if (disposed || response.writableEnded || response.destroyed) {
+      resolve();
+      return promise;
+    }
     response.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -386,28 +478,51 @@ export function createWebHost(options: WebHostOptions): WebHost {
       'x-accel-buffering': 'no',
     });
     response.write(': connected\n\n');
-    const { promise, resolve } = Promise.withResolvers<void>();
     let open = true;
-    const listener = (event: HostEvent): void => {
-      if (!open) return;
-      response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-    };
+    let pending: Promise<void> = Promise.resolve();
+    let heartbeat: NodeJS.Timeout | undefined;
     const subscribers = listeners.get(sessionId) ?? new Set();
-    subscribers.add(listener);
-    listeners.set(sessionId, subscribers);
-    const heartbeat = setInterval(() => {
-      if (open) response.write(': ping\n\n');
-    }, 25_000);
-    heartbeat.unref?.();
     const close = (): void => {
       if (!open) return;
       open = false;
       clearInterval(heartbeat);
       subscribers.delete(listener);
       if (subscribers.size === 0) listeners.delete(sessionId);
+      openStreams.delete(close);
       response.end();
       resolve();
     };
+    const listener = (event: HostEvent): void => {
+      if (!open) return;
+      pending = pending
+        .then(async () => {
+          if (!open) return;
+          if (!(await stillVisible(sessionId))) {
+            close();
+            return;
+          }
+          if (!open) return;
+          response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        })
+        .catch(() => close());
+    };
+    subscribers.add(listener);
+    listeners.set(sessionId, subscribers);
+    heartbeat = setInterval(() => {
+      pending = pending
+        .then(async () => {
+          if (!open) return;
+          if (!(await stillVisible(sessionId))) {
+            close();
+            return;
+          }
+          if (!open) return;
+          response.write(': ping\n\n');
+        })
+        .catch(() => close());
+    }, 25_000);
+    heartbeat.unref?.();
+    openStreams.add(close);
     response.on('close', close);
     return promise;
   }
@@ -432,6 +547,15 @@ export function createWebHost(options: WebHostOptions): WebHost {
         await next();
         return;
       }
+      // 准入在路由分派之前：owner 与当前会话两道门都过了才碰卡片。
+      // 订阅首验失败走普通 JSON 错误，不落进 events 专用的抛出路径。
+      try {
+        await Promise.all([requireOwner(request), requireVisibleSession(route.sessionId)]);
+      } catch (cause) {
+        const error = toHostError(cause);
+        respond(response, statusOf(error), { error: error.toIUIError() });
+        return;
+      }
       try {
         await dispatch(route, request, response, url);
       } catch (cause) {
@@ -441,18 +565,61 @@ export function createWebHost(options: WebHostOptions): WebHost {
       }
     },
     dispose() {
+      // 卸载后不再开新的流：授权期间还在等着的请求，开流时也要被这道门拦住。
+      disposed = true;
+      // 断开还开着的流：退订、清心跳、结束响应，卸载后不再有连接挂着。
+      for (const close of [...openStreams]) close();
+      openStreams.clear();
       for (const subscribers of listeners.values()) subscribers.clear();
       listeners.clear();
     },
   };
 }
 
+/**
+ * 宿主准入判据：从真实宿主服务取 owner 判定与会话可见性判定。
+ *
+ * 连接层用请求头重新判定这次请求的凭据与活 Peer，只有 owner 放行；
+ * 持久层用 stat 判断会话是否还在，只有带工作目录的普通会话算可见，冷会话一样可见。
+ * 服务没就绪或判定失败都当作不可用：判据抛错，由 Web 准入层受控拒绝，不放行。
+ */
+export function hostAdmission(ctx: Pick<Context, 'get'> & Partial<Pick<Context, 'connection' | 'sessionPersistence'>>): {
+  admitOwner: (request: DshConnectionRequest) => Promise<boolean>;
+  sessionVisible: (sessionId: string) => Promise<boolean>;
+} {
+  return {
+    admitOwner: async (request) => {
+      const connection = (ctx.get('connection') as HostConnectionHandle | undefined) ?? ctx.connection;
+      if (connection === undefined) throw new Error('宿主没有连接层服务');
+      const admission = connection.admit({ headers: request.headers });
+      if ('rejection' in admission) return false;
+      return admission.peer.principal.kind === 'owner';
+    },
+    sessionVisible: async (sessionId) => {
+      const persistence = (ctx.get('sessionPersistence') as SessionPersistence | undefined) ?? ctx.sessionPersistence;
+      if (persistence === undefined) throw new Error('宿主没有会话持久层服务');
+      const snapshot = await persistence.stat(sessionId);
+      if (snapshot === undefined) return false;
+      const header = snapshot.header;
+      // 普通会话：有工作目录，且不是子代理会话。普通 fork 仍是普通会话。
+      if (header.cwd === undefined) return false;
+      if (header.origin === 'subagent') return false;
+      return true;
+    },
+  };
+}
+
 /** 挂到一个 Cordis 上下文上：注册 /api 准入、发布证据与恢复对账；返回卸载函数。 */
 export function mountWeb(
-  ctx: Pick<Context, 'on' | 'inject'>,
+  ctx: Pick<Context, 'on' | 'inject' | 'get'> & Partial<Pick<Context, 'connection' | 'sessionPersistence'>>,
   options: WebHostOptions,
 ): () => void {
-  const host = createWebHost(options);
+  // 准入判据默认取自宿主服务；调用方显式给出时以调用方为准。
+  const admission = options.admitOwner === undefined || options.sessionVisible === undefined ? hostAdmission(ctx) : undefined;
+  const resolved: WebHostOptions = { ...options };
+  if (resolved.admitOwner === undefined && admission !== undefined) resolved.admitOwner = admission.admitOwner;
+  if (resolved.sessionVisible === undefined && admission !== undefined) resolved.sessionVisible = admission.sessionVisible;
+  const host = createWebHost(resolved);
   options.onReady?.(host);
   const toolNames = new Map<string, string>();
   const disposers = [

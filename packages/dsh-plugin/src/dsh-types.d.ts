@@ -381,6 +381,41 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
   }
 }
 
+/**
+ * 锁版连接层的准入接口：只有本插件用到的成员。
+ * `admit` 用请求头重新判定这次请求的凭据与活 Peer；拒绝时给出状态码。
+ */
+declare module '@deepseek-ai/dsh-client-connection' {
+  export interface ConnectionTrustRequest {
+    readonly headers: Readonly<Record<string, string | readonly string[] | undefined>>;
+  }
+  export interface ConnectionPeerScope {
+    /** 调用者身份：授权层只读这个 kind。 */
+    readonly principal: { readonly kind: string };
+  }
+  export type PeerAdmission =
+    | { readonly peer: ConnectionPeerScope }
+    | { readonly rejection: 401 | 403 };
+  export interface HostConnectionHandle {
+    admit(request: ConnectionTrustRequest): PeerAdmission;
+  }
+}
+
+/**
+ * 锁版会话持久层：本插件只读 `stat`，按会话号取回已存会话的元数据。
+ * 会话不存在时返回 undefined；不读事件日志，也不恢复 Agent。
+ */
+declare module '@deepseek-ai/dsh-session-persistence' {
+  import type { SessionHeader } from '@deepseek-ai/dsh-session/types';
+
+  export interface SessionPersistenceSnapshot {
+    readonly header: SessionHeader;
+  }
+  export interface SessionPersistence {
+    stat(id: string, options?: { readonly signal?: AbortSignal }): Promise<SessionPersistenceSnapshot | undefined>;
+  }
+}
+
 /** 浏览器包把样式当文本打进来，由入口注入文档。 */
 declare module '*.css' {
   const text: string;
@@ -393,6 +428,8 @@ declare module '@deepseek-ai/cordis' {
   import type { AgentRegistry } from '@deepseek-ai/dsh-agent';
   import type { Session } from '@deepseek-ai/dsh-session';
   import type { SessionEventLike } from '@deepseek-ai/dsh-api-session-controller/client';
+  import type { HostConnectionHandle } from '@deepseek-ai/dsh-client-connection';
+  import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 
   export interface Events {
     'tools/result'(exec: Readonly<ToolRunContext>, result: ToolResult): void;
@@ -416,6 +453,10 @@ declare module '@deepseek-ai/cordis' {
     tools: ToolsService;
     agents?: AgentRegistry;
     profileContext?: ProfileContext;
+    /** 宿主的连接层：真实请求准入的权威来源。 */
+    connection?: HostConnectionHandle;
+    /** 宿主的会话持久层：会话是否仍存在的权威来源。 */
+    sessionPersistence?: SessionPersistence;
     uiConversation?: import('@deepseek-ai/dsh-client-ui-conversation/client').UiConversation;
     slots?: import('@deepseek-ai/dsh-client-ui-slots').SlotRegistry;
     get(name: string): unknown;

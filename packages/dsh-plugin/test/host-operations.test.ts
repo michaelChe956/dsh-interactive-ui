@@ -759,6 +759,46 @@ describe('版本 CAS 与确认消费', () => {
     expect((await read(store, (tx) => tx.getPrepare(SCOPE, 'sf_1', 'prep_1')))?.superseded).toBe(true);
     expect((await read(store, (tx) => tx.getPrepare(SCOPE, 'sf_1', 'prep_2')))?.superseded).toBe(false);
   });
+
+  it('被新准备取代的旧确认不能再入账：新确认仍可用且重放不变', async () => {
+    const store = await open({ file: storeFile() });
+    await write(store, async (tx) => {
+      tx.putPrepare(prepare({ prepareId: 'prep_1', confirmationRef: 'confirm_1' }));
+    });
+    // 第一次准备已返回并通过门禁
+    const first = await read(store, (tx) => tx.getPrepare(SCOPE, 'sf_1', 'prep_1'));
+    expect(first).toMatchObject({ prepareId: 'prep_1', consumed: false, superseded: false });
+    // 第二次准备使旧确认失效
+    await write(store, async (tx) => {
+      tx.putPrepare(prepare({ prepareId: 'prep_2', confirmationRef: 'confirm_2' }));
+      expect(tx.supersedePrepares(SCOPE, 'sf_1', 'analyze', 'prep_2')).toBe(1);
+    });
+    // 拿第一次已通过门禁的快照提交：受理事务按实际写入处的失效语义整笔回滚
+    await expectCode(
+      write(store, async (tx) => {
+        if (!tx.consumePrepare(SCOPE, 'sf_1', first?.prepareId ?? 'prep_1')) {
+          throw new HostStoreError('CONFIRMATION_STALE', '确认已被取代，请重新确认', 'confirmation_stale');
+        }
+        tx.putOperation(operation());
+        tx.enqueueOutbox(task());
+      }),
+      'CONFIRMATION_STALE',
+      'confirmation_stale',
+    );
+    expect(await read(store, (tx) => tx.getOperation(SCOPE, 'sf_1', 'op_1'))).toBeNull();
+    expect(await read(store, (tx) => tx.getOutboxTask(task()))).toBeNull();
+    // 旧记录既未消费也未入账
+    expect(await read(store, (tx) => tx.getPrepare(SCOPE, 'sf_1', 'prep_1'))).toMatchObject({
+      consumed: false,
+      superseded: true,
+    });
+    // 新确认可用；重放不变：已消费的确认不能再消费
+    await write(store, async (tx) => {
+      expect(tx.consumePrepare(SCOPE, 'sf_1', 'prep_2')).toBe(true);
+      expect(tx.consumePrepare(SCOPE, 'sf_1', 'prep_2')).toBe(false);
+      expect(tx.consumePrepare(SCOPE, 'sf_1', 'prep_1')).toBe(false);
+    });
+  });
 });
 
 describe('主键冲突', () => {
@@ -2164,4 +2204,122 @@ describe('SurfaceService 受理：冻结与带版本摘要（P3a）', () => {
       actions: [{ id: 'analyze', kind: 'agent', read }],
     };
   }
+});
+
+describe('SurfaceService 操作查询：同作用域卡片可见性边界（P3a）', () => {
+  const SESSION = 'session-1';
+  const AGENT_SCOPE = scopeOf(SESSION);
+
+  let store: HostStore;
+  let service: SurfaceService;
+
+  beforeEach(async () => {
+    store = await open({ file: storeFile() });
+    service = new SurfaceService({
+      store,
+      providers: createProviderHost(),
+      now: () => NOW,
+      notify: () => undefined,
+    });
+  });
+
+  /** 直接落一张卡片与一条终态操作：不经建卡与受理流程，只固定可见性、归属与状态。 */
+  async function seed(
+    options: {
+      surfaceId?: string;
+      publication?: 'published' | 'pending' | 'failed';
+      status?: SurfaceStatus;
+      expiresAt?: number | null;
+      actions?: ActionDescriptor[];
+    } = {},
+  ): Promise<string> {
+    const surfaceId = options.surfaceId ?? 'sf_op_1';
+    const snapshot = snapshotFor(surfaceId, 1);
+    await write(store, async (tx) => {
+      tx.putSurface(
+        surface({
+          scope: AGENT_SCOPE,
+          surfaceId,
+          createCallId: `call-${surfaceId}`,
+          publication: options.publication ?? 'published',
+          status: options.status ?? 'open',
+          expiresAt: options.expiresAt === undefined ? NOW + 30 * 24 * 3600_000 : options.expiresAt,
+          snapshot: options.actions === undefined ? snapshot : { ...snapshot, actions: options.actions },
+        }),
+      );
+      tx.putOperation(
+        operation({
+          scope: AGENT_SCOPE,
+          surfaceId,
+          operationId: 'op_1',
+          status: 'succeeded',
+          receipt: { delivered: true },
+        }),
+      );
+    });
+    return surfaceId;
+  }
+
+  /** 断言 promise 以指定逻辑码与诊断细节的 HostError 失败。 */
+  async function expectHostError(promise: Promise<unknown>, code: string, detail?: string): Promise<void> {
+    let caught: unknown = null;
+    await promise.then(
+      () => undefined,
+      (error: unknown) => {
+        caught = error;
+      },
+    );
+    expect(caught).toBeInstanceOf(HostError);
+    expect((caught as HostError).code).toBe(code);
+    if (detail !== undefined) expect((caught as HostError).detail).toBe(detail);
+  }
+
+  it('卡片不存在或不属于本会话时不泄露回执', async () => {
+    await seed();
+    await expectHostError(service.operation(SESSION, 'sf_missing', 'op_1'), 'ACCESS_DENIED', 'not_found');
+    await expectHostError(service.operation('session-2', 'sf_op_1', 'op_1'), 'ACCESS_DENIED', 'not_found');
+  });
+
+  it('卡片未发布时拒绝回执', async () => {
+    await seed({ surfaceId: 'sf_pending', publication: 'pending' });
+    await expectHostError(service.operation(SESSION, 'sf_pending', 'op_1'), 'ACCESS_DENIED', 'unpublished');
+    await seed({ surfaceId: 'sf_failed', publication: 'failed' });
+    await expectHostError(service.operation(SESSION, 'sf_failed', 'op_1'), 'ACCESS_DENIED', 'unpublished');
+  });
+
+  it('已发布但没有对应操作时按不存在处理', async () => {
+    await seed();
+    await expectHostError(service.operation(SESSION, 'sf_op_1', 'op_missing'), 'ACCESS_DENIED', 'not_found');
+  });
+
+  it('卡片已不存在时不按操作账泄露旧回执', async () => {
+    await seed();
+    // 卡片与操作账没有外键：卡片行消失后操作行仍在，旧回执不得脱离卡片读出
+    await write(store, async (tx) => {
+      expect(tx.deleteSurface(AGENT_SCOPE, 'sf_op_1')).toBe(true);
+      expect(tx.getOperation(AGENT_SCOPE, 'sf_op_1', 'op_1')).not.toBeNull();
+    });
+    await expectHostError(service.operation(SESSION, 'sf_op_1', 'op_1'), 'ACCESS_DENIED', 'not_found');
+  });
+
+  it('已关闭的卡片仍可读历史回执', async () => {
+    await seed({ surfaceId: 'sf_closed', status: 'closed' });
+    const receipt = await service.operation(SESSION, 'sf_closed', 'op_1');
+    expect(receipt).toMatchObject({ operationId: 'op_1', actionId: 'analyze', status: 'succeeded' });
+    expect(receipt.receipt).toEqual({ delivered: true });
+  });
+
+  it('已到期的卡片仍可读历史回执，且查询不推进卡片版本与状态', async () => {
+    await seed({ surfaceId: 'sf_expired', expiresAt: NOW - 1 });
+    const receipt = await service.operation(SESSION, 'sf_expired', 'op_1');
+    expect(receipt).toMatchObject({ operationId: 'op_1', status: 'succeeded' });
+    const record = await store.getSurface(AGENT_SCOPE, 'sf_expired');
+    expect(record).toMatchObject({ status: 'open', revision: 1 });
+  });
+
+  it('回执不依赖当前动作：动作撤销后仍可读回执', async () => {
+    await seed({ surfaceId: 'sf_revoke', actions: [] });
+    const receipt = await service.operation(SESSION, 'sf_revoke', 'op_1');
+    expect(receipt).toMatchObject({ operationId: 'op_1', actionId: 'analyze', status: 'succeeded' });
+  });
 });

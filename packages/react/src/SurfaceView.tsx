@@ -39,6 +39,7 @@ import {
 } from './catalog.js';
 import { Overlay } from './Overlay.js';
 import { ActionOutletContext, ActionOutletView, useActionOutlet } from './ActionOutlet.js';
+import { CompositionOwnershipContext, type CompositionOwnership } from './renderers/shared.js';
 import { defaultTheme, type Theme } from './theme.js';
 
 export interface SurfaceViewProps {
@@ -551,6 +552,26 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
     // 弹窗消失后整张卡片也会从会话里消失。宿主未接管本地动作时由 Overlay 自己关闭。
     onLocalIntent?.('collapse');
   }, [controller, epochs, onLocalIntent]);
+  // 组字归属：这次组字的主人控件。同一地址上可能同时挂着几个控件，
+  // 只有主人卸载时才取消这次组字，别处的控件卸载与它无关。
+  const owners = useRef(new Map<string, number>());
+  const ownership = useMemo<CompositionOwnership>(
+    () => ({
+      claim(path, owner) {
+        owners.current.set(path, owner);
+      },
+      release(path, owner) {
+        if (owners.current.get(path) !== owner) {
+          return;
+        }
+        owners.current.delete(path);
+        // 编辑器不在树上就没有 composition-end：取消这次组字，
+        // 控制器不再把该地址当作组字中；取消不写入任何文字，已确认的草稿不动。
+        controller.cancelComposition(path);
+      },
+    }),
+    [controller],
+  );
   const fullscreen = mode === 'fullscreen';
   const resolved = useMemo(
     () => resolveTheme(theme, fullscreen ? 'iui-surface--fullscreen' : 'iui-surface--inline'),
@@ -603,7 +624,11 @@ export function SurfaceView({ controller, mode, theme = defaultTheme, onLocalInt
       </>
     </ActionOutletContext.Provider>
   );
-  const body = <HumanTouchedContext.Provider value={humanTouched}>{content}</HumanTouchedContext.Provider>;
+  const body = (
+    <CompositionOwnershipContext.Provider value={ownership}>
+      <HumanTouchedContext.Provider value={humanTouched}>{content}</HumanTouchedContext.Provider>
+    </CompositionOwnershipContext.Provider>
+  );
 
   if (fullscreen) {
     return (

@@ -817,9 +817,14 @@ export class SurfaceService {
     return receiptOf(existing);
   }
 
-  /** 操作查询：返回处理中或终态；未知不表示失败。 */
+  /**
+   * 操作查询：返回处理中或终态；未知不表示失败。
+   * 先核同作用域的卡片存在且已发布：卡片与操作账没有外键，旧回执不得脱离卡片读出。
+   */
   async operation(sessionId: string, surfaceId: string, operationId: string): Promise<Receipt> {
-    const operation = await this.store.getOperation(scopeOf(sessionId), surfaceId, operationId);
+    const scope = scopeOf(sessionId);
+    await this.publishedSurface(scope, surfaceId);
+    const operation = await this.store.getOperation(scope, surfaceId, operationId);
     if (operation === null) throw this.notFound();
     return receiptOf(operation);
   }
@@ -830,6 +835,14 @@ export class SurfaceService {
 
   /** 调用归属：路径里的卡片必须属于该会话；给了创建调用号时还必须与锚点一致。 */
   async visibleRecord(scope: Scope, surfaceId: string, createCallId?: string): Promise<SurfaceRecord> {
+    return this.expireIfNeeded(await this.publishedSurface(scope, surfaceId, createCallId));
+  }
+
+  /**
+   * 可见性判定的基础部分：卡片必须存在于该作用域、属于该会话且已发布。
+   * 不续期也不推进卡片版本：纯查询不改卡片状态，到期只在续期路径落一次。
+   */
+  private async publishedSurface(scope: Scope, surfaceId: string, createCallId?: string): Promise<SurfaceRecord> {
     const record = await this.store.getSurface(scope, surfaceId);
     if (record === null || (createCallId !== undefined && record.createCallId !== createCallId)) {
       throw this.notFound();
@@ -837,7 +850,7 @@ export class SurfaceService {
     if (record.publication !== 'published') {
       throw hostError('ACCESS_DENIED', '卡片不可见', { detail: 'unpublished' });
     }
-    return this.expireIfNeeded(record);
+    return record;
   }
 
   /** 工具命令只能作用于已发布的卡片：待核对的创建不接受后续命令。 */

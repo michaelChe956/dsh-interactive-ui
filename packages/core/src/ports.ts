@@ -51,6 +51,10 @@ export interface ProviderResult {
   status: 'succeeded' | 'failed' | 'unknown';
   /** 脱敏回执。 */
   receipt?: Record<string, unknown>;
+  /**
+   * 逐项结果。给了就以逐项汇总为权威状态：任一未知为未知，成功与失败混合为部分，显式空列表为失败。
+   * 没给时顶层 status 才是权威；没有逐项证据时顶层 status 不得自报部分。
+   */
   items?: Array<{
     id: string;
     sourceVersion?: string;

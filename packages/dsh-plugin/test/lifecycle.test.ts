@@ -281,14 +281,348 @@ describe('执行结果驱动卡片状态', () => {
   });
 });
 
+describe('逐项结果的权威结算', () => {
+  it('混合逐项：成功与失败并存时权威状态是部分，卡片落到部分', async () => {
+    const h = await setup({
+      status: 'succeeded',
+      receipt: { ok: true },
+      items: [
+        { id: 'i1', status: 'succeeded' },
+        { id: 'i2', status: 'failed' },
+      ],
+    });
+    await seed(surface(), operation('commit', 'pending'), task(null));
+    await h.host.lifecycle.runOutbox();
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'partial',
+      statusVersion: 2,
+      items: [
+        { id: 'i1', status: 'succeeded' },
+        { id: 'i2', status: 'failed' },
+      ],
+    });
+    expect(await read((tx) => tx.getSurface(SCOPE, 'sf_1'))).toMatchObject({ status: 'partial', revision: 3 });
+  });
+
+  it('逐项里有未知：权威状态是未知，卡片进入待核对', async () => {
+    const h = await setup({
+      status: 'succeeded',
+      receipt: { ok: true },
+      items: [
+        { id: 'i1', status: 'succeeded' },
+        { id: 'i2', status: 'unknown' },
+      ],
+    });
+    await seed(surface(), operation('commit', 'pending'), task(null));
+    await h.host.lifecycle.runOutbox();
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'unknown',
+      errorCode: 'OUTCOME_UNKNOWN',
+      items: [
+        { id: 'i1', status: 'succeeded' },
+        { id: 'i2', status: 'unknown' },
+      ],
+    });
+    expect((await read((tx) => tx.getSurface(SCOPE, 'sf_1')))?.status).toBe('uncertain');
+  });
+
+  it('逐项显式为空：权威状态是失败，卡片回到开放', async () => {
+    const h = await setup({ status: 'succeeded', receipt: { ok: true }, items: [] });
+    await seed(surface(), operation('commit', 'pending'), task(null));
+    await h.host.lifecycle.runOutbox();
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'failed' });
+    expect((await read((tx) => tx.getSurface(SCOPE, 'sf_1')))?.status).toBe('open');
+  });
+
+  it('没有逐项结果时顶层状态仍是权威', async () => {
+    const h = await setup({ status: 'succeeded', receipt: { ok: true } });
+    await seed(surface(), operation('commit', 'pending'), task(null));
+    await h.host.lifecycle.runOutbox();
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'succeeded',
+      statusVersion: 2,
+    });
+    expect((await read((tx) => tx.getSurface(SCOPE, 'sf_1')))?.status).toBe('submitted');
+  });
+
+  it('恢复时逐项证据优先：顶层未知但逐项已成功，按逐项汇总结算且不补做', async () => {
+    const h = await setup();
+    const executed: string[] = [];
+    h.host.providers.registerProvider({
+      providerId: 'erp2',
+      bindings: [{ ...TERMINAL, actionId: 'commit2', providerId: 'erp2' }],
+      port: {
+        async execute(context) {
+          executed.push(context.downstreamRequestId);
+          return { status: 'unknown' };
+        },
+        async reconcile() {
+          return { status: 'unknown', items: [{ id: 'i1', status: 'succeeded' }] };
+        },
+      },
+    });
+    await seed(surface('uncertain'), operation('commit2', 'unknown'), task(NOW - 1));
+    await h.host.lifecycle.reconcile();
+    expect(executed).toEqual([]);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'succeeded',
+      statusVersion: 3,
+      items: [{ id: 'i1', status: 'succeeded' }],
+    });
+    expect((await read((tx) => tx.getSurface(SCOPE, 'sf_1')))?.status).toBe('submitted');
+  });
+
+  it('恢复时逐项里有未知：状态保持未知，逐项证据写回账本且不发重复通知', async () => {
+    const h = await setup();
+    h.host.providers.registerProvider({
+      providerId: 'erp2',
+      bindings: [{ ...TERMINAL, actionId: 'commit2', providerId: 'erp2' }],
+      port: {
+        async execute() {
+          return { status: 'unknown' };
+        },
+        async reconcile() {
+          return { status: 'unknown', items: [{ id: 'i1', status: 'succeeded' }, { id: 'i2', status: 'unknown' }] };
+        },
+      },
+    });
+    await seed(surface('uncertain'), operation('commit2', 'unknown'), task(NOW - 1));
+    await h.host.lifecycle.reconcile();
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'unknown',
+      statusVersion: 2,
+      items: [
+        { id: 'i1', status: 'succeeded' },
+        { id: 'i2', status: 'unknown' },
+      ],
+    });
+    expect((await read((tx) => tx.getSurface(SCOPE, 'sf_1')))?.status).toBe('uncertain');
+    // 只有内部逐项证据变化：不发公开回执通知，也不递增版本
+    expect(h.events).toEqual([]);
+  });
+
+  it('恢复时公开回执正文确有变化：递增状态版本让控制器认到新正文', async () => {
+    const h = await setup();
+    h.host.providers.registerProvider({
+      providerId: 'erp3',
+      bindings: [{ ...TERMINAL, actionId: 'commit3', providerId: 'erp3' }],
+      port: {
+        async execute() {
+          return { status: 'unknown' };
+        },
+        async reconcile() {
+          return { status: 'unknown', receipt: { applied: false }, items: [{ id: 'i1', status: 'unknown' }] };
+        },
+      },
+    });
+    await seed(surface('uncertain'), operation('commit3', 'unknown'), task(NOW - 1));
+    await h.host.lifecycle.reconcile();
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'unknown',
+      statusVersion: 3,
+      receipt: { applied: false },
+    });
+    expect(h.events).toEqual([
+      { type: 'ui_operation', surfaceId: 'sf_1', revision: 2, operationId: OPERATION, statusVersion: 3 },
+    ]);
+  });
+});
+
+describe('首次执行前的会话复核', () => {
+  /** 查证用提供方：对账只按原操作号查，判定不了时保持未知。 */
+  function verifyingProvider(h: Harness, verdict: ProviderResult): { calls: string[] } {
+    const calls: string[] = [];
+    h.host.providers.registerProvider({
+      providerId: 'erp2',
+      bindings: [{ ...TERMINAL, actionId: 'commit2', providerId: 'erp2' }],
+      port: {
+        async execute(context) {
+          calls.push(`execute:${context.downstreamRequestId}`);
+          return { status: 'succeeded', receipt: { applied: true } };
+        },
+        async reconcile(context) {
+          calls.push(`reconcile:${context.downstreamRequestId}`);
+          return verdict;
+        },
+      },
+    });
+    return { calls };
+  }
+  it('会话失权：固定 tool 不再执行，操作按失权失败', async () => {
+    const h = await setup();
+    const checked: string[] = [];
+    const lifecycle = new OperationLifecycle(h.host.service.context, {
+      sessionVisible: async (sessionId) => {
+        checked.push(sessionId);
+        return false;
+      },
+    });
+    await seed(surface(), operation('commit', 'pending'), task(null));
+    await lifecycle.runOutbox();
+    expect(checked).toEqual([SESSION]);
+    expect(h.executed).toEqual([]);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'failed',
+      errorCode: 'ACCESS_DENIED',
+    });
+  });
+
+  it('会话失权：agent 消息不再投递', async () => {
+    const h = await setup();
+    const lifecycle = new OperationLifecycle(h.host.service.context, { sessionVisible: async () => false });
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, VERSIONED_DIGEST), task(null));
+    await lifecycle.runOutbox();
+    expect(h.agent.attempts).toBe(0);
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'failed',
+      errorCode: 'ACCESS_DENIED',
+    });
+  });
+
+  it('已在途的未知投递：失权后仍只读核对，不投递也不改状态', async () => {
+    const h = await setup();
+    const lifecycle = new OperationLifecycle(h.host.service.context, { sessionVisible: async () => false });
+    await seed(surface('open'), operation('analyze', 'unknown', { message: MESSAGE }, VERSIONED_DIGEST), task(NOW - 1));
+    await lifecycle.reconcile();
+    expect(h.agent.attempts).toBe(0);
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'unknown',
+      statusVersion: 2,
+    });
+  });
+
+  it('已在途的未知业务动作：失权后仍按原操作号对账，不重发', async () => {
+    const h = await setup();
+    const lifecycle = new OperationLifecycle(h.host.service.context, { sessionVisible: async () => false });
+    await seed(surface('uncertain'), operation('commit', 'unknown'), task(NOW - 1));
+    await lifecycle.reconcile();
+    expect(h.executed).toEqual([]);
+    expect(h.reconciled).toEqual([OPERATION]);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'failed',
+      statusVersion: 3,
+    });
+  });
+
+  it('过期重领的固定 tool：只按原号查证，不执行也不重发', async () => {
+    const h = await setup();
+    const { calls } = verifyingProvider(h, { status: 'unknown', receipt: { code: 'OUTCOME_UNKNOWN' } });
+    const lifecycle = new OperationLifecycle(h.host.service.context, { sessionVisible: async () => false });
+    // 领取过且租约已过期：前一持有人可能已经执行
+    await seed(surface(), operation('commit2', 'pending'), task(NOW - 1));
+    await lifecycle.runOutbox();
+    expect(calls).toEqual([`reconcile:${OPERATION}`]);
+    expect(h.executed).toEqual([]);
+    // 判定不了就保持未知：卡片留在待核对，不因失权重开
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'unknown',
+      errorCode: 'OUTCOME_UNKNOWN',
+    });
+    expect((await read((tx) => tx.getSurface(SCOPE, 'sf_1')))?.status).toBe('uncertain');
+  });
+
+  it('过期重领的 agent 投递：失权时不投递也不判定失败，等只读核对', async () => {
+    const h = await setup();
+    const lifecycle = new OperationLifecycle(h.host.service.context, { sessionVisible: async () => false });
+    await seed(surface('open'), operation('analyze', 'pending', { message: MESSAGE }, VERSIONED_DIGEST), task(NOW - 1));
+    await lifecycle.runOutbox();
+    expect(h.agent.attempts).toBe(0);
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'unknown',
+      errorCode: 'OUTCOME_UNKNOWN',
+    });
+    // 已可能发出的投递只按原号核对：命中日志即结算成功，仍不重发
+    h.agent.log.add(MESSAGE.id);
+    await lifecycle.reconcile();
+    expect(h.agent.delivered).toBe(0);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'succeeded',
+      statusVersion: 3,
+    });
+  });
+
+  it('复核不可用：首次领取直接拒绝，过期重领只按原号查证', async () => {
+    const first = await setup();
+    const firstLifecycle = new OperationLifecycle(first.host.service.context, {
+      sessionVisible: async () => {
+        throw new Error('授权服务不可用');
+      },
+    });
+    await seed(surface(), operation('commit', 'pending'), task(null));
+    await firstLifecycle.runOutbox();
+    expect(first.executed).toEqual([]);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'failed',
+      errorCode: 'HOST_UNAVAILABLE',
+    });
+
+    const again = await setup();
+    const { calls } = verifyingProvider(again, { status: 'unknown', receipt: { code: 'OUTCOME_UNKNOWN' } });
+    const againLifecycle = new OperationLifecycle(again.host.service.context, {
+      sessionVisible: async () => {
+        throw new Error('授权服务不可用');
+      },
+    });
+    await seed(surface(), operation('commit2', 'pending'), task(NOW - 1));
+    await againLifecycle.runOutbox();
+    expect(again.executed).toEqual([]);
+    expect(calls).toEqual([`reconcile:${OPERATION}`]);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'unknown',
+      errorCode: 'OUTCOME_UNKNOWN',
+    });
+  });
+
+  it('崩溃窗口：首次执行下游已受理但未写回，仍有授权的重领只查证不重复执行', async () => {
+    const h = await setup();
+    const { calls } = verifyingProvider(h, { status: 'succeeded', receipt: { applied: true } });
+    const lifecycle = new OperationLifecycle(h.host.service.context, { sessionVisible: async () => true });
+    await seed(surface(), operation('commit2', 'pending'), task(null));
+    if (store === null) throw new Error('存储未打开');
+    // 模拟崩溃：下游已受理，但写回事务失败，什么都没落库
+    const original = store.transaction.bind(store);
+    let crashed = false;
+    store.transaction = ((...args: Parameters<typeof original>) => {
+      if (calls.length > 0 && !crashed) {
+        crashed = true;
+        throw new Error('崩溃：写回失败');
+      }
+      return original(...args);
+    }) as typeof store.transaction;
+    await expect(lifecycle.runOutbox()).rejects.toThrow('崩溃');
+    expect(calls).toEqual([`execute:${OPERATION}`]);
+    // 崩溃后操作仍是待执行，任务仍被持有
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'pending', statusVersion: 1 });
+    expect(await read((tx) => tx.getOutboxTask(task(null)))).toMatchObject({ attempt: 1, claimEpoch: 1, completedAt: null });
+    // 租约过期后重领：授权仍在，但只按原号查证，不再执行
+    clock += 60_001;
+    await lifecycle.runOutbox();
+    expect(calls).toEqual([`execute:${OPERATION}`, `reconcile:${OPERATION}`]);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'succeeded',
+      statusVersion: 2,
+      receipt: { applied: true },
+    });
+    expect((await read((tx) => tx.getSurface(SCOPE, 'sf_1')))?.status).toBe('submitted');
+  });
+});
+
 describe('崩溃恢复', () => {
-  it('幂等下游的待执行操作在租约过期后补做一次', async () => {
+  it('幂等下游的待执行操作在租约过期后不补做，只按原操作号查证', async () => {
     const h = await setup();
     await seed(surface(), operation('commit', 'pending'), task(NOW - 1));
     await h.host.lifecycle.reconcile();
-    expect(h.executed).toEqual([OPERATION]);
-    expect((await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION)))?.status).toBe('succeeded');
-    expect((await read((tx) => tx.getSurface(SCOPE, 'sf_1')))?.status).toBe('submitted');
+    expect(h.executed).toEqual([]);
+    expect(h.reconciled).toEqual([OPERATION]);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'failed',
+      statusVersion: 2,
+      receipt: { applied: false },
+    });
+    expect((await read((tx) => tx.getSurface(SCOPE, 'sf_1')))?.status).toBe('open');
   });
 
   it('没有 outbox 行的待执行操作重新登记后执行', async () => {
@@ -547,12 +881,35 @@ describe('版本门控与 legacy 恢复', () => {
     expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'unknown', statusVersion: 2 });
   });
 
-  it('tool 动作不受版本门控影响：旧摘要照常补做与对账', async () => {
+  it('tool 动作不受版本门控影响：旧摘要照常执行与对账', async () => {
     const h = await setup();
-    await seed(surface(), operation('commit', 'pending', null, LEGACY_DIGEST), task(NOW - 1));
+    await seed(surface(), operation('commit', 'pending', null, LEGACY_DIGEST), task(null));
     await h.host.lifecycle.reconcile();
     expect(h.executed).toEqual([OPERATION]);
     expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({ status: 'succeeded' });
+  });
+
+  it('旧摘要的待执行 tool 操作：首次领取失权直接拒绝，过期重领只按原号查证', async () => {
+    const first = await setup();
+    const firstLifecycle = new OperationLifecycle(first.host.service.context, { sessionVisible: async () => false });
+    await seed(surface(), operation('commit', 'pending', null, LEGACY_DIGEST), task(null));
+    await firstLifecycle.reconcile();
+    expect(first.executed).toEqual([]);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'failed',
+      errorCode: 'ACCESS_DENIED',
+    });
+
+    const again = await setup();
+    const againLifecycle = new OperationLifecycle(again.host.service.context, { sessionVisible: async () => false });
+    await seed(surface(), operation('commit', 'pending', null, LEGACY_DIGEST), task(NOW - 1));
+    await againLifecycle.reconcile();
+    expect(again.executed).toEqual([]);
+    expect(again.reconciled).toEqual([OPERATION]);
+    expect(await read((tx) => tx.getOperation(SCOPE, 'sf_1', OPERATION))).toMatchObject({
+      status: 'failed',
+      receipt: { applied: false },
+    });
   });
 });
 
