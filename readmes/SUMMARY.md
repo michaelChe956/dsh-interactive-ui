@@ -18,6 +18,10 @@
 * [从后端 API 到 MCP](mcp.md)
 * [幼儿园完整案例](kindergarten.md)
 
+## 高级功能
+
+* [分阶段动态表单](advanced.md)
+
 ## 布局组件
 
 * [Stack 堆叠布局](components/Stack.md)

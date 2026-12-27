@@ -40,6 +40,7 @@
 3. [写业务 Skill](skills.md)：告诉 Agent 何时生成卡片、何时调用工具、什么时候应该停下来；每个组件页都提供 JSON、业务 Skill 片段和 Coding Agent 指令三种示例。
 4. [接入 MCP](mcp.md)：让已有后端负责校验权限、保存记录、查询结果，避免重复写入。
 5. [跑通幼儿园案例](kindergarten.md)：在同一会话中完成新生登记、只读查看和家长通知。
+6. [使用高级功能](advanced.md)：用业务 MCP 驱动分阶段表单，每一阶段拿到新 schema 后再建卡，并了解 Form 初值类型的严格校验。
 
 ## 按任务找组件
 
@@ -50,5 +51,6 @@
 | 采集用户输入 | [Choice](components/Choice.md)、[TextInput](components/TextInput.md)、[NumberInput](components/NumberInput.md)、[DateInput](components/DateInput.md)、[Form](components/Form.md) |
 | 处理附件引用 | [FileList](components/FileList.md)、[FileUpload](components/FileUpload.md) |
 | 展示问题、执行操作、反馈结果 | [Issues](components/Issues.md)、[ActionBar](components/ActionBar.md)、[Button](components/Button.md)、[Receipt](components/Receipt.md) |
+| 编排多阶段确认与动态字段 | [高级功能：分阶段动态表单](advanced.md) |
 
 这份手册对应 [npm 0.1.1](https://www.npmjs.com/package/@cadence-aria/dsh-iu-plugin/v/0.1.1) 和官方 DSH `0.2.2-rc.3`。示例使用合成数据。请勿在示例中填写真实个人信息、密码或令牌。
