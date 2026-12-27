@@ -214,6 +214,14 @@ export class FakeSurfaceController {
     return unused('endComposition');
   }
 
+  /** 取消组字：清掉组字状态，不写入任何文字。 */
+  cancelComposition(path: string): void {
+    if (this.flags.composing !== path) {
+      return;
+    }
+    this.update({ composing: null, composingText: null });
+  }
+
   blur(...args: Parameters<Real['blur']>): ValueOf<'blur'> {
     void args;
     unused('blur');

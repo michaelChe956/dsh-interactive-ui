@@ -7,7 +7,7 @@
  * 已改标记跟随控制器的权威状态：外壳发放人工保护路径，单项还原、全量还原与远端撤掉保护都即时反映；
  * 宿主保存后没有带回保护标志时，只要字段上还是本人写的值就保留。
  */
-import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
 import { canonicalize, type Component, type FieldMeta } from '@iui/protocol';
 import {
   HumanTouchedContext,
@@ -519,6 +519,40 @@ export function PushButton({
 
 // ---------- 控件 ----------
 
+/**
+ * 组字控件与外壳之间的归属登记：谁开始组字，谁才有资格取消这次组字。
+ * 同一地址上可能同时挂着几个控件（远端只隐藏其中一个时），别的控件卸载与这次组字无关。
+ */
+export interface CompositionOwnership {
+  /** 控件开始组字：登记这个控件实例是这次组字的主人。 */
+  claim(path: string, owner: number): void;
+  /** 控件卸载：只有这次组字的主人才取消它。 */
+  release(path: string, owner: number): void;
+}
+
+export const CompositionOwnershipContext = createContext<CompositionOwnership | null>(null);
+
+/** 控件实例的组字归属号：每次挂载一个。 */
+let ownerSeq = 0;
+
+/**
+ * 控件与这次组字的关系：开始组字时登记自己是主人，卸载时只有主人自己才取消这次组字。
+ * 编辑器不在树上就没有 composition-end，控制器会一直把该地址当作组字中；
+ * 取消只清状态，不写入任何文字，已经确认的草稿不受影响。
+ */
+function useCompositionOwnership(field: FieldBridge): { claim(): void } {
+  const [owner] = useState(() => ++ownerSeq);
+  const ownership = useContext(CompositionOwnershipContext);
+  const path = field.path;
+  useEffect(
+    () => () => {
+      ownership?.release(path, owner);
+    },
+    [ownership, path, owner],
+  );
+  return { claim: () => ownership?.claim(path, owner) };
+}
+
 type ChangeEvent = FormEvent<HTMLInputElement | HTMLTextAreaElement>;
 
 interface ControlProps {
@@ -542,6 +576,7 @@ interface TextProps extends ControlProps {
 function useTextInput(field: FieldBridge, source: string, commit: (text: string) => void) {
   const [draft, setDraft] = useState(source);
   const [synced, setSynced] = useState(source);
+  const { claim } = useCompositionOwnership(field);
   // 外部换了值（远端更新、还原）时让草稿跟上；本人输入后切片与草稿一致，不触发。
   if (source !== synced) {
     setSynced(source);
@@ -554,6 +589,7 @@ function useTextInput(field: FieldBridge, source: string, commit: (text: string)
     handlers: {
       onCompositionStart: () => {
         composing.current = true;
+        claim();
         field.emit({ type: 'composition-start', path: field.path });
       },
       onCompositionUpdate: (event: ChangeEvent) => {
@@ -722,6 +758,7 @@ export function EditSpan({ field, id, labelId, slot, value, required, placeholde
       ? value.filter(isText).join(LIST_SEPARATOR)
       : ''
     : textOf(value);
+  const { claim } = useCompositionOwnership(field);
   // 被拒的原文优先于切片里的旧值。
   const shown = field.refused === undefined ? source : field.refused.text;
   const ref = useRef<HTMLSpanElement>(null);
@@ -781,7 +818,10 @@ export function EditSpan({ field, id, labelId, slot, value, required, placeholde
           event.currentTarget.blur();
         }
       }}
-      onCompositionStart={() => field.emit({ type: 'composition-start', path: field.path })}
+      onCompositionStart={() => {
+        claim();
+        field.emit({ type: 'composition-start', path: field.path });
+      }}
       onCompositionUpdate={(event) => field.emit({ type: 'composition-update', path: field.path, text: event.currentTarget.textContent ?? '' })}
       onCompositionEnd={(event) => {
         const raw = event.currentTarget.textContent ?? '';

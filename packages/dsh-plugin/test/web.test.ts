@@ -15,7 +15,7 @@ import { openHostStore, type HostStore } from '../src/host/sqlite.js';
 import { createProviderHost, type ProviderDefinition } from '../src/host/provider.js';
 import { deliveryMessageId, scopeOf, type DeliveryMessage, type DeliveryTarget } from '../src/host/service.js';
 import { PRESENT_TOOL, isRootCall, registerTools, type CommandContext, type ToolDefinition, type ToolRunContext } from '../src/tools.js';
-import { createWebHost, type WebHost, type WebHostOptions } from '../src/host/web.js';
+import { mountWeb, type WebHost, type WebHostOptions } from '../src/host/web.js';
 import type { OperationRecord } from '../src/host/operations.js';
 
 const SESSION = 'session-1';
@@ -88,16 +88,77 @@ function contextOf(sessionId = SESSION, callId = CALL, subagent = false): Comman
   return { callId, rootCallId: undefined, toolName: PRESENT_TOOL, sessionId, sessionIsSubagent: subagent, signal: undefined };
 }
 
-async function setup(options: Partial<WebHostOptions> = {}): Promise<{ host: WebHost; agent: FakeAgent }> {
+/**
+ * 假 DSH 宿主：按锁版形状提供连接准入与会话持久层。
+ *
+ * connection.admit(req) 返回 Peer 或拒绝；sessionPersistence.stat(id) 返回可见普通会话的元数据，
+ * 会话被移除时返回 undefined。两种属性形状都给：ctx.get('connection') 与 ctx.connection 同源。
+ */
+class FakeHostCtx {
+  /** 持久层里仍可见的会话。 */
+  readonly visibleSessions = new Set<string>();
+
+  readonly connection = {
+    admit: (request: { readonly headers: Record<string, string | string[] | undefined> }):
+      | { readonly peer: { readonly principal: { readonly kind: string } } }
+      | { readonly rejection: 401 | 403 } => {
+      const who = request.headers['x-peer'];
+      // 没有有效凭据：连接层直接拒绝
+      if (who === 'anon') return { rejection: 401 };
+      // 有凭据但不是主人：准入通过，身份不是 owner
+      if (who === 'guest') return { peer: { principal: { kind: 'guest' } } };
+      return { peer: { principal: { kind: 'owner' } } };
+    },
+  };
+
+  readonly sessionPersistence = {
+    stat: async (id: string): Promise<{ header: Record<string, unknown> } | undefined> =>
+      this.visibleSessions.has(id) ? { header: { id, cwd: '/tmp/iui-work' } } : undefined,
+  };
+
+  readonly ctx = {
+    get: (name: string): unknown => {
+      if (name === 'connection') return this.connection;
+      if (name === 'sessionPersistence') return this.sessionPersistence;
+      return undefined;
+    },
+    // 宿主挂载只登记监听器：用不到具体实现，给出可撤销的占位句柄即可
+    on: (): (() => void) => () => undefined,
+  };
+
+  constructor(visible: readonly string[]) {
+    this.visibleSessions.clear();
+    for (const id of visible) this.visibleSessions.add(id);
+    // 两种属性形状：ctx.connection 与 ctx.get('connection') 指向同一个服务
+    Object.assign(this.ctx, { connection: this.connection, sessionPersistence: this.sessionPersistence });
+  }
+
+  /** 会话从持久层消失：此后按撤权处理。 */
+  removeSession(id: string): void {
+    this.visibleSessions.delete(id);
+  }
+}
+
+async function setup(
+  options: Partial<WebHostOptions> = {},
+): Promise<{ host: WebHost; agent: FakeAgent; ctx: FakeHostCtx }> {
   store = await openHostStore({ file: join(dir, 'interactive-ui.sqlite') });
   const agent = new FakeAgent();
-  const host = createWebHost({
+  const ctx = new FakeHostCtx([SESSION, OTHER_SESSION]);
+  let created: WebHost | undefined;
+  mountWeb(ctx.ctx as never, {
     store,
     providers: createProviderHost(),
-    deliveryTarget: (sessionId) => (sessionId === SESSION && agent.active ? agent : undefined),
+    deliveryTarget: (sessionId: string) => (sessionId === SESSION && agent.active ? agent : undefined),
+    // 准入判据不给：宿主从上下文里的连接层与持久层取真实判定
     ...options,
+    onReady: (host: WebHost) => {
+      created = host;
+      options.onReady?.(host);
+    },
   });
-  return { host, agent };
+  if (created === undefined) throw new Error('宿主应当已经就绪');
+  return { host: created, agent, ctx };
 }
 
 interface CapturedResponse {
@@ -200,6 +261,22 @@ async function publishedCard(host: WebHost, args: Record<string, unknown> = pres
 function errorOf(response: CapturedResponse): IUIError {
   const body = response.json() as { error: IUIError };
   return body.error;
+}
+
+/** 等到条件成立；超时按失败处理。 */
+async function until(condition: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('等待条件超时');
+}
+
+/** 读一张卡片：走宿主真实的路由入口。 */
+async function read(host: WebHost, sessionId: string, surfaceId: string, headers: Record<string, string> = {}): Promise<CapturedResponse> {
+  const response = capture();
+  await host.handle(request('GET', `${base(sessionId)}/${surfaceId}`, { headers }), response.response, async () => undefined);
+  return response;
 }
 
 describe('命令接收方', () => {
@@ -395,6 +472,147 @@ describe('Web 准入', () => {
     const response = capture();
     await host.handle(request('DELETE', `${base()}/${surfaceId}`, { headers: BROWSER_WRITE_HEADERS }), response.response, async () => undefined);
     expect(response.status()).toBe(405);
+  });
+});
+
+describe('原生会话授权', () => {
+  it('owner 能读到持久层里仍可见的冷历史卡片', async () => {
+    const { host, agent, ctx } = await setup();
+    const surfaceId = await publishedCard(host);
+    // 冷历史：会话在持久层仍可见，但已经没有活着的会话对象
+    agent.active = false;
+    expect(ctx.visibleSessions.has(SESSION)).toBe(true);
+    const response = await read(host, SESSION, surfaceId);
+    expect(response.status()).toBe(200);
+    expect((response.json() as { snapshot: SurfaceSnapshot }).snapshot.surfaceId).toBe(surfaceId);
+  });
+
+  it('非 owner 的请求读不到卡片，也不泄露卡片是否存在', async () => {
+    const { host } = await setup();
+    const surfaceId = await publishedCard(host);
+    for (const who of ['guest', 'anon']) {
+      const denied = await read(host, SESSION, surfaceId, { 'x-peer': who });
+      expect(denied.status(), who).toBe(403);
+      expect(errorOf(denied).code).toBe('ACCESS_DENIED');
+      expect(denied.text()).not.toContain(surfaceId);
+    }
+  });
+
+  it('宿主没有连接层与持久层服务时受控拒绝，不放行', async () => {
+    await setup();
+    if (store === null) throw new Error('存储未打开');
+    const bare = {
+      get: (): unknown => undefined,
+      on: (): (() => void) => () => undefined,
+    };
+    let created: WebHost | undefined;
+    mountWeb(bare as never, {
+      store,
+      providers: createProviderHost(),
+      onReady: (host) => {
+        created = host;
+      },
+    });
+    if (created === undefined) throw new Error('宿主应当已经就绪');
+    const response = capture();
+    await created.handle(request('GET', `${base()}/surf_missing`), response.response, async () => undefined);
+    expect(response.status()).toBe(503);
+    expect(errorOf(response).code).toBe('HOST_UNAVAILABLE');
+  });
+
+  it('持久会话被移除后，读、预检、动作与旧回执一律拒绝', async () => {
+    const { host, ctx } = await setup();
+    const surfaceId = await publishedCard(host);
+    const path = `${base()}/${surfaceId}`;
+    // 先留下一条已受理的操作与确认引用
+    const prepare = capture();
+    await host.handle(
+      request('POST', `${path}/prepare`, { body: JSON.stringify({ actionId: 'analyze', baseRevision: 1, input: {} }), headers: BROWSER_WRITE_HEADERS }),
+      prepare.response,
+      async () => undefined,
+    );
+    expect(prepare.status()).toBe(200);
+    const confirmationRef = (prepare.json() as { confirmationRef: string }).confirmationRef;
+    const execute = capture();
+    await host.handle(
+      request('POST', `${path}/actions`, { body: JSON.stringify({ operationId: 'op_000000000000000000000030', actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef }), headers: BROWSER_WRITE_HEADERS }),
+      execute.response,
+      async () => undefined,
+    );
+    expect(execute.status()).toBe(200);
+
+    // 撤权：持久层里不再有这个会话
+    ctx.removeSession(SESSION);
+
+    const surface = await read(host, SESSION, surfaceId);
+    expect(surface.status()).toBe(404);
+    expect(errorOf(surface).code).toBe('ACCESS_DENIED');
+
+    const prepareAgain = capture();
+    await host.handle(
+      request('POST', `${path}/prepare`, { body: JSON.stringify({ actionId: 'analyze', baseRevision: 1, input: {} }), headers: BROWSER_WRITE_HEADERS }),
+      prepareAgain.response,
+      async () => undefined,
+    );
+    expect(prepareAgain.status()).toBe(404);
+    expect(errorOf(prepareAgain).code).toBe('ACCESS_DENIED');
+
+    const action = capture();
+    await host.handle(
+      request('POST', `${path}/actions`, { body: JSON.stringify({ operationId: 'op_000000000000000000000031', actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef }), headers: BROWSER_WRITE_HEADERS }),
+      action.response,
+      async () => undefined,
+    );
+    expect(action.status()).toBe(404);
+    expect(errorOf(action).code).toBe('ACCESS_DENIED');
+
+    const receipt = capture();
+    await host.handle(request('GET', `${path}/operations/op_000000000000000000000030`), receipt.response, async () => undefined);
+    expect(receipt.status()).toBe(404);
+    expect(errorOf(receipt).code).toBe('ACCESS_DENIED');
+    // 旧回执不泄露：拒绝的应答里没有操作号
+    expect(receipt.text()).not.toContain('op_000000000000000000000030');
+    // 撤权后也不泄露卡片是否存在
+    expect(receipt.text()).not.toContain(surfaceId);
+
+    // 撤权只影响这个会话：另一个仍可见的会话照常可读
+    const otherId = await publishedCard(host, presentArgs(), OTHER_SESSION);
+    const other = await read(host, OTHER_SESSION, otherId);
+    expect(other.status()).toBe(200);
+  });
+
+  it('撤权后已打开的事件流不再推送并关闭', async () => {
+    const { host, ctx } = await setup();
+    const surfaceId = await publishedCard(host);
+    const stream = capture();
+    const handle = host.handle(
+      request('GET', `/api/interactive-ui/v1/sessions/${SESSION}/events`),
+      stream.response,
+      async () => undefined,
+    );
+    await until(() => stream.headers()['content-type'] !== undefined);
+    expect(stream.headers()['content-type']).toContain('text/event-stream');
+    const before = stream.frames().length;
+
+    ctx.removeSession(SESSION);
+    // 直接改领域状态触发通知：HTTP 入口此时已拒绝，通知本身仍会发生
+    await host.service.save(SESSION, surfaceId, {
+      baseRevision: 1,
+      mutationId: 'mut_revoked',
+      changes: [{ op: 'set', path: '/period', value: '30d' }],
+    });
+    // 失权后事件流复验可见性：不通过就关闭，不再补发
+    await until(() => stream.response.writableEnded);
+    expect(stream.frames().length).toBe(before);
+
+    // 关闭之后再有通知：不再推送任何帧
+    await host.service.save(SESSION, surfaceId, {
+      baseRevision: 2,
+      mutationId: 'mut_revoked_2',
+      changes: [{ op: 'set', path: '/period', value: '7d' }],
+    });
+    expect(stream.frames().length).toBe(before);
+    await handle;
   });
 });
 
@@ -619,6 +837,32 @@ describe('准备与执行', () => {
     expect(agent.delivered).toHaveLength(1);
   });
 
+  it('动作已不可用但卡与会话仍可见时，同一操作号仍按原回执重放，不重新授权', async () => {
+    const { host, agent } = await setup();
+    const surfaceId = await publishedCard(host);
+    const { confirmationRef } = await prepared(host, surfaceId);
+    const command = { operationId: 'op_000000000000000000000006', actionId: 'analyze', baseRevision: 1, input: {}, confirmationRef };
+    const path = `${base()}/${surfaceId}/actions`;
+    const first = capture();
+    await host.handle(request('POST', path, { body: JSON.stringify(command), headers: BROWSER_WRITE_HEADERS }), first.response, async () => undefined);
+    expect(first.status()).toBe(200);
+    await host.lifecycle.runOutbox();
+    expect(agent.delivered).toHaveLength(1);
+
+    // 卡片关闭：动作不再可用，卡与会话本身仍可见
+    await host.sink.accept(
+      { tool: 'ui_close', args: { surfaceId, baseRevision: 1, reason: '分析完成' } },
+      { ...contextOf(SESSION, 'call-close-2'), toolName: 'ui_close' },
+    );
+    const replay = capture();
+    await host.handle(request('POST', path, { body: JSON.stringify(command), headers: BROWSER_WRITE_HEADERS }), replay.response, async () => undefined);
+    expect(replay.status()).toBe(200);
+    expect(replay.json()).toMatchObject({ operationId: command.operationId });
+    // 重放不再执行一次
+    await host.lifecycle.runOutbox();
+    expect(agent.delivered).toHaveLength(1);
+  });
+
   it('会话不活跃时投递被拒绝并说明要先恢复会话', async () => {
     const { host, agent } = await setup();
     const surfaceId = await publishedCard(host);
@@ -772,8 +1016,7 @@ describe('事件通知', () => {
       stream.response,
       async () => undefined,
     );
-    await Promise.resolve();
-    await Promise.resolve();
+    await until(() => stream.headers()['content-type'] !== undefined);
     expect(stream.headers()['content-type']).toContain('text/event-stream');
     const before = stream.frames().length;
     const saved = capture();

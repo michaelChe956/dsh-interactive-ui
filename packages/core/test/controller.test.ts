@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_LIMITS, canonicalize } from '@iui/protocol';
-import type { Capabilities, Change, SurfaceSnapshot } from '@iui/protocol';
+import type { Capabilities, Change, Mutation, SurfaceId, SurfaceSnapshot } from '@iui/protocol';
 
 import { SurfaceController, type ControllerOptions, type SaveResult } from '../src/index.js';
 import { checkRepresentable, cloneRepresentable } from '../src/catalog.js';
@@ -121,6 +121,17 @@ function setup(params: {
   }
   const controller = new SurfaceController(host, snapshot, options);
   return { controller, host, clock };
+}
+
+/** 同步抛错的宿主替身：端口在首次调用栈里就抛错，不产生异步回包。 */
+class SyncThrowHost extends FakeHost {
+  /** 物理写尝试次数。 */
+  attempts = 0;
+
+  override save(surfaceId: SurfaceId, mutation: Mutation): Promise<SurfaceSnapshot> {
+    this.attempts += 1;
+    throw { code: 'INVALID_FIELD', message: '同步抛错' };
+  }
 }
 
 /** 等订阅首次看到目标公开状态，断言仍在测试主体执行。 */
@@ -1726,6 +1737,55 @@ describe('草稿控制器', () => {
     expect(controller.data.note).toBe('甲');
   });
 
+  it('2-唯一未结批：同 tick 确认全量后外部 flush 抢先，不并发第二笔也不丢待编辑', async () => {
+    const { controller, host } = setup();
+    host.holdSaves = true;
+
+    controller.edit('/note', '甲');
+    const request = controller.requestResetAll();
+    // 同 tick：确认先挂起等待，外部同步的 flush 立刻把待发差量发成一笔物理写。
+    const confirming = controller.confirmResetAll(request);
+    const flushing = controller.flush();
+    await host.waitForSave();
+    // 只有外部 flush 那一笔物理写：整卡批不与它并发。
+    expect(host.saveCalls).toHaveLength(1);
+
+    // 外部写成功落地：卡片版本前进，待编辑保留在已保存值里。
+    host.releaseSave(0);
+    const flushed = await flushing;
+    expect(flushed.ok).toBe(true);
+
+    const confirmed = await confirming;
+    expect(confirmed.ok).toBe(false);
+    expect(confirmed.error?.code).toBe('CONFIRMATION_STALE');
+    expect(host.saveCalls).toHaveLength(1);
+    expect(host.maxConcurrentSaves).toBe(1);
+    expect(controller.data.note).toBe('甲');
+  });
+
+  it('2-唯一未结批：同 tick 确认全量遇外部 flush 超时，按原号拒绝且不并发', async () => {
+    const { controller, host } = setup();
+    host.holdSaves = true;
+
+    controller.edit('/note', '甲');
+    const request = controller.requestResetAll();
+    const confirming = controller.confirmResetAll(request);
+    const flushing = controller.flush();
+    await host.waitForSave();
+    expect(host.saveCalls).toHaveLength(1);
+
+    // 外部写结果不明：整卡批按原有结算语义拒绝，不另起新批。
+    host.rejectSave(0, { code: 'TIMEOUT', message: '结果不明' });
+    await flushing;
+    const confirmed = await confirming;
+    expect(confirmed.ok).toBe(false);
+    expect(confirmed.error?.code).toBe('OUTCOME_UNKNOWN');
+    expect(host.saveCalls).toHaveLength(1);
+    expect(host.maxConcurrentSaves).toBe(1);
+    expect(controller.inFlight).not.toBeNull();
+    expect(controller.data.note).toBe('甲');
+  });
+
   it('2-唯一未结批：冲突处置等待中的在途批次超时后不重放也不丢弃', async () => {
     const { controller, host } = setup();
     host.holdSaves = true;
@@ -2319,6 +2379,88 @@ describe('草稿控制器', () => {
     expect(results.filter((result) => result.ok)).toHaveLength(1);
     const failed = results.find((result) => !result.ok);
     expect(failed?.error?.code).toBe('CONFIRMATION_STALE');
+  });
+
+  it('8-令牌：签发版本已失效且另有在途写者时立即作废，不被结果不明吞掉', async () => {
+    const { controller, host } = setup();
+    host.holdSaves = true;
+
+    controller.edit('/note', '甲');
+    const request = controller.requestResetAll();
+
+    // 第一笔写成功落地：卡片版本前进，签发记录里的版本已失效。
+    const flushing = controller.flush();
+    await host.waitForSave();
+    host.releaseSave(0);
+    await flushing;
+    expect(controller.snapshot.revision).toBe(8);
+
+    // 第二笔在途：它若超时会被判成结果不明。
+    controller.edit('/count', 2);
+    const secondFlush = controller.flush();
+    await host.waitForSave();
+    expect(host.saveCalls).toHaveLength(2);
+
+    let settled = false;
+    const confirming = controller.confirmResetAll(request).then((result) => {
+      settled = true;
+      return result;
+    });
+    await drain();
+    // 凭据已失效：在途写者还没结算，确认就必须已经作废。
+    expect(settled).toBe(true);
+    expect(host.saveCalls).toHaveLength(2);
+
+    host.rejectSave(1, { code: 'TIMEOUT', message: '结果不明' });
+    await secondFlush;
+    const result = await confirming;
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('CONFIRMATION_STALE');
+  });
+
+  it('8-令牌：同版本两张不同令牌同时确认，已是整卡 writer 时后者不再补发第二笔', async () => {
+    const { controller, host } = setup();
+    host.holdSaves = true;
+
+    const first = controller.requestResetAll();
+    const second = controller.requestResetAll();
+    const confirmingFirst = controller.confirmResetAll(first);
+    const confirmingSecond = controller.confirmResetAll(second);
+
+    await host.waitForSave();
+    expect(host.saveCalls).toHaveLength(1);
+
+    // 前一笔明确失败。
+    host.rejectSave(0, { code: 'INVALID_FIELD', message: '整卡还原不被允许' });
+    const firstResult = await confirmingFirst;
+    expect(firstResult.ok).toBe(false);
+    expect(firstResult.error?.code).toBe('INVALID_FIELD');
+
+    await drain();
+    // 后继不因前一笔确定失败就补发第二笔整卡还原。
+    expect(host.saveCalls).toHaveLength(1);
+    const secondResult = await confirmingSecond;
+    expect(secondResult.ok).toBe(false);
+    expect(secondResult.error?.code).toBe('CONFIRMATION_STALE');
+  });
+
+  it('8-令牌：同 tick 两张不同令牌，首笔整卡同步抛错时后者不再补发第二笔', async () => {
+    const host = new SyncThrowHost(baseSnapshot());
+    const { controller } = setup({ host });
+
+    const first = controller.requestResetAll();
+    const second = controller.requestResetAll();
+    const confirmingFirst = controller.confirmResetAll(first);
+    const confirmingSecond = controller.confirmResetAll(second);
+
+    await drain();
+    // 首笔同步抛错也不清写槽：后继看到同一笔在途整卡写，不再补发第二笔。
+    expect(host.attempts).toBe(1);
+    const [firstResult, secondResult] = await Promise.all([confirmingFirst, confirmingSecond]);
+    expect(firstResult.ok).toBe(false);
+    expect(firstResult.error?.code).toBe('INVALID_FIELD');
+    expect(secondResult.ok).toBe(false);
+    expect(secondResult.error?.code).toBe('CONFIRMATION_STALE');
   });
 
   it('8-令牌：凭据不能跨实例使用', async () => {

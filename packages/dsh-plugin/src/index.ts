@@ -14,7 +14,7 @@ import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent';
 import type { ProfileContext } from '@deepseek-ai/dsh-app-boot';
 import type { SkillRegistration, SkillRegistry } from '@deepseek-ai/dsh-skill';
 import type { DeliveryTarget } from './host/service.js';
-import { mountWeb, type WebHost } from './host/web.js';
+import { hostAdmission, mountWeb, type WebHost } from './host/web.js';
 import { openHostStore } from './host/sqlite.js';
 import { SURFACE_TOOLS, registerTools } from './tools.js';
 
@@ -169,6 +169,8 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
         const agents = ctx.get('agents') as AgentRegistry | undefined;
         return agents === undefined ? undefined : deliveryTargetOf(agents.get(sessionId));
       },
+      // 真实 owner 判定与会话可见性判定：都由宿主服务给出，服务缺席时受控拒绝。
+      ...hostAdmission(ctx),
       onReady: (host) => {
         created = host;
       },
