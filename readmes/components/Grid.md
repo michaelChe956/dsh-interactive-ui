@@ -36,7 +36,7 @@
 
 ## 卡片规则
 - 组件：用 `Grid` 设置 `columns`（1 到 6 的整数，默认 2）和 `children`；每个栅格项只放短内容，窄屏会自动收敛列数。需要不同列宽时用正数数组 `widths`。本场景的结构是固定的：`Grid` 的 `columns` 为 `2`、`gap` 为 `12`、`children` 为 `["total","pending"]`，两个栅格项都是 `Metric`。
-- 数据与权限：`Grid` 不绑定 `data`、不接受 `writable`；指标或字段各自在子组件里取数，例如子组件 `Metric` 绑定 `/pendingCount`。
+- 数据与权限：`Grid` 不绑定 `data`、不接受 `writable`；指标或字段各自在子组件里取数。本页示例直接用 `Metric.value` 传数；需要绑定 `data` 时也可以给 `Metric` 设置 `bind`（例如 `/pendingCount`），并同时提供对应初值。
 - 数据来源：两个指标的数字都来自只读统计工具 `get_enrollment_stats`（工具名以当前会话实际可见的 MCP 工具清单为准）：取返回里的 `total` 作为栅格项 `total` 的 `value`，取返回里的 `pending` 作为栅格项 `pending` 的 `value`；展示文案固定为 `total` 用 `label: "已登记"`、`unit: "人"`，`pending` 用 `label: "待核对"`、`unit: "人"`。示例中的 `12` 和 `3` 是合成数据，实际业务一律用 MCP 返回值替换；没有统计结果时不要编造人数，直接说明暂无数据。
 - 动作与确认：`Grid` 没有 `actionId`；不要在网格容器上放提交动作。需要操作时，把 `Button` 或 `Choice` 放进子组件，并声明对应动作。
 
@@ -62,11 +62,11 @@
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要并列展示几个指标、状态摘要或短选择项，例如已登记人数和待核对人数；说明只在对应业务意图下使用这个 Skill。
 3. 卡片规范：用 `Grid` 设置 `columns`（1 到 6 的整数，默认 2）和 `children`；每个栅格项只放短内容，窄屏会自动收敛列数。需要不同列宽时用正数数组 `widths`。本场景要写死 `columns`、`gap` 与 `children` 的取值。
-4. 数据与权限：`Grid` 不绑定 `data`、不接受 `writable`；指标或字段各自在子组件里取数，例如子组件 `Metric` 绑定 `/pendingCount`。
+4. 数据与权限：`Grid` 不绑定 `data`、不接受 `writable`；指标或字段各自在子组件里取数。本页示例直接用 `Metric.value` 传数；需要绑定 `data` 时也可以给 `Metric` 设置 `bind`（例如 `/pendingCount`），并同时提供对应初值。
 5. 数据来源：必须写明每个指标的真实来源——调用哪个只读业务 MCP 工具（工具名以当前会话实际可见的 MCP 工具清单为准）、它返回哪些统计字段、这些字段分别填进哪个 `Metric` 的 `value`，以及该 `Metric` 的 `label` 与 `unit` 固定取值（本场景是 `total` → `label: "已登记"`、`unit: "人"`，`pending` → `label: "待核对"`、`unit: "人"`）；不许让 Agent 硬编码示例里的 `12`、`3` 或自行编造统计数字。
 6. 动作与确认：`Grid` 没有 `actionId`；不要在网格容器上放提交动作。需要操作时，把 `Button` 或 `Choice` 放进子组件，并声明对应动作。
 7. 结果处理：只读概览渲染完成后直接回复用户；需要用户继续操作时，按子组件动作走确认流程，不要把概览当作成功回执。
-8. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Grid`、字段路径、权限和动作。
+8. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Grid`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 9. 自检：不要把长段说明、大表格或包含多个字段的长表单放进 Grid；`widths` 不能包含 0 或字符串，长度要与列数匹配。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 10. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 11. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。

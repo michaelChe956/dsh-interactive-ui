@@ -66,7 +66,7 @@
 4. 数据与权限：动作要读取的字段来自输入组件的 `bind` 数据，并在 `view.actions[].read` 中逐项列出；不要把用户看不到或未确认的字段加入 `read`。
 5. 动作与确认：业务写入使用 `kind: "agent"` 动作：用户点击后先由宿主预检和确认，确认后才会收到 `IUI_AGENT_ACTION/1`。收到该续接消息后，按业务 Skill 调用当前可见的 MCP 业务工具；不要在点击时直接写数据库或 API。必须写出 `projection[...]` → 业务 MCP 参数的具体映射（例如 `projection["/name"]` → `student_enroll` 的 `child_name`），并写明 `request_id` 使用 `IUI_AGENT_ACTION/1` 的 `operationId`；不把 `label` 展示文案当业务值，用户确认前不调用写入工具。
 6. 结果处理：根据业务 MCP 的真实结果创建 `Receipt` 或更新预留字段；结果未知时用原业务请求键查询，不重发、不伪造编号。
-7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Button`、字段路径、权限和动作。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Button`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 8. 自检：不要把 `actionId` 指向不存在的动作；不要写 `tool` 动作强行绕过审批；不要使用 `disabled: false` 掩盖未保存草稿或校验问题；不要把业务工具和本地动作混为一谈。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀（示例里的 `student_enroll` 只是占位业务名，实际以会话可见清单为准）；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
@@ -83,7 +83,7 @@
 | `description` | 字符串 | 可选 | 按钮下方的辅助说明 |
 | `disabled` | 布尔值 | 可选，默认 `false` | 手动禁用 |
 | `loading` | 布尔值 | 可选，默认 `false` | 显示处理中并阻止重复点击 |
-| `payload` | 普通对象 | 可选 | 随动作发送的附加负载；服务端仍要重新校验 |
+| `payload` | 普通对象 | 可选 | 随动作发送到宿主动作的 `input`；不会自动出现在 `IUI_AGENT_ACTION/1` 的 `projection` 中，需要交给 Agent 的数据请写进 `view.actions[].read`；服务端仍要重新校验 |
 
 ## 注意事项
 

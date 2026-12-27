@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `agent` | Agent 继续对话 | 请求下一步处理，例如「提交登记」；Agent 收到字段后调用业务工具 |
 | `tool` | 宿主获准模板展开 | 由业务平台预先审批的工具调用；不建议模型内联声明 |
-| `local` | 宿主本地处理 | 打开文件、取消等不产生业务写入的本地动作 |
+| `local` | 宿主本地处理 | 只有宿主白名单内的本地视图操作可执行；官方 DSH 仅 `expand`/`collapse`/`sort`/`locate`/`page`/`reset`，文件打开与选择需要宿主另行接线 |
 
 ## 一个完整的 agent 动作
 
@@ -53,4 +53,4 @@
 
 ## 本地动作
 
-`local` 动作由宿主决定行为，例如打开附件或选择文件。它不应直接承诺写入了外部系统。组件页中的 [FileUpload](components/FileUpload.md) 展示了如何声明一个本地选择入口。
+`local` 动作由宿主决定行为（官方 DSH 只执行 `expand`、`collapse`、`sort`、`locate`、`page`、`reset` 六个白名单动作）。[FileList](components/FileList.md) 和 [FileUpload](components/FileUpload.md) 的打开与选择入口只有在宿主另行接入 `openFile` / `pickFile` 能力时才可用，不应直接承诺写入了外部系统。

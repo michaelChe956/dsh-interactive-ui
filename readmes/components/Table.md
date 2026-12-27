@@ -56,7 +56,7 @@
   - 行键 `id` ← `items[].student_id`（必须来自后端且稳定唯一，不能用数组下标）
 - 分页与排序：`pageSize: 5` 同时作为只读 MCP 的 `page_size` 参数传给 `list_enrollments`；表格自带的排序和翻页只改变本地展示，不会重新取数，要新数据时由 Agent 再次调用只读 MCP。
 - 数据与权限：`rows` 最多 1000 行，每行对象包含列名；使用 `bind` 时绑定数据中的行数组，绑定后 `rows` 不生效。`Table` 只读，不提供编辑或 `writable`。
-- 动作与确认：表格本身没有 `actionId`，不产生投影，也不会调用任何工具；需要选择或修改某一行时，在表格下方放 `Choice` 或 `Button`（例如 `actionId: "review_row"`），`view.actions` 只声明需要回传的路径（例如 `read: ["/selected"]`）。收到 `IUI_AGENT_ACTION/1` 并确认后，才把 `projection["/selected"]` 作为写入工具的具体参数调用（例如 `review_enrollment` 的 `student_id`），`request_id` 使用 `operationId`，不要把表头或显示文案当业务值。
+- 动作与确认：表格本身没有 `actionId`，不产生投影，也不会调用任何工具；需要选择或修改某一行时，在表格下方放 `Choice` 或 `Button`（例如 `actionId: "review_row"`），`view.actions` 只声明需要回传的路径（例如 `read: ["/selected"]`）。用户确认后收到 `IUI_AGENT_ACTION/1`，再把 `projection["/selected"]` 作为写入工具的具体参数调用（例如 `review_enrollment` 的 `student_id`），`request_id` 使用 `operationId`，不要把表头或显示文案当业务值。
 
 ## 之后怎么做
 用户查看、排序或翻页后继续对话；翻页和排序只改变本地展示，不修改数据，也不要声称修改了记录。
@@ -82,9 +82,9 @@
 2. 何时使用：需要展示一批结构化记录，例如登记名单、申请记录或审批结果；说明只在对应业务意图下使用这个 Skill。
 3. 卡片规范：用 `Table` 指定非空且不重复的 `columns`（最多 50 列），数据放在 `rows` 或通过 `bind` 读取；可选 `headers` 写中文表头、`rowKey` 写稳定键、`pageSize` 控制每页行数（1 到 100，默认 5）、`sortable` 和 `emptyText`。业务 Skill 必须列出本场景的具体列名与表头（例如 `name`/`class`/`state` 与对应中文表头）、`rowKey` 取自哪个稳定字段、`pageSize` 与只读 MCP 分页参数的对应关系，并写清每个列对应只读 MCP（如 `list_enrollments`）返回里的哪个字段；不能只写“展示一批记录”，也不能把示例行当真实数据。
 4. 数据与权限：`rows` 最多 1000 行，每行对象包含列名；使用 `bind` 时绑定数据中的行数组，绑定后 `rows` 不生效。`Table` 只读，不提供编辑或 `writable`。
-5. 动作与确认：表格本身没有 `actionId`，不产生投影；需要选择或修改时，在表格下方放 `Choice`、输入框或 `Button`，并只把修改所需的路径放进 `view.actions[].read`（例如 `read: ["/selected"]`）。收到 `IUI_AGENT_ACTION/1` 并确认后，才把 `projection["/selected"]` 映射到写入工具的具体参数（例如 `review_enrollment` 的 `student_id`），`request_id` 使用 `operationId`，不要传表头或显示文案。
+5. 动作与确认：表格本身没有 `actionId`，不产生投影；需要选择或修改时，在表格下方放 `Choice`、输入框或 `Button`，并只把修改所需的路径放进 `view.actions[].read`（例如 `read: ["/selected"]`）。用户确认后收到 `IUI_AGENT_ACTION/1`，再把 `projection["/selected"]` 映射到写入工具的具体参数（例如 `review_enrollment` 的 `student_id`），`request_id` 使用 `operationId`，不要传表头或显示文案。
 6. 结果处理：用户查看、排序或翻页后继续对话；翻页和排序只改变本地展示，不修改数据，也不要声称修改了记录。
-7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Table`、字段路径、权限和动作。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Table`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 8. 自检：不要用 Table 当输入表单，也不要期望前端翻页自动加载新数据；`bind` 行数据只能来自宿主可信页，列名与对象键必须对应。检查每一行都有只读 MCP 返回的行键、名称、班级和状态字段，不要伪造 ID、状态或成功结果。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；只读查询工具（如 `list_enrollments`）与写入工具分开，用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。

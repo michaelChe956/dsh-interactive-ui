@@ -65,7 +65,7 @@
 4. 数据与权限：`ActionBar` 不绑定字段值、不接受 `writable`；字段由旁边的输入组件负责。数据未保存、存在阻断问题或被拒输入时，操作栏会根据 `requireSubmittable` 禁用主按钮。
 5. 动作与确认：`actionId` 必须在 `view.actions` 中声明为 `agent` 动作，`read` 只列本次需要的最小字段；用户确认并收到 `IUI_AGENT_ACTION/1` 后，才调用业务 MCP。必须写出 `projection[...]` → 业务 MCP 参数的具体映射（例如 `projection["/name"]` → `student_enroll` 的 `child_name`），并写明 `request_id` 使用 `IUI_AGENT_ACTION/1` 的 `operationId`；不把 `label` 展示文案当业务值，用户确认前不调用写入工具。不要把 `requireSubmittable` 设成 false 来绕过校验。
 6. 结果处理：只有业务工具返回真实结果才更新回执或状态；不确定时使用原请求键查询，不要自动重发写入。
-7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `ActionBar`、字段路径、权限和动作。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `ActionBar`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 8. 自检：不要写未声明的 `actionId`；不要在同一底部放一个 ActionBar 和一个重复提交按钮；不要用本地 action 代替需要用户确认的业务调用。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀（示例里的 `student_enroll` 只是占位业务名，实际以会话可见清单为准）；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。

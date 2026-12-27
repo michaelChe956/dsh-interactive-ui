@@ -38,7 +38,7 @@
 当用户需要填写数字，例如出行人数、报销金额、件数或体重时，调用 `ui_present` 用 `NumberInput` 创建卡片。不要只用文字追问，也不要先声称业务已经写入。
 
 ## 卡片规则
-- 组件：用 `NumberInput` 绑定 `bind` 路径，按需设置 `min`、`max`、`step`、`integer`、`required` 和 `unit`；`data` 初值必须是 JSON 数字，`unit` 只负责显示，不进入数值。
+- 组件：用 `NumberInput` 绑定 `bind` 路径，按需设置 `min`、`max`、`step`、`integer`、`required` 和 `unit`；`data` 初值应为 JSON 数字（未填字段可为 `null`，本页示例为数字），`unit` 只负责显示，不进入数值。
 - 本页示例的具体数字字段与取值范围（直接照抄，不要换成别的默认值）：
   - 出行人数：`bind: "/travellers"`、`writable: "user"`、`min: 1`、`max: 9`、`step: 1`、`integer: true`、不设 `unit`；`data.travellers` 初值 `2`。
   - 报销金额：`bind: "/amount"`、`writable: "user"`、`min: 0`、`max: 5000`、`unit: "元"`、`description: "按票据合计填写"`；`data.amount` 初值 `1280`。
@@ -73,11 +73,11 @@
 必须写清以下内容：
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要填写数字，例如出行人数、报销金额、件数或体重；说明只在对应业务意图下使用这个 Skill。
-3. 卡片规范：用 `NumberInput` 绑定 `bind` 路径，按需设置 `min`、`max`、`step`、`integer`、`required` 和 `unit`；`data` 初值必须是 JSON 数字，`unit` 只负责显示，不进入数值。业务 Skill 必须列出本页每个数字字段的具体配置：`bind` 路径、`min`/`max`/`step`/`integer`/`unit` 的具体取值和 `data` 初值；这些数字要来自只读 MCP 查询或用户输入，不能让 Agent 猜范围、单位或初值。
-4. 数据与权限：`bind` 路径必须存在；建议把人数和金额分别绑定到 `/travellers`、`/amount`。用户清空数字输入时写回 `null`；超出 `min`/`max`、要求整数却输入小数或非法文本时不会写回新值。`data` 初值必须是 JSON 数字而不是字符串，并且要与该路径的 `min`/`max`/`integer` 约束一致。
+3. 卡片规范：用 `NumberInput` 绑定 `bind` 路径，按需设置 `min`、`max`、`step`、`integer`、`required` 和 `unit`；`data` 初值应为 JSON 数字（未填字段可为 `null`，本页示例为数字），`unit` 只负责显示，不进入数值。业务 Skill 必须列出本页每个数字字段的具体配置：`bind` 路径、`min`/`max`/`step`/`integer`/`unit` 的具体取值和 `data` 初值；这些数字要来自只读 MCP 查询或用户输入，不能让 Agent 猜范围、单位或初值。
+4. 数据与权限：`bind` 路径必须存在；建议把人数和金额分别绑定到 `/travellers`、`/amount`。用户清空数字输入时写回 `null`；超出 `min`/`max`、要求整数却输入小数或非法文本时不会写回新值。`data` 初值应为 JSON 数字而不是字符串（未填字段可为 `null`），并且要与该路径的 `min`/`max`/`integer` 约束一致。
 5. 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"` 且 `read` 只包含 `/travellers`、`/amount` 等业务字段。用户确认并收到 `IUI_AGENT_ACTION/1` 后，才调用报销业务 MCP；金额单位由业务工具校验，不要自行换算。必须写出逐路径映射，例如 `projection["/travellers"]` → `submit_reimbursement` 的 `traveller_count`（整数）、`projection["/amount"]` → `amount_yuan`（数字，单位元）；`request_id` 使用该动作的 `operationId`，不要把展示 `label` 传给 MCP，也不要在确认前调用写入工具。
 6. 结果处理：根据工具返回的真实金额或失败原因生成回执；不确定时用原请求键查询，不要重复提交。
-7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `NumberInput`、字段路径、权限和动作。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `NumberInput`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 8. 自检：不要用字符串 `"2"`、带千分位或带“元”的文字作为初值；不要把 `unit` 拼进值；不要在输入被拒时告诉用户“已保存”。 不要把投影值转成字符串传给业务工具，也不要把 `label` 当参数名或参数值。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。

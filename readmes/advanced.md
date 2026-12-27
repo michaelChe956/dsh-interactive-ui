@@ -38,7 +38,7 @@
 ## 推荐流程
 
 1. **展示第 1 阶段**：Agent 用 `ui_present` 创建当前阶段的卡片，只包含第 1 阶段字段和一个提交按钮。
-2. **用户确认**：按钮动作只声明当前阶段需要回传的字段。用户确认后，同一会话收到 `IUI_AGENT_ACTION/1`，其中包含 `actionId`、`operationId` 和当前阶段的投影字段。
+2. **用户确认**：按钮动作只声明当前阶段需要回传的字段。用户确认后，同一会话收到 `IUI_AGENT_ACTION/1`，其中包含 `actionId`、`baseRevision`、`operationId`、`projection` 和 `surfaceId`（当前阶段投影在 `projection` 中）。
 3. **调用业务 MCP**：Agent 使用 `operationId` 作为该阶段的 `request_id` 调用 `submit_stage`，只提交本阶段字段，并保持字段的 JSON 类型。
 4. **根据 MCP 结果继续**：第 1 阶段调用成功后，MCP 返回 `flow_id` 和 `next_stage`（包含第 2 阶段的 `schema`、`title`、`defaults`）。Agent 使用返回结果创建第 2 阶段卡片，不要在 Skill 中提前写死后续阶段的字段。
 5. **重复直到完成**：每个阶段重复「确认 → MCP → 下一阶段」。直到 MCP 返回 `final_receipt`，再创建 [Receipt 回执](components/Receipt.md)；真实业务结果返回前不要声称流程已成功。
@@ -383,14 +383,14 @@ Skill 可以描述业务阶段顺序、每个阶段的含义和调用哪个工�
 
 ```text
 IUI_AGENT_ACTION/1
-{"actionId":"continue","operationId":"op_example","projection":{"/method":"digital"}}
+{"actionId":"continue","baseRevision":1,"operationId":"op_0123456789abcdef01234567","projection":{"/method":"digital"},"surfaceId":"sf_0123456789abcdef"}
 ```
 
 Agent 再按业务 Skill 调用 MCP，例如（工具名为示意）：
 
 ```js
 submit_delivery({
-  request_id: "op_example",
+  request_id: "op_0123456789abcdef01234567",
   delivery_method: "digital"
 });
 ```
@@ -418,7 +418,7 @@ MCP 服务是你自己的业务适配层。以“用户选了电子版”为例�
 Choice value "digital"
   -> 卡片 data.method = "digital"
   -> IUI_AGENT_ACTION/1 projection["/method"] = "digital"
-  -> Agent 调用 MCP submit_delivery({ request_id:"op_example", delivery_method:"digital" })
+  -> Agent 调用 MCP submit_delivery({ request_id:"op_0123456789abcdef01234567", delivery_method:"digital" })
   -> MCP 服务调用后端 API / 写数据库
   -> MCP 返回真实结果
   -> Agent 生成 Receipt 回执

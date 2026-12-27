@@ -40,7 +40,7 @@
 ## 卡片规则
 - 组件：用 `DateInput` 绑定 `bind` 路径；`format` 默认 `date`（值如 `2022-08-20`），要收时间时写 `format: "date-time"`，值必须含秒和时区偏移（如 `2022-08-20T09:30:00+08:00`）；`min`/`max` 用 `YYYY-MM-DD`，仅对 `date` 生效。
 - 本页示例的具体取值：日期字段固定为 `label: "出生日期"`、`bind: "/birth_date"`、`writable: "user"`、`description: "按出生证明填写"`、`min: "2015-01-01"`、`max: "2026-12-31"`，`data` 初值 `"2022-08-20"`；同卡片里的姓名字段为 `TextInput` 的 `label: "孩子姓名"`、`bind: "/child_name"`、`writable: "user"`、`required: true`，初值 `"林小满"`（示例值，实际按你们业务替换）。动作声明固定为 `{"id": "submit", "kind": "agent", "read": ["/child_name", "/birth_date"]}`。建卡时原样写进 `ui_present`；换业务字段时 `bind` 路径与 `read` 列表要一起改。
-- 数据与权限：`data` 初值必须是日期字符串，不要写时间戳数字；用户清空时写回 `null`。`date-time` 在失焦时写回，协议不校验其时间形状，业务侧需要再校验时可在 `Form` 的 schema 写 `format: "date-time"`。
+- 数据与权限：`data` 初值应为日期字符串（未填字段可为 `null`，本页示例为日期字符串），不要写时间戳数字；用户清空时写回 `null`。`date-time` 在失焦时写回，协议不校验其时间形状，业务侧需要再校验时可在 `Form` 的 schema 写 `format: "date-time"`。
 - 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"` 与需要的 `read` 路径（例如 `/child_name`、`/birth_date`）。用户确认并收到 `IUI_AGENT_ACTION/1` 后，才调用业务 MCP。
 - 参数映射（必须写死具体参数名和格式）：把 `projection["/child_name"]` 作为 `student_enroll` 的 `child_name` 参数，把 `projection["/birth_date"]` 作为 `student_enroll` 的 `birth_date` 参数；日期按原样字符串传（`YYYY-MM-DD`，如 `"2022-08-20"`），不要转成时间戳数字，不要改成 `2022/08/20`，也不要换成带时区的本地化格式；用户清空导致 `projection["/birth_date"]` 为 `null` 时，先按业务规则提示补填，不要传空值给登记工具。`request_id` 使用这条 `IUI_AGENT_ACTION/1` 的 `operationId`。`student_enroll` 只是示例业务名，工具名以当前会话实际可见的 MCP 工具清单为准。
 
@@ -66,10 +66,10 @@
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要选择日期或填写日期时间，例如出生日期、预约日期或到访时间；说明只在对应业务意图下使用这个 Skill。
 3. 卡片规范：用 `DateInput` 绑定 `bind` 路径；`format` 默认 `date`（值如 `2022-08-20`），要收时间时写 `format: "date-time"`，值必须含秒和时区偏移（如 `2022-08-20T09:30:00+08:00`）；`min`/`max` 用 `YYYY-MM-DD`，仅对 `date` 生效。Skill 必须列出本场景的具体字段路径、日期格式与范围限制（例如 `bind: "/birth_date"`、`min`/`max` 的具体日期）；初值需要从后端取时，写明先调用哪个只读 MCP 工具的哪个返回字段，不能让 Agent 猜。
-4. 数据与权限：`data` 初值必须是日期字符串，不要写时间戳数字；用户清空时写回 `null`。`date-time` 在失焦时写回，协议不校验其时间形状，业务侧需要再校验时可在 `Form` 的 schema 写 `format: "date-time"`。日期值只能来自用户输入或只读 MCP 返回，不要由 Agent 推算或填写占位日期。
+4. 数据与权限：`data` 初值应为日期字符串（未填字段可为 `null`，本页示例为日期字符串），不要写时间戳数字；用户清空时写回 `null`。`date-time` 在失焦时写回，协议不校验其时间形状，业务侧需要再校验时可在 `Form` 的 schema 写 `format: "date-time"`。日期值只能来自用户输入或只读 MCP 返回，不要由 Agent 推算或填写占位日期。
 5. 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"` 与需要的 `read` 路径（例如 `/child_name`、`/birth_date`）。用户确认并收到 `IUI_AGENT_ACTION/1` 后，才调用业务 MCP。必须写出 `projection[...]` → 业务 MCP 参数的具体映射（例如 `projection["/child_name"]` → `student_enroll` 的 `child_name`、`projection["/birth_date"]` → `student_enroll` 的 `birth_date`），并写明 `request_id` 使用 `IUI_AGENT_ACTION/1` 的 `operationId`、日期按 `YYYY-MM-DD` 原样传；不把 `label` 展示文案当业务值，用户确认前不调用写入工具。
 6. 结果处理：以工具返回为准；如日期格式或范围不合业务规则，显示可操作的错误，不要把无效值包装成登记成功，也不要伪造登记编号。
-7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `DateInput`、字段路径、权限和动作。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `DateInput`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 8. 自检：不要写 `format: "datetime"` 或 `2022/08/20`；不要给 `date-time` 设置 `min`/`max` 并期待范围校验；不要在用户尚未失焦写入时读取旧值当作新值。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀（示例里的 `student_enroll` 只是占位业务名，实际以会话可见清单为准）；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。

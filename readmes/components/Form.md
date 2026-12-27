@@ -87,7 +87,7 @@
 6. 动作与确认：把提交按钮放在 `Form` 外部的 `Stack` 中，并在 `view.actions` 声明 `kind: "agent"`，`read` 只列 `/student/name` 等必要字段。确认后收到 `IUI_AGENT_ACTION/1`，再调用业务 MCP；不要把整个表单对象不加筛选地发给所有工具。
 7. 投影映射：必须写出 `projection["/student/name"]` → `student_enroll` 的 `child_name`、`projection["/student/birth_date"]` → `birth_date`、`projection["/student/guardian"]` → `guardian_name`，并写明 `request_id` 使用 `IUI_AGENT_ACTION/1` 的 `operationId`；不把 `label` 等展示文案当业务值；表单没有的必填参数（如 `class_name`）先调用只读 MCP 获取并写明来源，不猜；用户确认前不得调用写入工具。
 8. 结果处理：工具返回后才展示真实回执；字段校验失败或工具失败时说明具体原因，未知结果用原请求键查询。
-9. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Form`、字段路径、权限和动作。
+9. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Form`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 10. 自检：不要让 `schema.required` 与 `data` 初值、`read` 路径互相矛盾；不要用 Form 代替真实业务鉴权，也不要把确认表单当成用户已经同意全部后台操作。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 11. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 12. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。

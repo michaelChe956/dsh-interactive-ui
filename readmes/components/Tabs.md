@@ -49,7 +49,7 @@
 - 本场景的具体页签与面板：两个页签固定为 `{"value":"child","label":"孩子信息"}` 与 `{"value":"notice","label":"通知内容"}`，对应面板子组件 id 为 `child` 与 `notice`，`children: ["child","notice"]`，`initialTab: 0`（默认打开「孩子信息」），页签组标题写 `label: "核对内容"`。页签 `value` 必须写成 `child`/`notice`，不能另起一套 `child_tab`/`notice_tab`。
 - 面板内容与真实数据：本页示例的两个面板各放一个 `Text`，`text` 是静态引导文案（例如「请家长在入园当天携带登记材料。」），没有 `bind`，`data` 为空。面板要显示真实业务内容时，先调用只读业务 MCP（示例为 `get_enrollment_detail`，工具名以当前会话实际可见的 MCP 工具清单为准）取回字段，例如返回 `{"child_name":"…","birth_date":"…","notice_content":"…"}`，再把这些值放进 `data`（例如 `data: {"child_name":"…","notice_content":"…"}`），面板里的 `Text` 用 `bind: "/child_name"`、`bind: "/notice_content"` 展示；不要把示例里的「姓名：林小满；出生日期：2022-08-20。」当成真实值写死。
 - 数据与权限：`Tabs` 不绑定 `data`、不接受 `writable`；每个面板中的输入组件各自绑定字段，面板切换不会改变数据。面板里用了 `bind` 时，`data` 中必须有对应初值。
-- 动作与确认：切换页签是本地展示，不会发送消息或触发 Agent；需要提交时，在对应面板里放 `Button`（例如「通知内容」面板内的 `actionId: "send_notice"`），并由 `view.actions` 声明 `kind: "agent"` 和最小 `read` 路径（例如 `read: ["/notice_content"]`）。收到 `IUI_AGENT_ACTION/1` 并确认后，才把 `projection["/notice_content"]` 作为业务 MCP 的参数调用（例如 `submit_notice` 的 `notice_content`），`request_id` 使用 `operationId`；不要把页签 `label` 当业务值，也不要在用户只切了页签、还没点确认时调用写入工具。
+- 动作与确认：切换页签是本地展示，不会发送消息或触发 Agent；需要提交时，在对应面板里放 `Button`（例如「通知内容」面板内的 `actionId: "send_notice"`），并由 `view.actions` 声明 `kind: "agent"` 和最小 `read` 路径（例如 `read: ["/notice_content"]`）。用户确认后收到 `IUI_AGENT_ACTION/1`，再把 `projection["/notice_content"]` 作为业务 MCP 的参数调用（例如 `submit_notice` 的 `notice_content`），`request_id` 使用 `operationId`；不要把页签 `label` 当业务值，也不要在用户只切了页签、还没点确认时调用写入工具。
 
 ## 之后怎么做
 用户切到某个面板并点击其中的提交按钮后，才进入预检与确认；不要把切换页签描述成已提交。
@@ -75,9 +75,9 @@
 2. 何时使用：需要把幼儿信息、通知内容或补充说明分到同一张卡的不同面板里；说明只在对应业务意图下使用这个 Skill。
 3. 卡片规范：用 `Tabs` 设置 `options`（`{value,label}` 数组）、`children`（每个面板一个子组件）、`initialTab`（合法下标）和 `label`；每个 option 的 `value` 必须等于对应子组件 `id`。业务 Skill 必须列出本场景的具体页签 `value`/`label` 与对应面板 `id`（例如 `child`/`notice`）、`initialTab` 和组标题，并写明面板内容来自哪个只读 MCP 的哪些返回字段，或明确面板是静态引导文案；页签切换本身不产生投影。
 4. 数据与权限：`Tabs` 不绑定 `data`、不接受 `writable`；每个面板中的输入组件各自绑定字段，面板切换不会改变数据。
-5. 动作与确认：切换页签是本地展示，不会发送消息或触发 Agent；需要提交时，在对应面板里放 `Button`，并由 `view.actions` 声明 `kind: "agent"` 和最小 `read` 路径（例如 `read: ["/notice_content"]`）。收到 `IUI_AGENT_ACTION/1` 并确认后，才把 `projection["/notice_content"]` 映射到业务 MCP 的具体参数（例如 `submit_notice` 的 `notice_content`），`request_id` 使用 `operationId`；不要传页签 `label` 或展示文案，用户确认前不得调用写入工具。
+5. 动作与确认：切换页签是本地展示，不会发送消息或触发 Agent；需要提交时，在对应面板里放 `Button`，并由 `view.actions` 声明 `kind: "agent"` 和最小 `read` 路径（例如 `read: ["/notice_content"]`）。用户确认后收到 `IUI_AGENT_ACTION/1`，再把 `projection["/notice_content"]` 映射到业务 MCP 的具体参数（例如 `submit_notice` 的 `notice_content`），`request_id` 使用 `operationId`；不要传页签 `label` 或展示文案，用户确认前不得调用写入工具。
 6. 结果处理：用户切到某个面板并点击其中的提交按钮后，才进入预检与确认；不要把切换页签描述成已提交。
-7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Tabs`、字段路径、权限和动作。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Tabs`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 8. 自检：不要把 option 的 `value` 和子组件 `id` 写成两套名字；`children` 数量要和 `options` 一致，`initialTab` 不要越界。检查每个面板里的 `bind` 路径都在 `data` 中有初值，且初值来自只读 MCP 的真实返回，不要用示例文案冒充登记结果。 检查所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。

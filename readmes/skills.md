@@ -90,7 +90,7 @@
 必须满足：
 1. frontmatter 写清 name 和 description；正文分为触发场景、卡片结构、数据与权限、动作与确认、工具调用、成功/失败/未知处理。
 2. 每个卡片给出完整、合法的 `ui_present` 参数 JSON 示例；调用工具时直接传对象，不要把对象字符串化或在外层包 Markdown 代码围栏。
-3. 组件 id、root、children、bind、actionId、view.actions[].read 必须和示例、data 初值一致；数据路径要存在，用户确认前不调用写入工具。
+3. 实际出现的组件 id、root、children、bind、actionId、view.actions[].read 必须和示例、data 初值一致；数据路径要存在，用户确认前不调用写入工具。
 4. 写清每个动作的 actionId 对应哪个业务场景，以及收到 `IUI_AGENT_ACTION/1` 后使用当前会话可见的哪个 MCP 工具；写清 `projection` 路径到 MCP 参数的映射，`request_id` 使用动作的 `operationId`，不传展示用的 `label`；不要硬编码宿主工具前缀。
 5. 只有真实 MCP 返回才能生成成功回执；不确定时保留待核对并用原请求键查询，不重发写入，不伪造业务 ID。
 6. 组件属性遵循组件页的协议和权限说明；不要发明未声明的属性、HTML、脚本或直接数据库操作。

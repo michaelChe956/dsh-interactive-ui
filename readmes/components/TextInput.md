@@ -38,12 +38,12 @@
 当用户需要填写自由文本，例如姓名、备注、地址或原因时，调用 `ui_present` 用 `TextInput` 创建卡片。不要只用文字追问，也不要先声称业务已经写入。
 
 ## 卡片规则
-- 组件：用 `TextInput` 绑定 `bind` 路径，并按需设置 `writable`、`required`、`placeholder`、`multiline`、`rows`、`maxLength` 和 `inputMode`；`data` 初值必须是字符串。
+- 组件：用 `TextInput` 绑定 `bind` 路径，并按需设置 `writable`、`required`、`placeholder`、`multiline`、`rows`、`maxLength` 和 `inputMode`；`data` 初值通常为字符串（未填字段可为 `null`，本页示例为字符串）。
 - 本场景的两个字段：`sender_name` 写 `bind: "/sender_name"`、`writable: "user"`、`required: true`、`placeholder: "例如：张三"`；`remark` 写 `bind: "/remark"`、`writable: "user"`、`multiline: true`、`rows: 4`、`maxLength: 200`、`description: "写清楚物品与包装要求"`。`data` 初值写 `{"sender_name": "", "remark": "两箱书籍，纸箱加固"}`，两个初值都是字符串。
 - 初值的真实来源：示例里的「两箱书籍，纸箱加固」是合成数据，实际业务替换成你们的值；如果初值要来自后端，先调用只读 MCP（例如 `get_shipment_draft`，工具名以当前会话实际可见的 MCP 工具清单为准）取回 `sender_name`、`remark` 再填进 `data`，不能让 Agent 猜。
 - 数据与权限：`bind` 路径必须存在；用户的修改先保存在草稿中，只有带动作的按钮触发预检和确认后才交给 Agent。需要多行备注时写 `multiline: true`，不要把长文本强塞进单行输入。
-- 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`（例如 `actionId: "submit"`），并在 `view.actions` 声明 `kind: "agent"`，`read` 只列本次业务需要的路径（例如 `read: ["/sender_name", "/remark"]`）。收到 `IUI_AGENT_ACTION/1` 并确认后才调用业务 MCP。
-- 投影到 MCP 参数的映射（两个参数都保持字符串）：
+- 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`（例如 `actionId: "submit"`），并在 `view.actions` 声明 `kind: "agent"`，`read` 只列本次业务需要的路径（例如 `read: ["/sender_name", "/remark"]`）。用户确认后收到 `IUI_AGENT_ACTION/1` 才调用业务 MCP。
+- 投影到 MCP 参数的映射（未清空时两个参数都保持字符串）：
   - `projection["/sender_name"]` → 业务工具的 `sender_name` 参数（例如 `submit_shipment` 的 `sender_name`）
   - `projection["/remark"]` → 业务工具的备注参数（例如 `submit_shipment` 的 `packaging_note`），多行备注原样传字符串
   - `request_id` 使用当次 `IUI_AGENT_ACTION/1` 的 `operationId`；不要把 `placeholder`（「例如：张三」）或 `label`（「寄件人姓名」）当业务值传出去。
@@ -54,7 +54,7 @@
 
 ## 渲染自检
 - 不要用 TextInput 展示只读说明（用 Text）；不要把值写成数字或对象；不要读取未在页面出现、也未被用户确认的隐藏字段。
-- 检查 `projection` 取到的两个值都是字符串，`sender_name` 非空（`required: true`），`remark` 不超过 `maxLength: 200`；不要把 placeholder 或示例初值当成用户填写的结果。
+- 检查 `projection` 取到的两个值在未清空时都是字符串（清空时为 `null`，按业务约定处理），`sender_name` 非空（`required: true`），`remark` 不超过 `maxLength: 200`；不要把 placeholder 或示例初值当成用户填写的结果。
 - 所有 `bind` 路径都在 `data` 中有初值；组件 `id`、`children`、`actionId` 的引用一致。
 - 只有真实业务工具返回才写成功；结果未知时保留待核对，用原请求键查询，不自动重发。
 ```
@@ -71,12 +71,12 @@
 必须写清以下内容：
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要填写自由文本，例如姓名、备注、地址或原因；说明只在对应业务意图下使用这个 Skill。
-3. 卡片规范：用 `TextInput` 绑定 `bind` 路径，并按需设置 `writable`、`required`、`placeholder`、`multiline`、`rows`、`maxLength` 和 `inputMode`；`data` 初值必须是字符串。业务 Skill 必须列出本场景的具体字段路径与约束（例如 `/sender_name` 必填、`/remark` 多行且 `maxLength: 200`）、`data` 初值，或要求先调用只读 MCP 获取初值；不能让 Agent 猜字段名或把 placeholder 当初值。
+3. 卡片规范：用 `TextInput` 绑定 `bind` 路径，并按需设置 `writable`、`required`、`placeholder`、`multiline`、`rows`、`maxLength` 和 `inputMode`；`data` 初值通常为字符串（未填字段可为 `null`，本页示例为字符串）。业务 Skill 必须列出本场景的具体字段路径与约束（例如 `/sender_name` 必填、`/remark` 多行且 `maxLength: 200`）、`data` 初值，或要求先调用只读 MCP 获取初值；不能让 Agent 猜字段名或把 placeholder 当初值。
 4. 数据与权限：`bind` 路径必须存在；用户的修改先保存在草稿中，只有带动作的按钮触发预检和确认后才交给 Agent。需要多行备注时写 `multiline: true`，不要把长文本强塞进单行输入。
-5. 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"`，`read` 只列本次业务需要的路径（例如 `/sender_name`、`/remark`）。收到 `IUI_AGENT_ACTION/1` 并确认后，才把 `projection["/sender_name"]` 映射到业务 MCP 的 `sender_name` 参数、`projection["/remark"]` 映射到备注参数（例如 `submit_shipment` 的 `packaging_note`），`request_id` 使用 `operationId`；两个参数保持字符串，不传 `label` 或 placeholder，用户确认前不得调用写入工具。
+5. 动作与确认：在卡片中放 `Button` 或 `ActionBar` 引用 `actionId`，并在 `view.actions` 声明 `kind: "agent"`，`read` 只列本次业务需要的路径（例如 `/sender_name`、`/remark`）。用户确认后收到 `IUI_AGENT_ACTION/1`，再把 `projection["/sender_name"]` 映射到业务 MCP 的 `sender_name` 参数、`projection["/remark"]` 映射到备注参数（例如 `submit_shipment` 的 `packaging_note`），`request_id` 使用 `operationId`；未清空时两个参数保持字符串，清空时按业务约定传 `null` 或空字符串，不传 `label` 或 placeholder，用户确认前不得调用写入工具。
 6. 结果处理：使用工具返回的真实结果生成回执；失败或超时只说明不确定，按原请求键查询，不重复写入。
-7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `TextInput`、字段路径、权限和动作。
-8. 自检：不要用 TextInput 展示只读说明（用 Text）；不要把值写成数字或对象；不要读取未在页面出现、也未被用户确认的隐藏字段。检查 `projection` 取到的值都是字符串，必填项非空，长文本不超过 `maxLength`。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
+7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `TextInput`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
+8. 自检：不要用 TextInput 展示只读说明（用 Text）；不要把值写成数字或对象；不要读取未在页面出现、也未被用户确认的隐藏字段。检查 `projection` 取到的值在未清空时都是字符串（清空时为 `null`，按业务约定处理），必填项非空，长文本不超过 `maxLength`。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；只读查询工具（如 `get_shipment_draft`）与写入工具分开，用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。
 10. 可验证性：输出前确认卡片结构能通过 `validateIntent`；无法确认的字段、宿主能力或工具名要明确说明，不能猜测。
 ```

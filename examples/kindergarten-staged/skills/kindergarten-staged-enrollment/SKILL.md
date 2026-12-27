@@ -15,7 +15,7 @@ description: 幼儿园幼儿信息分阶段收集演练。用于用户要求开�
    - 必须保持字段的 JSON 类型：`siblings_count` 是 `number`，传数字 `1` 而不是字符串 `"1"`；其他字段是字符串。创建 `ui_present` 的 `data` 时也要原样保留 `next_stage.defaults` 中的类型。
    - 阶段 1：参数为 `{"stage":1,"request_id":"<operationId>","fields":{...}}`，不要传 `flow_id`。
    - 阶段 2-3：参数为 `{"flow_id":"<上一阶段返回的 flow_id>","stage":N,"request_id":"<operationId>","fields":{...}}`。
-   - 如果 `operationId` 不存在，可以生成一个唯一字符串作为 `request_id`；同一阶段重试必须复用同一个请求键，不能换键重复提交。
+   - `request_id` 必须使用该条 `IUI_AGENT_ACTION/1` 的 `operationId`；如果消息中缺少 `operationId`，不要调用 `submit_stage`，先向用户说明无法确认操作编号，不要自行生成请求键。同一阶段重试必须复用同一个请求键。
 4. 读取工具结果中的 JSON（可能在 `structuredContent` 或正文文本中）：
    - 若结果有 `next_stage`，必须立即调用 `ui_present` 创建一张新卡片。保留已经存在的旧卡片，不要用 `ui_update` 修改旧卡，不要关闭旧卡。新卡片内容必须严格从 `next_stage` 复制，不能增删字段或改写 schema：
      - `title` 使用 `next_stage.title`，`summary` 使用 `next_stage.summary`。
