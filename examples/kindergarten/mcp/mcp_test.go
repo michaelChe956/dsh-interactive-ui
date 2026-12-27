@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -211,6 +212,18 @@ func expectedTools() []map[string]any {
 				"type": "object", "required": []string{"request_id"}, "additionalProperties": false,
 				"properties": map[string]any{
 					"request_id": map[string]any{"type": "string", "description": "Previously submitted request identifier."},
+				},
+			},
+		},
+		{
+			"name": "submit_stage", "description": "Submit one enrollment stage and receive the next stage fields or the final receipt.",
+			"inputSchema": map[string]any{
+				"type": "object", "required": []string{"request_id", "stage", "fields"}, "additionalProperties": false,
+				"properties": map[string]any{
+					"request_id": map[string]any{"type": "string", "description": "Stable idempotency key."},
+					"stage":      map[string]any{"type": "integer", "description": "Stage number: 1, 2, or 3."},
+					"flow_id":    map[string]any{"type": "string", "description": "Enrollment flow identifier; required for stage 2 and 3 and rejected for stage 1."},
+					"fields":     map[string]any{"type": "object", "description": "Exactly the four fields declared by next_stage for the current stage."},
 				},
 			},
 		},
@@ -609,7 +622,7 @@ func TestMCPHandshakeCapabilitiesAndExactHealthBytes(t *testing.T) {
 	if err := json.Unmarshal(body, &listed); err != nil {
 		t.Fatal(err)
 	}
-	wantTools := []string{"student_enroll", "parent_notice_send", "request_status"}
+	wantTools := []string{"student_enroll", "parent_notice_send", "request_status", "submit_stage"}
 	if len(listed.Result.Tools) != len(wantTools) {
 		t.Fatalf("listed %d tools: %s", len(listed.Result.Tools), body)
 	}
@@ -881,6 +894,543 @@ func TestStartupValidationExitsBeforeAcceptingConnections(t *testing.T) {
 				t.Fatal("service accepted connections after startup failure")
 			}
 		})
+	}
+}
+
+func stageArgs(requestID string, stage int, fields map[string]any) map[string]any {
+	return map[string]any{"request_id": requestID, "stage": stage, "fields": fields}
+}
+
+func stage1Fields() map[string]any {
+	return map[string]any{"child_name": "测试小沐", "birth_date": "2022-08-20", "gender": "女", "class_name": "小班"}
+}
+
+func stage2Fields() map[string]any {
+	return map[string]any{"guardian_name": "测试家长", "guardian_relation": "母亲", "guardian_phone": "138-0000-0000", "siblings_count": 1}
+}
+
+func stage3Fields() map[string]any {
+	return map[string]any{"allergy_note": "无", "health_note": "无", "pickup_person": "测试家长", "meal_preference": "普通餐"}
+}
+
+func callStage(t *testing.T, client *http.Client, endpoint, session string, id int, args map[string]any) (map[string]any, []byte) {
+	t.Helper()
+	resp, body := toolCall(t, client, endpoint, testBearer, session, id, "submit_stage", args)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("submit_stage status = %d, body=%s", resp.StatusCode, body)
+	}
+	return resultText(t, decodeToolResult(t, body)), body
+}
+
+func assertStageError(t *testing.T, body []byte, id int, message string) {
+	t.Helper()
+	assertRPCResultBytes(t, body, id, expectedToolError(message))
+	if !strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("stage failure is not flagged: body=%s", body)
+	}
+}
+
+func assertNextStageFields(t *testing.T, next map[string]any, want []map[string]any) {
+	t.Helper()
+	fields, ok := next["fields"].([]any)
+	if !ok || len(fields) != len(want) {
+		t.Fatalf("next_stage fields = %#v, want %d entries", next["fields"], len(want))
+	}
+	for i, wantField := range want {
+		got, ok := fields[i].(map[string]any)
+		if !ok {
+			t.Fatalf("next_stage field[%d] is malformed: %#v", i, fields[i])
+		}
+		if !reflect.DeepEqual(got, wantField) {
+			t.Errorf("next_stage field[%d] = %#v, want %#v", i, got, wantField)
+		}
+	}
+}
+
+func assertReadPaths(t *testing.T, next map[string]any, want []string) {
+	t.Helper()
+	paths, ok := next["read_paths"].([]any)
+	if !ok || len(paths) != len(want) {
+		t.Fatalf("next_stage read_paths = %#v, want %v", next["read_paths"], want)
+	}
+	for i, wantPath := range want {
+		if paths[i] != wantPath {
+			t.Errorf("read_paths[%d] = %v, want %q", i, paths[i], wantPath)
+		}
+	}
+}
+
+func TestSubmitStageRunsThreeStagesThenFinalReceiptSupportsLookupAndNotice(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	first, _ := callStage(t, client, h.URL+"/mcp", session, 2, stageArgs("kg-stage-1", 1, stage1Fields()))
+	flowID, ok := first["flow_id"].(string)
+	if !ok || !strings.HasPrefix(flowID, "flow_") {
+		t.Fatalf("stage 1 flow id is not generated: %#v", first)
+	}
+	if first["stage"] != float64(1) || first["status"] != "in_progress" {
+		t.Fatalf("stage 1 result = %#v", first)
+	}
+	if first["summary"] != "阶段 1 已受理，共 4 个字段；请继续填写下一阶段。" {
+		t.Fatalf("stage 1 summary = %v", first["summary"])
+	}
+	next, ok := first["next_stage"].(map[string]any)
+	if !ok {
+		t.Fatalf("stage 1 next_stage is missing: %#v", first)
+	}
+	if next["stage"] != float64(2) || next["title"] != "阶段 2/3 · 监护人信息" || next["submit_label"] != "确认并提交阶段 2" {
+		t.Fatalf("stage 2 descriptor = %#v", next)
+	}
+	assertNextStageFields(t, next, []map[string]any{
+		{"name": "guardian_name", "title": "监护人姓名", "type": "string", "input": "text"},
+		{"name": "guardian_relation", "title": "与幼儿关系", "type": "string", "input": "choice", "options": []any{
+			map[string]any{"value": "父亲", "label": "父亲"},
+			map[string]any{"value": "母亲", "label": "母亲"},
+			map[string]any{"value": "其他监护人", "label": "其他监护人"},
+		}},
+		{"name": "guardian_phone", "title": "联系电话", "type": "string", "input": "text"},
+		{"name": "siblings_count", "title": "兄弟姐妹数量", "type": "number", "input": "number"},
+	})
+	assertReadPaths(t, next, []string{"/stage2/guardian_name", "/stage2/guardian_relation", "/stage2/guardian_phone", "/stage2/siblings_count"})
+	defaults, ok := next["defaults"].(map[string]any)
+	if !ok || defaults["guardian_name"] != "林海" || defaults["guardian_relation"] != "父亲" || defaults["guardian_phone"] != "138-0000-0000" || defaults["siblings_count"] != float64(1) {
+		t.Fatalf("stage 2 defaults = %#v", next["defaults"])
+	}
+
+	secondArgs := stageArgs("kg-stage-2", 2, stage2Fields())
+	secondArgs["flow_id"] = flowID
+	second, _ := callStage(t, client, h.URL+"/mcp", session, 3, secondArgs)
+	if second["flow_id"] != flowID || second["stage"] != float64(2) || second["status"] != "in_progress" {
+		t.Fatalf("stage 2 result = %#v", second)
+	}
+	nextThree, ok := second["next_stage"].(map[string]any)
+	if !ok {
+		t.Fatalf("stage 2 next_stage is missing: %#v", second)
+	}
+	if nextThree["stage"] != float64(3) || nextThree["title"] != "阶段 3/3 · 健康与接送信息" || nextThree["submit_label"] != "确认并提交阶段 3" {
+		t.Fatalf("stage 3 descriptor = %#v", nextThree)
+	}
+	assertNextStageFields(t, nextThree, []map[string]any{
+		{"name": "allergy_note", "title": "过敏说明", "type": "string", "input": "text"},
+		{"name": "health_note", "title": "健康说明", "type": "string", "input": "text"},
+		{"name": "pickup_person", "title": "接送人", "type": "string", "input": "text"},
+		{"name": "meal_preference", "title": "餐食偏好", "type": "string", "input": "choice", "options": []any{
+			map[string]any{"value": "普通餐", "label": "普通餐"},
+			map[string]any{"value": "素食", "label": "素食"},
+			map[string]any{"value": "清真餐", "label": "清真餐"},
+		}},
+	})
+	assertReadPaths(t, nextThree, []string{"/stage3/allergy_note", "/stage3/health_note", "/stage3/pickup_person", "/stage3/meal_preference"})
+	defaultsThree, ok := nextThree["defaults"].(map[string]any)
+	if !ok || defaultsThree["allergy_note"] != "无" || defaultsThree["health_note"] != "无" || defaultsThree["pickup_person"] != "测试家长" || defaultsThree["meal_preference"] != "普通餐" {
+		t.Fatalf("stage 3 defaults = %#v", nextThree["defaults"])
+	}
+
+	thirdArgs := stageArgs("kg-stage-3", 3, stage3Fields())
+	thirdArgs["flow_id"] = flowID
+	third, _ := callStage(t, client, h.URL+"/mcp", session, 4, thirdArgs)
+	if third["flow_id"] != flowID || third["stage"] != float64(3) || third["status"] != "completed" {
+		t.Fatalf("stage 3 result = %#v", third)
+	}
+	if _, present := third["next_stage"]; !present || third["next_stage"] != nil {
+		t.Fatalf("stage 3 next_stage must be null: %#v", third)
+	}
+	receipt, ok := third["final_receipt"].(map[string]any)
+	if !ok {
+		t.Fatalf("stage 3 final_receipt is missing: %#v", third)
+	}
+	enrollmentID, _ := receipt["enrollment_id"].(string)
+	recipientID, _ := receipt["recipient_id"].(string)
+	if !strings.HasPrefix(enrollmentID, "enr_") || recipientID != "guardian_"+enrollmentID {
+		t.Fatalf("final receipt identifiers are not linked: %#v", receipt)
+	}
+	if receipt["flow_id"] != flowID || receipt["request_id"] != "kg-stage-3" || receipt["status"] != "completed" {
+		t.Fatalf("final receipt header = %#v", receipt)
+	}
+	if receipt["completed_stages"] != float64(3) || receipt["completed_fields"] != float64(12) {
+		t.Fatalf("final receipt counters = %#v", receipt)
+	}
+	if receipt["child_name"] != "测试小沐" || receipt["birth_date"] != "2022-08-20" || receipt["gender"] != "女" || receipt["class_name"] != "小班" {
+		t.Fatalf("final receipt stage 1 fields = %#v", receipt)
+	}
+	if receipt["guardian_name"] != "测试家长" || receipt["guardian_relation"] != "母亲" || receipt["guardian_phone"] != "138-0000-0000" || receipt["siblings_count"] != float64(1) {
+		t.Fatalf("final receipt stage 2 fields = %#v", receipt)
+	}
+	if receipt["allergy_note"] != "无" || receipt["health_note"] != "无" || receipt["pickup_person"] != "测试家长" || receipt["meal_preference"] != "普通餐" {
+		t.Fatalf("final receipt stage 3 fields = %#v", receipt)
+	}
+	if receiptID, _ := receipt["receipt_id"].(string); !strings.HasPrefix(receiptID, "receipt_") {
+		t.Fatalf("final receipt id is not generated: %#v", receipt)
+	}
+	if s.store.flowCount() != 1 || s.store.enrollmentCount() != 1 {
+		t.Fatalf("stage 3 must write one flow and one enrollment: flows=%d enrollments=%d", s.store.flowCount(), s.store.enrollmentCount())
+	}
+
+	resp, body := toolCall(t, client, h.URL+"/mcp", testBearer, session, 5, "request_status", map[string]any{"request_id": "kg-stage-3"})
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("stage 3 status lookup = %d, body=%s", resp.StatusCode, body)
+	}
+	looked := resultText(t, decodeToolResult(t, body))
+	lookedReceipt, ok := looked["final_receipt"].(map[string]any)
+	if !ok || lookedReceipt["enrollment_id"] != enrollmentID {
+		t.Fatalf("request_status lost the final receipt: %#v", looked)
+	}
+
+	resp, body = toolCall(t, client, h.URL+"/mcp", testBearer, session, 6, "parent_notice_send", map[string]any{
+		"request_id": "kg-notice-1", "enrollment_id": enrollmentID, "recipient_id": recipientID, "body": "合成通知",
+	})
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("notice for staged enrollment = %d, body=%s", resp.StatusCode, body)
+	}
+	if s.store.inboxCount() != 1 {
+		t.Fatalf("staged enrollment notice was not stored: %d notices", s.store.inboxCount())
+	}
+}
+
+func TestSubmitStageRejectsInvalidStageOrderAndFlowIdentifiers(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	for _, stage := range []int{0, 4, 9} {
+		id := 100 + stage
+		_, body := callStage(t, client, h.URL+"/mcp", session, id, stageArgs(fmt.Sprintf("kg-bad-stage-%d", stage), stage, stage1Fields()))
+		assertStageError(t, body, id, "stage must be 1, 2, or 3")
+	}
+	withFlow := stageArgs("kg-stage-1-with-flow", 1, stage1Fields())
+	withFlow["flow_id"] = "flow_whatever"
+	_, body := callStage(t, client, h.URL+"/mcp", session, 10, withFlow)
+	assertStageError(t, body, 10, "flow_id must be omitted for stage 1")
+	_, body = callStage(t, client, h.URL+"/mcp", session, 11, stageArgs("kg-stage-2-missing-flow", 2, stage2Fields()))
+	assertStageError(t, body, 11, "flow_id is required for stage 2 and 3")
+	unknownFlow := stageArgs("kg-stage-2-unknown-flow", 2, stage2Fields())
+	unknownFlow["flow_id"] = "flow_missing"
+	_, body = callStage(t, client, h.URL+"/mcp", session, 12, unknownFlow)
+	assertStageError(t, body, 12, "flow_id is not found")
+
+	first, _ := callStage(t, client, h.URL+"/mcp", session, 13, stageArgs("kg-order-1", 1, stage1Fields()))
+	flowID, _ := first["flow_id"].(string)
+	skipped := stageArgs("kg-order-3", 3, stage3Fields())
+	skipped["flow_id"] = flowID
+	_, body = callStage(t, client, h.URL+"/mcp", session, 14, skipped)
+	assertStageError(t, body, 14, "stage is out of order; expected stage 2")
+
+	secondArgs := stageArgs("kg-order-2", 2, stage2Fields())
+	secondArgs["flow_id"] = flowID
+	if second, _ := callStage(t, client, h.URL+"/mcp", session, 15, secondArgs); second["status"] != "in_progress" {
+		t.Fatalf("stage 2 was not accepted: %#v", second)
+	}
+	thirdArgs := stageArgs("kg-order-3", 3, stage3Fields())
+	thirdArgs["flow_id"] = flowID
+	if third, _ := callStage(t, client, h.URL+"/mcp", session, 16, thirdArgs); third["status"] != "completed" {
+		t.Fatalf("stage 3 was not accepted: %#v", third)
+	}
+	repeat := stageArgs("kg-order-3-again", 3, stage3Fields())
+	repeat["flow_id"] = flowID
+	_, body = callStage(t, client, h.URL+"/mcp", session, 17, repeat)
+	assertStageError(t, body, 17, "flow is already completed")
+
+	if s.store.requestCount() != 3 || s.store.flowCount() != 1 || s.store.enrollmentCount() != 1 {
+		t.Fatalf("failed stages changed stored records: requests=%d flows=%d enrollments=%d", s.store.requestCount(), s.store.flowCount(), s.store.enrollmentCount())
+	}
+}
+
+func TestSubmitStageRejectsWrongFieldSetsTypesAndValues(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	missing := stage1Fields()
+	delete(missing, "gender")
+	_, body := callStage(t, client, h.URL+"/mcp", session, 2, stageArgs("kg-fields-missing", 1, missing))
+	assertStageError(t, body, 2, "fields must contain exactly child_name, birth_date, gender, class_name for stage 1")
+	extra := stage1Fields()
+	extra["nickname"] = "小沐"
+	_, body = callStage(t, client, h.URL+"/mcp", session, 3, stageArgs("kg-fields-extra", 1, extra))
+	assertStageError(t, body, 3, "fields must contain exactly child_name, birth_date, gender, class_name for stage 1")
+	typed := stage1Fields()
+	typed["child_name"] = 42
+	_, body = callStage(t, client, h.URL+"/mcp", session, 4, stageArgs("kg-fields-type", 1, typed))
+	assertStageError(t, body, 4, "field child_name must be a string")
+	blank := stage1Fields()
+	blank["child_name"] = "   "
+	_, body = callStage(t, client, h.URL+"/mcp", session, 5, stageArgs("kg-fields-blank", 1, blank))
+	assertStageError(t, body, 5, "field child_name must be a string")
+	enum := stage1Fields()
+	enum["gender"] = "其他"
+	_, body = callStage(t, client, h.URL+"/mcp", session, 6, stageArgs("kg-fields-enum", 1, enum))
+	assertStageError(t, body, 6, "field gender must be one of 男, 女")
+	class := stage1Fields()
+	class["class_name"] = "学前班"
+	_, body = callStage(t, client, h.URL+"/mcp", session, 7, stageArgs("kg-fields-class", 1, class))
+	assertStageError(t, body, 7, "field class_name must be one of 小班, 中班, 大班")
+	date := stage1Fields()
+	date["birth_date"] = "2022/08/20"
+	_, body = callStage(t, client, h.URL+"/mcp", session, 8, stageArgs("kg-fields-date", 1, date))
+	assertStageError(t, body, 8, "birth_date must use YYYY-MM-DD")
+
+	first, _ := callStage(t, client, h.URL+"/mcp", session, 9, stageArgs("kg-fields-valid-1", 1, stage1Fields()))
+	flowID, _ := first["flow_id"].(string)
+	stringCount := stageArgs("kg-fields-string-count", 2, stage2Fields())
+	stringCount["fields"].(map[string]any)["siblings_count"] = "1"
+	stringCount["flow_id"] = flowID
+	_, body = callStage(t, client, h.URL+"/mcp", session, 10, stringCount)
+	assertStageError(t, body, 10, "field siblings_count must be a number")
+	negative := stageArgs("kg-fields-negative-count", 2, stage2Fields())
+	negative["fields"].(map[string]any)["siblings_count"] = -1
+	negative["flow_id"] = flowID
+	_, body = callStage(t, client, h.URL+"/mcp", session, 11, negative)
+	assertStageError(t, body, 11, "field siblings_count must be a number")
+	fraction := stageArgs("kg-fields-fraction-count", 2, stage2Fields())
+	fraction["fields"].(map[string]any)["siblings_count"] = 1.5
+	fraction["flow_id"] = flowID
+	_, body = callStage(t, client, h.URL+"/mcp", session, 12, fraction)
+	assertStageError(t, body, 12, "field siblings_count must be a number")
+	relation := stageArgs("kg-fields-relation", 2, stage2Fields())
+	relation["fields"].(map[string]any)["guardian_relation"] = "祖父"
+	relation["flow_id"] = flowID
+	_, body = callStage(t, client, h.URL+"/mcp", session, 13, relation)
+	assertStageError(t, body, 13, "field guardian_relation must be one of 父亲, 母亲, 其他监护人")
+	phone := stageArgs("kg-fields-phone", 2, stage2Fields())
+	phone["fields"].(map[string]any)["guardian_phone"] = 13800000000
+	phone["flow_id"] = flowID
+	_, body = callStage(t, client, h.URL+"/mcp", session, 14, phone)
+	assertStageError(t, body, 14, "field guardian_phone must be a string")
+	emptyFlow := stageArgs("kg-fields-empty-flow", 2, stage2Fields())
+	emptyFlow["flow_id"] = "   "
+	_, body = callStage(t, client, h.URL+"/mcp", session, 15, emptyFlow)
+	assertStageError(t, body, 15, "flow_id is required for stage 2 and 3")
+
+	if s.store.requestCount() != 1 || s.store.flowCount() != 1 || s.store.enrollmentCount() != 0 {
+		t.Fatalf("invalid fields changed stored records: requests=%d flows=%d enrollments=%d", s.store.requestCount(), s.store.flowCount(), s.store.enrollmentCount())
+	}
+}
+
+func TestSubmitStageReplaysSameKeyAndRejectsDifferentPayloadForSameKey(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	first, _ := callStage(t, client, h.URL+"/mcp", session, 2, stageArgs("kg-replay", 1, stage1Fields()))
+	replay, _ := callStage(t, client, h.URL+"/mcp", session, 3, stageArgs("kg-replay", 1, stage1Fields()))
+	if first["flow_id"] != replay["flow_id"] {
+		t.Fatalf("replay created a second flow: first=%v replay=%v", first["flow_id"], replay["flow_id"])
+	}
+	if s.store.flowCount() != 1 || s.store.requestCount() != 1 {
+		t.Fatalf("replay changed stored records: flows=%d requests=%d", s.store.flowCount(), s.store.requestCount())
+	}
+	changed := stage1Fields()
+	changed["child_name"] = "另一位幼儿"
+	_, body := callStage(t, client, h.URL+"/mcp", session, 4, stageArgs("kg-replay", 1, changed))
+	assertStageError(t, body, 4, "request_id is already owned by a different request")
+	otherTool := enrollArgs("kg-replay", "Child", "Guardian")
+	_, body = toolCall(t, client, h.URL+"/mcp", testBearer, session, 5, "student_enroll", otherTool)
+	assertRPCResultBytes(t, body, 5, expectedToolError("request_id is already owned by a different request"))
+	if s.store.flowCount() != 1 || s.store.enrollmentCount() != 0 {
+		t.Fatalf("conflicting payload changed stored records: flows=%d enrollments=%d", s.store.flowCount(), s.store.enrollmentCount())
+	}
+}
+
+func TestSubmitStageReplayReturnsStoredResultBeforeStageValidation(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	first, _ := callStage(t, client, h.URL+"/mcp", session, 2, stageArgs("kg-replay-order-1", 1, stage1Fields()))
+	flowID, _ := first["flow_id"].(string)
+	secondArgs := stageArgs("kg-replay-order-2", 2, stage2Fields())
+	secondArgs["flow_id"] = flowID
+	if second, _ := callStage(t, client, h.URL+"/mcp", session, 3, secondArgs); second["status"] != "in_progress" {
+		t.Fatalf("stage 2 was not accepted: %#v", second)
+	}
+	thirdArgs := stageArgs("kg-replay-order-3", 3, stage3Fields())
+	thirdArgs["flow_id"] = flowID
+	if third, _ := callStage(t, client, h.URL+"/mcp", session, 4, thirdArgs); third["status"] != "completed" {
+		t.Fatalf("stage 3 was not accepted: %#v", third)
+	}
+	replay, _ := callStage(t, client, h.URL+"/mcp", session, 5, secondArgs)
+	if replay["stage"] != float64(2) || replay["status"] != "in_progress" || replay["flow_id"] != flowID {
+		t.Fatalf("replay of an accepted stage did not return the stored result: %#v", replay)
+	}
+	if s.store.requestCount() != 3 || s.store.flowCount() != 1 || s.store.enrollmentCount() != 1 {
+		t.Fatalf("replay changed stored records: requests=%d flows=%d enrollments=%d", s.store.requestCount(), s.store.flowCount(), s.store.enrollmentCount())
+	}
+}
+
+func TestSubmitStageKeepsExactNumberValuesForSiblingCount(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	first, _ := callStage(t, client, h.URL+"/mcp", session, 2, stageArgs("kg-number-1", 1, stage1Fields()))
+	flowID, _ := first["flow_id"].(string)
+	secondArgs := stageArgs("kg-number-2", 2, stage2Fields())
+	secondArgs["fields"].(map[string]any)["siblings_count"] = 9007199254740993
+	secondArgs["flow_id"] = flowID
+	if second, _ := callStage(t, client, h.URL+"/mcp", session, 3, secondArgs); second["status"] != "in_progress" {
+		t.Fatalf("stage 2 was not accepted: %#v", second)
+	}
+	thirdArgs := stageArgs("kg-number-3", 3, stage3Fields())
+	thirdArgs["flow_id"] = flowID
+	third, body := callStage(t, client, h.URL+"/mcp", session, 4, thirdArgs)
+	if !strings.Contains(string(body), "9007199254740993") {
+		t.Fatalf("final receipt lost number fidelity: %s", body)
+	}
+	receipt, ok := third["final_receipt"].(map[string]any)
+	if !ok || receipt["siblings_count"] != float64(9007199254740993) {
+		t.Fatalf("final receipt sibling count = %#v", third["final_receipt"])
+	}
+}
+
+func TestSubmitStageKeepsLegacyStoreWithoutFlowsReadableAndNotifiable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := httptest.NewServer(newServer(testBearer, st))
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+	_, body := toolCall(t, client, h.URL+"/mcp", testBearer, session, 2, "student_enroll", enrollArgs("legacy-enroll", "旧记录幼儿", "旧记录家长"))
+	if strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("legacy enrollment failed: %s", body)
+	}
+	legacy := resultText(t, decodeToolResult(t, body))
+	h.Close()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacyState map[string]any
+	if err := json.Unmarshal(raw, &legacyState); err != nil {
+		t.Fatal(err)
+	}
+	delete(legacyState, "flows")
+	encoded, err := json.Marshal(legacyState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := openStore(path)
+	if err != nil {
+		t.Fatalf("legacy store without flows was rejected: %v", err)
+	}
+	if reopened.flowCount() != 0 {
+		t.Fatalf("legacy store must start with no flows: %d", reopened.flowCount())
+	}
+	restarted := httptest.NewServer(newServer(testBearer, reopened))
+	defer restarted.Close()
+	restartedSession := initialize(t, restarted.Client(), restarted.URL+"/mcp")
+	resp, body := toolCall(t, restarted.Client(), restarted.URL+"/mcp", testBearer, restartedSession, 2, "request_status", map[string]any{"request_id": "legacy-enroll"})
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("legacy record is not readable after restart: %d %s", resp.StatusCode, body)
+	}
+	resp, body = toolCall(t, restarted.Client(), restarted.URL+"/mcp", testBearer, restartedSession, 3, "parent_notice_send", map[string]any{
+		"request_id": "legacy-notice", "enrollment_id": legacy["enrollment_id"], "recipient_id": legacy["recipient_id"], "body": "旧记录通知",
+	})
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("legacy record is not notifiable after restart: %d %s", resp.StatusCode, body)
+	}
+	if reopened.inboxCount() != 1 {
+		t.Fatalf("legacy notice was not stored: %d", reopened.inboxCount())
+	}
+	staged, _ := callStage(t, restarted.Client(), restarted.URL+"/mcp", restartedSession, 4, stageArgs("legacy-stage-1", 1, stage1Fields()))
+	if flowID, _ := staged["flow_id"].(string); !strings.HasPrefix(flowID, "flow_") {
+		t.Fatalf("stage 1 on a legacy store did not create a flow: %#v", staged)
+	}
+}
+
+func TestSubmitStageContinuesExistingFlowAfterRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := httptest.NewServer(newServer(testBearer, st))
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+	first, _ := callStage(t, client, h.URL+"/mcp", session, 2, stageArgs("restart-stage-1", 1, stage1Fields()))
+	flowID, _ := first["flow_id"].(string)
+	h.Close()
+
+	reopened, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := httptest.NewServer(newServer(testBearer, reopened))
+	defer restarted.Close()
+	restartedSession := initialize(t, restarted.Client(), restarted.URL+"/mcp")
+	secondArgs := stageArgs("restart-stage-2", 2, stage2Fields())
+	secondArgs["flow_id"] = flowID
+	second, _ := callStage(t, restarted.Client(), restarted.URL+"/mcp", restartedSession, 2, secondArgs)
+	if second["stage"] != float64(2) || second["status"] != "in_progress" {
+		t.Fatalf("stage 2 did not continue after restart: %#v", second)
+	}
+	thirdArgs := stageArgs("restart-stage-3", 3, stage3Fields())
+	thirdArgs["flow_id"] = flowID
+	third, _ := callStage(t, restarted.Client(), restarted.URL+"/mcp", restartedSession, 3, thirdArgs)
+	if third["status"] != "completed" {
+		t.Fatalf("stage 3 did not complete after restart: %#v", third)
+	}
+	if reopened.flowCount() != 1 || reopened.enrollmentCount() != 1 {
+		t.Fatalf("restarted flow state is wrong: flows=%d enrollments=%d", reopened.flowCount(), reopened.enrollmentCount())
+	}
+}
+
+func TestSubmitStageRequiresValidBearerToken(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "submit_stage", "arguments": stageArgs("kg-unauthorized", 1, stage1Fields())}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"", "wrong-token"} {
+		req, err := http.NewRequest(http.MethodPost, h.URL+"/mcp", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Mcp-Session-Id", session)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusUnauthorized || string(body) != "unauthorized\n" {
+			t.Fatalf("unauthorized submit_stage response = %d %q", resp.StatusCode, body)
+		}
+	}
+	if s.store.requestCount() != 0 || s.store.flowCount() != 0 {
+		t.Fatalf("unauthorized submit_stage changed stored records: requests=%d flows=%d", s.store.requestCount(), s.store.flowCount())
 	}
 }
 

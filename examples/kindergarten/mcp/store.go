@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -47,10 +48,19 @@ type requestRecord struct {
 	Result    json.RawMessage `json:"result"`
 }
 
+type flowRecord struct {
+	FlowID        string                    `json:"flow_id"`
+	Status        string                    `json:"status"`
+	LastStage     int                       `json:"last_stage"`
+	FieldsByStage map[string]map[string]any `json:"fields_by_stage"`
+	EnrollmentID  string                    `json:"enrollment_id"`
+}
+
 type persistedState struct {
 	Requests    map[string]requestRecord `json:"requests"`
 	Enrollments map[string]enrollment    `json:"enrollments"`
 	Inbox       []inboxNotice            `json:"inbox"`
+	Flows       map[string]flowRecord    `json:"flows"`
 }
 
 type store struct {
@@ -75,13 +85,16 @@ func openStore(path string) (*store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stat store: %w", err)
 	}
-	data := persistedState{Requests: make(map[string]requestRecord), Enrollments: make(map[string]enrollment), Inbox: []inboxNotice{}}
+	data := persistedState{Requests: make(map[string]requestRecord), Enrollments: make(map[string]enrollment), Inbox: []inboxNotice{}, Flows: make(map[string]flowRecord)}
 	if st.Size() > 0 {
 		if err := json.NewDecoder(file).Decode(&data); err != nil {
 			return nil, fmt.Errorf("decode store: %w", err)
 		}
 		if data.Requests == nil || data.Enrollments == nil || data.Inbox == nil {
 			return nil, errors.New("store has an invalid structure")
+		}
+		if data.Flows == nil {
+			data.Flows = make(map[string]flowRecord)
 		}
 	}
 	s := &store{path: path, data: data}
@@ -180,6 +193,12 @@ func (s *store) inboxCount() int {
 	return len(s.data.Inbox)
 }
 
+func (s *store) flowCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.data.Flows)
+}
+
 func (s *store) persist(data persistedState) error {
 	encoded, err := json.Marshal(data)
 	if err != nil {
@@ -226,7 +245,9 @@ func cloneState(data persistedState) (persistedState, error) {
 		return persistedState{}, fmt.Errorf("copy store state: %w", err)
 	}
 	var copy persistedState
-	if err := json.Unmarshal(encoded, &copy); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&copy); err != nil {
 		return persistedState{}, fmt.Errorf("copy store state: %w", err)
 	}
 	return copy, nil
