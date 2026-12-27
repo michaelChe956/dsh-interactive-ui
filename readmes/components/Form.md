@@ -115,7 +115,7 @@
 
 ## 高级功能：初值类型与常见错误
 
-版本说明：该校验（`validatePresentFormTypes`）在仓库 `main` 中存在，随下一个 npm 版本发布；npm `0.1.1` 不包含它——用 `0.1.1` 时类型错误的 Form 初值不会被建卡拒绝，需要按仓库 `main` 自建插件。
+版本说明：该校验（`validatePresentFormTypes`）自 npm `0.1.2` 起随包提供；`0.1.1` 及更早版本不包含它——用旧版本时类型错误的 Form 初值不会被建卡拒绝，需要升级到 `0.1.2` 或按仓库 `main` 自建插件。
 
 该规则属于[高级功能](../advanced.md)中的建卡前严格校验，对所有 Form 建卡生效，无需额外开关。Form 的字段初值必须使用与 `schema.properties` 中显式 `type` 一致的 JSON 类型：
 

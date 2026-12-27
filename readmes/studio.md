@@ -9,7 +9,7 @@ Harness Studio 是受管工作台：插件、技能、业务 MCP、租户预设�
 
 | 组件 | 作用 |
 | --- | --- |
-| 服务端镜像 | 安装 `@cadence-aria/dsh-iu-plugin@0.1.1`，提供 DSH 运行时桥接 |
+| 服务端镜像 | 安装 `@cadence-aria/dsh-iu-plugin@0.1.2`，提供 DSH 运行时桥接 |
 | Web 前端 | 使用 `@iui/react` 渲染交互卡片、确认面板和全屏核对 |
 | Skills 目录 | 通用 UI Skill 和三份幼儿园业务 Skill |
 | MCP 连接器 | 通过受管凭据访问 `student_enroll`、`request_status`、`parent_notice_send` |
@@ -20,7 +20,7 @@ Harness Studio 是受管工作台：插件、技能、业务 MCP、租户预设�
 使用 Harness Studio 仓库的 `server/Dockerfile.all-in-one`，构建时传入固定 npm 规格：
 
 ```sh
-docker build --build-arg IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.1 \
+docker build --build-arg IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.2 \
   -f server/Dockerfile.all-in-one -t harness-studio:iui .
 ```
 

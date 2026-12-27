@@ -12,7 +12,7 @@
 | 项目 | 取值 | 说明 |
 |---|---|---|
 | DSH | `@deepseek-ai/dsh@0.2.2-rc.3` | 必须是这个精确版本，见下文兼容性判定 |
-| 插件 | `@cadence-aria/dsh-iu-plugin@0.1.1` | 从 npm registry 安装固定版本 |
+| 插件 | `@cadence-aria/dsh-iu-plugin@0.1.2` | 从 npm registry 安装固定版本 |
 | 通用 UI Skill | 随插件包发行 | 安装后由插件在运行时登记，不需要复制到项目里 |
 | Node.js | 24（仓库 `engines.node >= 24`） | 凭据模板使用 `process.getBuiltinModule` 读取 token 文件 |
 
@@ -68,7 +68,7 @@ dsh --profile kindergarten-demo --dump-config | grep -n "^- id: " | head -20
 ### 安装插件并核对结果
 
 ```sh
-dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.1
+dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.2
 ```
 
 安装后按四项逐一核对，缺一项都不能算装好：
@@ -88,7 +88,7 @@ node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8").replace(/^--
   "$DSH_HOME/profiles/kindergarten-demo/node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md"
 ```
 
-第 1 项应输出 `0.1.1`；第 3 项应为 `cc8af14ae7400255c6e51638e67985696ba676322d1e848092dbb011b4f0e09b`；第 4 项应为 `685eeff9e1c1cc20488b46a9633467f1999557ac770e127ff35c51888b645057 3172`。第 2 项的 `interactive-ui` 行必须位于 `# == @cadence-aria/dsh-iu-plugin` 这一层，不在层内说明插件的 bundle 补丁没有生效。（这两个摘要对应 npm `0.1.1`；按仓库 `main` 自建插件时摘要不同。）
+第 1 项应输出 `0.1.2`；第 3 项应为 `158cd35d859199caed8c24ac2afaa0e17a376e41b0df8cc2f89c1c07e21c8f2e`；第 4 项应为 `186ae4f6d46530430d25c1da995daa07579912d6a31eeb96aec5af8dd1219b36 3374`。第 2 项的 `interactive-ui` 行必须位于 `# == @cadence-aria/dsh-iu-plugin` 这一层，不在层内说明插件的 bundle 补丁没有生效。（这两个摘要对应 npm `0.1.2`；按仓库 `main` 自建插件时摘要不同。）
 
 同时看启动 stderr：出现 `skipping profile bundle` 或 `incompatible with dsh` 就是没装成功，不要只看安装日志。
 

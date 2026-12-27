@@ -470,7 +470,7 @@ Harness Studio 中让分阶段卡片真正出现，除了配置 Skills、MCP 和
 
 ## Form 初值类型的建卡前严格校验
 
-版本说明：该校验（`validatePresentFormTypes`）在仓库 `main` 中存在，随下一个 npm 版本发布；npm `0.1.1` 不包含它——用 `0.1.1` 时类型错误的 Form 初值不会被建卡拒绝，需要按仓库 `main` 自建插件。
+版本说明：该校验（`validatePresentFormTypes`）自 npm `0.1.2` 起随包提供；`0.1.1` 及更早版本不包含它——用旧版本时类型错误的 Form 初值不会被建卡拒绝，需要升级到 `0.1.2` 或按仓库 `main` 自建插件。
 
 在分阶段流程里，后续阶段的 `defaults` 会被模型复制进下一张卡的 `ui_present`。为避免类型被模型改写后把卡片卡死，Form 在**建卡前**做一次显式标量类型检查：
 

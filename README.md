@@ -8,7 +8,7 @@
 - [幼儿园三阶段信息收集示例](examples/kindergarten-staged/README.md)：分阶段动态表单的端到端业务示例，含业务 Skill 与 Node MCP 合成服务。
 - [贡献指南](CONTRIBUTING.md)：新增或修改组件必须同步编写使用文档、示例和目录登记，与组件实现同一个 PR 交付。
 
-**版本说明**：以下命令使用 npm `0.1.1` 与 DSH `0.2.2-rc.3`。相比 `0.1.0`，本版在原生会话恢复时按消息日志核对投递状态，并允许用户缩短超限内容后重新预检。Studio 的提交按钮使用独立的 Web 渲染包，升级服务端插件时也要核对前端版本。
+**版本说明**：以下命令使用 npm `0.1.2` 与 DSH `0.2.2-rc.3`。相比 `0.1.1`，本版在 Studio 与原生两条建卡入口增加 Form 初值类型建卡前校验：初值类型与 `schema.properties` 的显式 `type` 不符时返回 `INVALID_FIELD` 与实际字段路径，不做自动类型转换；随包通用 UI Skill 同步补充该约束。`0.1.1` 的会话恢复投递核对与超限后重新预检修复保持不变。Studio 的提交按钮使用独立的 Web 渲染包，升级服务端插件时也要核对前端版本。
 
 - [Harness Studio 标准使用手册](docs/harness-studio-guide.md)：通过 npm 安装 `@cadence-aria/dsh-iu-plugin`，装配幼儿园三功能案例，包含前端交互、后端 API、MCP 对接与 Skills 编排说明。
 - [官方 DSH 原生使用手册](docs/dsh-guide.md)：在 DSH `0.2.2-rc.3` Web profile 中安装 npm 插件并运行幼儿园案例。
@@ -64,7 +64,7 @@ dsh --profile kindergarten-demo --from-default-profile web --dump-config > "$DSH
 在刚创建的 profile 内从 registry 安装，不需要克隆插件源码。
 
 ```sh
-dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.1
+dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.2
 dsh --profile kindergarten-demo --dump-config | grep -A1 "^- id: interactive-ui"
 ```
 
@@ -74,7 +74,7 @@ dsh --profile kindergarten-demo --dump-config | grep -A1 "^- id: interactive-ui"
 
 - 安装成功，且 profile 的 `node_modules` 下有 `@cadence-aria/dsh-iu-plugin`。不要只根据安装日志判断插件是否加载。
 - stderr 没有 `skipping profile bundle` / `incompatible with dsh`；`--dump-config` 里 `interactive-ui` 顶层行恰好 1 个，且位于 `# == @cadence-aria/dsh-iu-plugin` 层。
-- 已安装目录 `$DSH_HOME/profiles/kindergarten-demo/node_modules/@cadence-aria/dsh-iu-plugin/` 下有 `skills/dsh-interactive-ui/SKILL.md`，其 SHA-256 为 `cc8af14ae7400255c6e51638e67985696ba676322d1e848092dbb011b4f0e09b`。
+- 已安装目录 `$DSH_HOME/profiles/kindergarten-demo/node_modules/@cadence-aria/dsh-iu-plugin/` 下有 `skills/dsh-interactive-ui/SKILL.md`，其 SHA-256 为 `158cd35d859199caed8c24ac2afaa0e17a376e41b0df8cc2f89c1c07e21c8f2e`。
 
 `engines.dsh` 必须是精确字面量 `"0.2.2-rc.3"`（包内已如此声明）。rc.3 的兼容性判定 **[实测]**：
 
@@ -101,10 +101,10 @@ dsh --profile kindergarten-demo --dump-config | grep -A1 "^- id: interactive-ui"
 ```sh
 # 在启动前核对已安装文件；业务配置完成后按原生手册 §5 启动
 F="$DSH_HOME/profiles/kindergarten-demo/node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md"
-sha256sum "$F"                      # cc8af14a…（原始字节，5884 字节）
+sha256sum "$F"                      # 158cd35d…（原始字节，6298 字节）
 # 正文 = 去掉 frontmatter 后 trim()，与宿主登记的 content 同规则
 node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8").replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/,"").trim();console.log(require("crypto").createHash("sha256").update(s).digest("hex"), s.length)' "$F"
-# 685eeff9e1c1cc20488b46a9633467f1999557ac770e127ff35c51888b645057 3172
+# 186ae4f6d46530430d25c1da995daa07579912d6a31eeb96aec5af8dd1219b36 3374
 ```
 
 一般接入只需按 §2.6 查看实际轨迹。开发宿主扩展时，可选用只读观察插件核对目标 Agent 的 scope：等待 `skills.get` 返回非 `undefined` 后再比较正文。
@@ -112,7 +112,7 @@ node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8").replace(/^--
 | 检查 | 期望 |
 |---|---|
 | `skills.get('dsh-interactive-ui', { scope: agent })` | `source === 'runtime'`、`provider === 'runtime'`，`path` 指向已安装包内文件 |
-| 返回的 `content` 的 SHA-256 | `685eeff9…`，与上面算出的正文哈希相同 |
+| 返回的 `content` 的 SHA-256 | `186ae4f6…`，与上面算出的正文哈希相同 |
 | 工具清单 | 含 `ui_present`、`ui_update`、`ui_close` 与 `skill` |
 
 `source` 若是 `project-dsh`，说明被项目根同名 Skill 遮蔽（见 §2.7）。
@@ -224,7 +224,7 @@ dsh --profile kindergarten-demo --dump-config | grep -n "id: mcp-kindergarten"
 | 目标 Agent 的 Skill 目录 **[实测]** | `dsh-interactive-ui`（runtime/runtime）与业务 Skill（project-dsh/filesystem）；目录只含 `name` 与 `description` |
 | 另一预设的 Agent（同一工作目录）**[实测]** | 有 UI 工具与 Skill，**没有**业务 MCP 工具 |
 | 会话轨迹 **[实测]** | 有通用 UI 与对应业务 Skill 的实际读取，`ui_present` 创建登记卡；用户确认后才调用业务写工具，检查对应的 `tool/result` |
-| `skill` 工具返回的正文 **[实测]** | 两份 Skill 的内嵌正文哈希分别等于登记正文与项目文件正文（通用 UI Skill 为 `685eeff9…`） |
+| `skill` 工具返回的正文 **[实测]** | 两份 Skill 的内嵌正文哈希分别等于登记正文与项目文件正文（通用 UI Skill 为 `186ae4f6…`） |
 | 卡片点击续接 **[契约]** | 在同一会话追加 §4 的 `IUI_AGENT_ACTION/1` 回合。业务 `request_id` 的生成和复用服从业务 Skill 约定，不由宿主自动填入 |
 
 切换模式、移除业务工具、更换同名 Skill 后，再检查拒绝与隔离。不要只凭 `--dump-config` 一项判通过。
@@ -260,7 +260,7 @@ Studio 不安装 Web profile。先部署带插件的镜像，再导入 Skills、
 ### 3.1 通过 npm 安装插件产物（平台管理员）
 
 - 插件发布为 npm 包 `@cadence-aria/dsh-iu-plugin`；构建产物包含 `dist/studio-entry.mjs`（包内导出名 `./studio-entry`；同字节的另一份输出为 `dist/studio/bridge.mjs`）与 `dist/studio-entry.manifest.json`（含 `name`、`version`、`artifact`、`bytes`、`sha256`）。
-- 平台管理员在镜像构建时通过 npm 安装固定版本，例如 `IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.1`；`server/Dockerfile.all-in-one` 与 `server/Dockerfile.runtime` 的 `iui-plugin` 阶段会把包内 `studio-entry.mjs` 安装到 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`，把清单安装到同目录。只有管理员可部署，租户不能上传 Node 可执行插件。工作台使用同版协议、共享渲染器与 Studio 适配包，不加载原生 Web client。
+- 平台管理员在镜像构建时通过 npm 安装固定版本，例如 `IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.2`；`server/Dockerfile.all-in-one` 与 `server/Dockerfile.runtime` 的 `iui-plugin` 阶段会把包内 `studio-entry.mjs` 安装到 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`，把清单安装到同目录。只有管理员可部署，租户不能上传 Node 可执行插件。工作台使用同版协议、共享渲染器与 Studio 适配包，不加载原生 Web client。
 - 测试和正式环境都从 registry 安装固定版本。本地开发才可挂载本地构建结果。`.podman-dev` 是验收工作区的辅助脚本，不是克隆本仓库的前提。见 [Studio 手册](docs/harness-studio-guide.md)。
 
 ### 3.2 导入通用 UI Skill 与业务 Skills
