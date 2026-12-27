@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -370,6 +371,12 @@ func toolDefinitions() []map[string]any {
 			"request_id": stringProperty("Stable idempotency key."), "enrollment_id": stringProperty("Enrollment identifier returned by student_enroll."), "recipient_id": stringProperty("Guardian inbox identifier returned by student_enroll."), "body": stringProperty("Notice body."),
 		})},
 		{"name": "request_status", "description": "Read the result for a request owned by this service identity and namespace.", "inputSchema": schema([]string{"request_id"}, map[string]any{"request_id": stringProperty("Previously submitted request identifier.")})},
+		{"name": "submit_stage", "description": "Submit one enrollment stage and receive the next stage fields or the final receipt.", "inputSchema": schema([]string{"request_id", "stage", "fields"}, map[string]any{
+			"request_id": stringProperty("Stable idempotency key."),
+			"stage":      map[string]any{"type": "integer", "description": "Stage number: 1, 2, or 3."},
+			"flow_id":    stringProperty("Enrollment flow identifier; required for stage 2 and 3 and rejected for stage 1."),
+			"fields":     map[string]any{"type": "object", "description": "Exactly the four fields declared by next_stage for the current stage."},
+		})},
 	}
 }
 
@@ -400,6 +407,455 @@ type statusInput struct {
 	RequestID string `json:"request_id"`
 }
 
+type stageInput struct {
+	RequestID string          `json:"request_id"`
+	Stage     int             `json:"stage"`
+	FlowID    stageFlowID     `json:"flow_id"`
+	Fields    json.RawMessage `json:"fields"`
+}
+
+// stageFlowID keeps the presence of the flow_id key apart from its value so an
+// explicit null or empty string is never mistaken for an omitted key.
+type stageFlowID struct {
+	present bool
+	value   string
+}
+
+func (f *stageFlowID) UnmarshalJSON(data []byte) error {
+	f.present = true
+	var value *string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if value != nil {
+		f.value = strings.TrimSpace(*value)
+	}
+	return nil
+}
+
+type stageDigest struct {
+	Stage         int            `json:"stage"`
+	FlowID        string         `json:"flow_id"`
+	FlowIDPresent bool           `json:"flow_id_present"`
+	Fields        map[string]any `json:"fields"`
+}
+
+type stageFieldSpec struct {
+	name    string
+	title   string
+	typeOf  string
+	input   string
+	options []string
+	date    bool
+}
+
+type stageSpec struct {
+	stage       int
+	title       string
+	submitLabel string
+	summary     string
+	fields      []stageFieldSpec
+	defaults    map[string]any
+}
+
+const (
+	flowInProgress = "in_progress"
+	flowCompleted  = "completed"
+)
+
+const (
+	maxStageCountExponent = 18
+	maxStageNumberText    = 64
+)
+
+var stageSpecs = map[int]stageSpec{
+	1: {
+		stage:       1,
+		title:       "阶段 1/3 · 幼儿基本信息",
+		submitLabel: "确认并提交阶段 1",
+		summary:     "阶段 1 需要填写幼儿基本信息共 4 个字段。",
+		fields: []stageFieldSpec{
+			{name: "child_name", title: "幼儿姓名", typeOf: "string", input: "text"},
+			{name: "birth_date", title: "出生日期", typeOf: "string", input: "text", date: true},
+			{name: "gender", title: "性别", typeOf: "string", input: "choice", options: []string{"男", "女"}},
+			{name: "class_name", title: "班级", typeOf: "string", input: "choice", options: []string{"小班", "中班", "大班"}},
+		},
+		defaults: map[string]any{},
+	},
+	2: {
+		stage:       2,
+		title:       "阶段 2/3 · 监护人信息",
+		submitLabel: "确认并提交阶段 2",
+		summary:     "阶段 2 需要填写监护人信息共 4 个字段。",
+		fields: []stageFieldSpec{
+			{name: "guardian_name", title: "监护人姓名", typeOf: "string", input: "text"},
+			{name: "guardian_relation", title: "与幼儿关系", typeOf: "string", input: "choice", options: []string{"父亲", "母亲", "其他监护人"}},
+			{name: "guardian_phone", title: "联系电话", typeOf: "string", input: "text"},
+			{name: "siblings_count", title: "兄弟姐妹数量", typeOf: "number", input: "number"},
+		},
+		defaults: map[string]any{"guardian_name": "林海", "guardian_relation": "父亲", "guardian_phone": "138-0000-0000", "siblings_count": 1},
+	},
+	3: {
+		stage:       3,
+		title:       "阶段 3/3 · 健康与接送信息",
+		submitLabel: "确认并提交阶段 3",
+		summary:     "阶段 3 需要填写健康与接送信息共 4 个字段。",
+		fields: []stageFieldSpec{
+			{name: "allergy_note", title: "过敏说明", typeOf: "string", input: "text"},
+			{name: "health_note", title: "健康说明", typeOf: "string", input: "text"},
+			{name: "pickup_person", title: "接送人", typeOf: "string", input: "text"},
+			{name: "meal_preference", title: "餐食偏好", typeOf: "string", input: "choice", options: []string{"普通餐", "素食", "清真餐"}},
+		},
+		defaults: map[string]any{"allergy_note": "无", "health_note": "无", "pickup_person": "测试家长", "meal_preference": "普通餐"},
+	},
+}
+
+var receiptFieldNames = []string{
+	"child_name", "birth_date", "gender", "class_name",
+	"guardian_name", "guardian_relation", "guardian_phone", "siblings_count",
+	"allergy_note", "health_note", "pickup_person", "meal_preference",
+}
+
+func nextStagePayload(stage int) map[string]any {
+	spec, ok := stageSpecs[stage]
+	if !ok {
+		return nil
+	}
+	fields := make([]map[string]any, 0, len(spec.fields))
+	paths := make([]string, 0, len(spec.fields))
+	for _, field := range spec.fields {
+		item := map[string]any{"name": field.name, "title": field.title, "type": field.typeOf, "input": field.input}
+		if len(field.options) > 0 {
+			options := make([]map[string]any, 0, len(field.options))
+			for _, option := range field.options {
+				options = append(options, map[string]any{"value": option, "label": option})
+			}
+			item["options"] = options
+		}
+		fields = append(fields, item)
+		paths = append(paths, fmt.Sprintf("/stage%d/%s", stage, field.name))
+	}
+	return map[string]any{
+		"stage":        spec.stage,
+		"title":        spec.title,
+		"summary":      spec.summary,
+		"submit_label": spec.submitLabel,
+		"fields":       fields,
+		"defaults":     spec.defaults,
+		"read_paths":   paths,
+	}
+}
+
+func decodeStageFields(raw json.RawMessage) map[string]any {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return map[string]any{}
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	var fields map[string]any
+	if err := decoder.Decode(&fields); err != nil || fields == nil {
+		return map[string]any{}
+	}
+	return fields
+}
+
+func normalizeStageFields(fields map[string]any, numberFields map[string]bool) map[string]any {
+	normalized := make(map[string]any, len(fields))
+	for name, value := range fields {
+		if text, ok := value.(string); ok {
+			normalized[name] = strings.TrimSpace(text)
+			continue
+		}
+		if numberFields[name] {
+			if number, ok := value.(json.Number); ok {
+				if canonical, valid := stageIntegerValue(number); valid {
+					normalized[name] = json.Number(canonical)
+					continue
+				}
+			}
+		}
+		normalized[name] = value
+	}
+	return normalized
+}
+
+// stageIntegerValue reports the canonical decimal text of a non-negative
+// integer number; 1, 1.0 and 1e0 are the same count, 1.5 and -1 are not, and
+// -0 is the same count as 0. The raw text is bounded before anything is
+// computed, so a short exponent or a long literal is rejected instead of
+// being expanded into a huge value.
+func stageIntegerValue(number json.Number) (string, bool) {
+	text := number.String()
+	if text == "" || len(text) > maxStageNumberText {
+		return "", false
+	}
+	negative := false
+	if strings.HasPrefix(text, "-") {
+		negative = true
+		text = text[1:]
+	}
+	mantissa := text
+	exponent := 0
+	if index := strings.IndexAny(text, "eE"); index >= 0 {
+		parsed, err := strconv.Atoi(text[index+1:])
+		if err != nil || parsed > maxStageCountExponent || parsed < -maxStageCountExponent {
+			return "", false
+		}
+		mantissa = text[:index]
+		exponent = parsed
+	}
+	whole, fraction := mantissa, ""
+	if index := strings.Index(mantissa, "."); index >= 0 {
+		whole, fraction = mantissa[:index], mantissa[index+1:]
+	}
+	if whole == "" && fraction == "" {
+		return "", false
+	}
+	digits := whole + fraction
+	for index := range digits {
+		if digits[index] < '0' || digits[index] > '9' {
+			return "", false
+		}
+	}
+	exponent -= len(fraction)
+	trimmed := strings.TrimLeft(digits, "0")
+	if trimmed == "" {
+		return "0", true
+	}
+	if negative {
+		return "", false
+	}
+	if exponent >= 0 {
+		if len(trimmed)+exponent > maxStageNumberText {
+			return "", false
+		}
+		return trimmed + strings.Repeat("0", exponent), true
+	}
+	scale := -exponent
+	if scale > len(trimmed) {
+		return "", false
+	}
+	for index := len(trimmed) - scale; index < len(trimmed); index++ {
+		if trimmed[index] != '0' {
+			return "", false
+		}
+	}
+	canonical := trimmed[:len(trimmed)-scale]
+	return canonical, true
+}
+
+// stageNumberFields lists the number fields of a stage so that only the
+// sibling count is checked and canonicalized as a count.
+func stageNumberFields(stage int) map[string]bool {
+	spec, ok := stageSpecs[stage]
+	if !ok {
+		return nil
+	}
+	names := make(map[string]bool)
+	for _, field := range spec.fields {
+		if field.typeOf == "number" {
+			names[field.name] = true
+		}
+	}
+	return names
+}
+
+func validateStageFields(spec stageSpec, fields map[string]any) error {
+	names := make([]string, 0, len(spec.fields))
+	for _, field := range spec.fields {
+		names = append(names, field.name)
+	}
+	if len(fields) != len(names) {
+		return fmt.Errorf("fields must contain exactly %s for stage %d", strings.Join(names, ", "), spec.stage)
+	}
+	for _, name := range names {
+		if _, ok := fields[name]; !ok {
+			return fmt.Errorf("fields must contain exactly %s for stage %d", strings.Join(names, ", "), spec.stage)
+		}
+	}
+	for _, field := range spec.fields {
+		value := fields[field.name]
+		if field.typeOf == "number" {
+			number, ok := value.(json.Number)
+			if !ok {
+				return fmt.Errorf("field %s must be a number", field.name)
+			}
+			if _, ok := stageIntegerValue(number); !ok {
+				return fmt.Errorf("field %s must be a number", field.name)
+			}
+			continue
+		}
+		text, ok := value.(string)
+		if !ok || text == "" {
+			return fmt.Errorf("field %s must be a string", field.name)
+		}
+		if field.date {
+			if _, err := time.Parse("2006-01-02", text); err != nil {
+				return errors.New("birth_date must use YYYY-MM-DD")
+			}
+		}
+		if len(field.options) > 0 && !containsStageOption(field.options, text) {
+			return fmt.Errorf("field %s must be one of %s", field.name, strings.Join(field.options, ", "))
+		}
+	}
+	return nil
+}
+
+func containsStageOption(options []string, value string) bool {
+	for _, option := range options {
+		if option == value {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *server) submitStage(input stageInput) (map[string]any, error) {
+	if strings.TrimSpace(input.RequestID) == "" {
+		return nil, errors.New("request_id is required")
+	}
+	fields := normalizeStageFields(decodeStageFields(input.Fields), stageNumberFields(input.Stage))
+	digest, err := requestDigest("submit_stage", stageDigest{Stage: input.Stage, FlowID: input.FlowID.value, FlowIDPresent: input.FlowID.present, Fields: fields})
+	if err != nil {
+		return nil, err
+	}
+	result, _, err := s.store.apply(input.RequestID, "submit_stage", digest, func(data *persistedState) (map[string]any, error) {
+		return s.createStage(data, input, fields)
+	})
+	return result, err
+}
+
+func (s *server) createStage(data *persistedState, input stageInput, fields map[string]any) (map[string]any, error) {
+	spec, ok := stageSpecs[input.Stage]
+	if !ok {
+		return nil, errors.New("stage must be 1, 2, or 3")
+	}
+	flowID := input.FlowID.value
+	if input.Stage == 1 {
+		if input.FlowID.present {
+			return nil, errors.New("flow_id must be omitted for stage 1")
+		}
+	} else if flowID == "" {
+		return nil, errors.New("flow_id is required for stage 2 and 3")
+	}
+
+	flow := flowRecord{Status: flowInProgress, FieldsByStage: map[string]map[string]any{}}
+	if input.Stage > 1 {
+		existing, found := data.Flows[flowID]
+		if !found {
+			return nil, errors.New("flow_id is not found")
+		}
+		if existing.Status == flowCompleted {
+			return nil, errors.New("flow is already completed")
+		}
+		expected := existing.LastStage + 1
+		if input.Stage != expected {
+			return nil, fmt.Errorf("stage is out of order; expected stage %d", expected)
+		}
+		flow = existing
+	}
+	if err := validateStageFields(spec, fields); err != nil {
+		return nil, err
+	}
+	if input.Stage == 1 {
+		id, err := newID("flow")
+		if err != nil {
+			return nil, err
+		}
+		flow.FlowID = id
+	}
+	flow.LastStage = input.Stage
+	flow.FieldsByStage[strconv.Itoa(input.Stage)] = fields
+
+	var enrollmentID string
+	var item enrollment
+	if input.Stage == 3 {
+		id, err := newID("enr")
+		if err != nil {
+			return nil, err
+		}
+		enrollmentID = id
+		stageOne := flow.FieldsByStage["1"]
+		stageTwo := flow.FieldsByStage["2"]
+		item = enrollment{
+			ID:           enrollmentID,
+			RequestID:    input.RequestID,
+			ChildName:    stageFieldText(stageOne, "child_name"),
+			BirthDate:    stageFieldText(stageOne, "birth_date"),
+			ClassName:    stageFieldText(stageOne, "class_name"),
+			GuardianName: stageFieldText(stageTwo, "guardian_name"),
+			RecipientID:  "guardian_" + enrollmentID,
+		}
+		data.Enrollments[enrollmentID] = item
+		flow.EnrollmentID = enrollmentID
+		flow.Status = flowCompleted
+	}
+	data.Flows[flow.FlowID] = flow
+
+	if input.Stage < 3 {
+		return map[string]any{
+			"flow_id":    flow.FlowID,
+			"stage":      input.Stage,
+			"status":     flowInProgress,
+			"summary":    fmt.Sprintf("阶段 %d 已受理，共 %d 个字段；请继续填写下一阶段。", input.Stage, len(fields)),
+			"next_stage": nextStagePayload(input.Stage + 1),
+		}, nil
+	}
+
+	receiptID, err := newID("receipt")
+	if err != nil {
+		return nil, err
+	}
+	receipt := map[string]any{
+		"receipt_id":       receiptID,
+		"flow_id":          flow.FlowID,
+		"enrollment_id":    enrollmentID,
+		"recipient_id":     item.RecipientID,
+		"request_id":       input.RequestID,
+		"status":           flowCompleted,
+		"completed_stages": 3,
+		"completed_fields": completedFieldCount(flow),
+	}
+	for _, name := range receiptFieldNames {
+		receipt[name] = receiptFieldValue(flow, name)
+	}
+	return map[string]any{
+		"flow_id":       flow.FlowID,
+		"stage":         3,
+		"status":        flowCompleted,
+		"summary":       "阶段 3 已受理，登记已完成。",
+		"next_stage":    nil,
+		"final_receipt": receipt,
+	}, nil
+}
+
+func stageFieldText(fields map[string]any, name string) string {
+	text, _ := fields[name].(string)
+	return text
+}
+
+func completedFieldCount(flow flowRecord) int {
+	count := 0
+	for _, fields := range flow.FieldsByStage {
+		count += len(fields)
+	}
+	return count
+}
+
+func receiptFieldValue(flow flowRecord, name string) any {
+	for stage := 1; stage <= 3; stage++ {
+		fields, ok := flow.FieldsByStage[strconv.Itoa(stage)]
+		if !ok {
+			continue
+		}
+		if value, found := fields[name]; found {
+			return value
+		}
+	}
+	return nil
+}
+
 func (s *server) callTool(params map[string]json.RawMessage) map[string]any {
 	var invocation struct {
 		Name      string                     `json:"name"`
@@ -427,6 +883,12 @@ func (s *server) callTool(params map[string]json.RawMessage) map[string]any {
 		if err = decodeParams(invocation.Arguments, &input); err == nil {
 			result, err = s.status(input)
 		}
+	case "submit_stage":
+		var input stageInput
+		if decodeErr := decodeParams(invocation.Arguments, &input); decodeErr != nil {
+			return toolError("invalid tool arguments")
+		}
+		result, err = s.submitStage(input)
 	default:
 		return toolError("unknown tool")
 	}

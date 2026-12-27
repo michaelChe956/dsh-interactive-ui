@@ -1,5 +1,29 @@
 # 幼儿园案例双宿主测试报告（2026-12-25）
 
+## 0.1.3 单预设三阶段登记（2026-12-28）
+
+`@cadence-aria/dsh-iu-plugin@0.1.3`（标签 `v0.1.3` → `5662867`，[发布流水线](https://github.com/michaelChe956/dsh-interactive-ui/actions/runs/52138040243)通过，registry shasum `2e3bd5133dda3a5e4e10ac3ea1d7e8907f2bdb39`）在 Harness Studio 5273 上完成单预设三阶段登记、只读查看与家长通知。包内清单为 `0.1.3`、57079 字节、SHA-256 `d7e2356cbd061c4d1ef7f9ae755395a583c822dc1e66982899bb02132f923eb9`；随包通用 UI Skill SHA-256 `158cd35d859199caed8c24ac2afaa0e17a376e41b0df8cc2f89c1c07e21c8f2e`。
+
+- Harness Studio `dev`（`903e5ea`，MR !17、!18）：npm 模式，容器内无本地 bridge 挂载。`server-all-in-one` 镜像 `3c3d0597…`（`sha256:b993f43de5cd7e9ff56295bb6a165c1cae7f4c75e550dc5a39d2d188dd557bc4`），`web-dev` 镜像 `7a64a2b7…`（`sha256:8818c7a1d84cfb79348fe7f605eddb7d085e574b526cdb60d27c5dc036f76fe2`），`kindergarten-mcp` 镜像 `86c82b21…`（`sha256:fe79398101b892f62ad34f4105f69252c3e686df2e7afb3d6f1f7f243aa5fd23`）。
+- 预设 `tenant/kindergarten_collector` v17，真实模型 `deepseek-flash`，MCP 继承 1、Skills 继承 4（`dsh-interactive-ui@1.0.2`、`kindergarten-staged-enrollment@2.0.0`、`kindergarten-enrollment-view@1.1.0`、`kindergarten-parent-notice@1.1.0`）。连接器 `kindergarten-mcp` 白名单为 `submit_stage`、`request_status`、`parent_notice_send`，不含 `student_enroll`。准入名单含 `preset-general` 与该预设。
+- 示范会话 `conv_0a48d0c58c716792009a74da`（保留）。全部为合成数据，通知只写入本地测试收件箱。
+
+| 顺序 | 用户操作与可观察结果 | 实际调用 |
+|---|---|---|
+| 1 | 发起登记，只出现阶段 1 卡，确认前无业务写入 | 无 |
+| 2 | 修改幼儿姓名后确认，确认摘要列出本阶段四条路径与修改后的值 | `submit_stage`（阶段 1） |
+| 3 | 阶段 2 卡字段来自上一阶段返回，确认后继续 | `submit_stage`（阶段 2） |
+| 4 | 阶段 3 卡确认后出现登记回执，含真实登记编号与收件人 | `submit_stage`（阶段 3） |
+| 5 | 请求查看，出现只读查看卡，仅有本地全屏动作 | `request_status` |
+| 6 | 请求通知，先出现通知确认卡，确认后写入本地收件箱并出现通知回执 | `parent_notice_send` |
+| 7 | 要求按阶段 1 原请求键复核，只读返回阶段进度，无新增请求 | `request_status` |
+
+- 三次 `submit_stage` 的 `request_id` 分别等于对应卡片动作的 `operationId`（`op_c7b660e2…`、`op_3b4877f8…`、`op_9ddb5677…`）；通知使用独立请求键 `notice_2f6c1d9a…`。全程没有 `student_enroll` 调用。
+- 三张阶段卡与回执卡的组件类型并集为 22 类，无缺失；阶段 1 卡可展开全屏并收回。
+- MCP 持久状态增量：`requests` +4（3 次 `submit_stage`、1 次 `parent_notice_send`）、`enrollments` +1、`inbox` +1、`flows` +1；查看与复核不新增记录。
+
+限制：未做故障注入，「结果未知」只以按原请求键只读复核演示；未测并发与性能；本次未在官方 DSH 原生 Web 复跑三阶段装配。上一节 0.1.1 的单步登记结果为历史记录，不被本节替代。
+
 ## 0.1.1 双宿主回归
 
 `@cadence-aria/dsh-iu-plugin@0.1.1` 已[发布到 npm](https://www.npmjs.com/package/@cadence-aria/dsh-iu-plugin/v/0.1.1)。使用[幼儿园案例](../examples/kindergarten/README.md)，两个宿主各在同一会话完成登记、只读查看、家长通知。测试仅使用合成数据；通知只写入本地测试收件箱，不对外投递。

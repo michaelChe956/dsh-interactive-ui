@@ -36,7 +36,7 @@
 2. 宿主对动作做预检，列出将发送的字段、问题与警告；
 3. 用户确认后，ActionClient 生成新的 `operationId` 并派发；
 4. 卡片收到 `ui_receipt`；
-5. Agent 的同一会话收到 `IUI_AGENT_ACTION/1` 消息，调用 `student_enroll` 等业务工具；
+5. Agent 的同一会话收到 `IUI_AGENT_ACTION/1` 消息，调用 `submit_stage` 等业务工具；
 6. 业务工具返回真实结果后，Agent 用 [Receipt](components/Receipt.md) 创建回执卡。
 
 ## 用户确认前需要知道什么
@@ -50,6 +50,8 @@
 `ui_receipt.status = "succeeded"` 只说明这一次动作消息已投递或已处理。只有业务工具返回记录编号、查询结果或持久写入证据，才能把业务回执标为成功。
 
 > 如果网络中断或超时，使用原来的业务 `request_id` 查询状态；不要生成新的请求键再次提交。
+
+分阶段流程里还有一条更强的约束：**每张阶段卡的 `request_id` 固定为该卡第一次提交动作的 `operationId`**。用户在同一张卡上再次点击提交时，新消息里的 `operationId` 不作为新的请求键——否则阶段 1 会新建一条流程与一条登记。待核期间只查不写：只用原键调只读查询工具，不重发、不换键、不跳步。
 
 ## 本地动作
 

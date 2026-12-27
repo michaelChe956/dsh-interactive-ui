@@ -1,6 +1,6 @@
 # Harness Studio 使用手册：接入 `@cadence-aria/dsh-iu-plugin`
 
-本文是 Harness Studio 的标准接入流程。示例统一使用 [`examples/kindergarten/`](../examples/kindergarten/README.md) 的幼儿园三功能案例：**幼儿入园登记（全组件卡片）→ 入园登记信息查看（只读）→ 家长通知**。
+本文是 Harness Studio 的标准接入流程。示例统一使用 [`examples/kindergarten/`](../examples/kindergarten/README.md) 的幼儿园单预设案例：**三阶段入园登记 → 入园登记信息查看（只读）→ 家长通知**。该案例只激活**一个**业务预设 `kindergarten_collector`。
 
 > 正式环境和测试环境从 npm registry 安装插件包（`@cadence-aria/dsh-iu-plugin`），不要把 `dsh-interactive-ui` 源码目录 bind mount 进 Studio 容器。Harness Studio 只需要插件包内的 `dist/studio-entry.mjs` 与 `dist/studio-entry.manifest.json`。本地开发/HMR 才允许使用本地构建产物挂载，见 §3.1。
 
@@ -8,7 +8,7 @@
 
 - 已具备 Harness Studio 部署环境、运行时 `@deepseek-ai/dsh@0.2.2-rc.3` 和一个可用的模型。可选 `all-in-one` 或配对的 `api` + `runtime`。
 - 镜像构建器能访问 npm registry。使用公共发行版**不需要发布权限**。
-- 幼儿园案例的三份业务 Skill 和 MCP 来自 [DIU 仓库](../examples/kindergarten/README.md)，不是从 npm 安装。MCP 地址必须从 Studio 服务端可达。
+- 幼儿园案例的三份业务 Skill 和 MCP 来自 [DIU 仓库](../examples/kindergarten/README.md)，不是从 npm 安装；通用 UI Skill 随 npm 包发行。MCP 地址必须从 Studio 服务端可达。
 - 管理员需按操作具备 `skill:manage`、`mcp:manage`、`preset:manage` 权限；管理系统级资产另需 `system:manage`。
 
 推荐顺序：按 §3 准备镜像，按 §5–7 配置业务并拿到实际预设 ID，再按 §4 放行、重启，最后按 §8 验收。
@@ -98,8 +98,8 @@ runtime:
       bridge_entry: /opt/harness-studio/dsh-bridge/iui/bridge.mjs
       version: "0.1.3"
       sha256: "d7e2356cbd061c4d1ef7f9ae755395a583c822dc1e66982899bb02132f923eb9"
-      tenant_ids: ["<目标租户ID>"]
-      preset_ids: ["<幼儿园预设ID>"]
+      tenant_ids: ["tenant-dev-1"]
+      preset_ids: ["<幼儿园预设ID>", "preset-general"]
 ```
 
 规则：
@@ -107,94 +107,133 @@ runtime:
 - `bridge_entry` 必须是绝对路径的普通可读文件，不能是符号链接；
 - `sha256` 必须等于文件实际 SHA-256，不匹配时服务拒绝启动；
 - `tenant_ids` 与 `preset_ids` 同时命中才为对应会话开放卡片工具；
+- `preset_ids` 是**追加**语义：新增业务预设时保留原有的 `preset-general`（通用助手），不要整表替换；
 - 在 `all-in-one` / `runtime` 不要设置 `ui.agent_dispatch_enabled: true`。拆分部署时，仅在 API 实例配置 `ui.agent_dispatch_enabled: true`，并保证已放行的 runtime 与之共享 MySQL 和 Redis；否则 Agent 动作无法续接。
 
 ## 5. 导入 Skills
 
 进入 Studio 的 Skills 管理页（或 `POST /api/v1/admin/skills/import`），分别导入并启用四份 Skill：
 
-1. **通用 UI Skill**：从已安装 npm 包读取 `node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md`；
-2. `examples/kindergarten/skills/kindergarten-enrollment/SKILL.md`；
-3. `examples/kindergarten/skills/kindergarten-enrollment-view/SKILL.md`；
-4. `examples/kindergarten/skills/kindergarten-parent-notice/SKILL.md`。
+1. **通用 UI Skill**：从已安装 npm 包 `0.1.3` 读取 `node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md`；**导入前先按文件摘要核对内容**，确认拿到的是该 npm 实包里的那一份：
+   ```sh
+   sha256sum node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md
+   ```
+   npm `0.1.3` 实包的这个文件摘要为 `158cd35d859199caed8c24ac2afaa0e17a376e41b0df8cc2f89c1c07e21c8f2e`（仓库 `main` 自建插件时摘要不同）。摘要不符时不要导入，先确认包版本与来源；
+2. `examples/kindergarten/skills/kindergarten-staged-enrollment/SKILL.md`（三阶段登记）；
+3. `examples/kindergarten/skills/kindergarten-enrollment-view/SKILL.md`（只读查看）；
+4. `examples/kindergarten/skills/kindergarten-parent-notice/SKILL.md`（家长通知）。
 
-四份文件的 frontmatter 都没有 `version`，导入时须显式传入不可变的 `content_version`。例如通用 UI `1.0.1`、登记 `1.1.0`、查看及通知各 `1.0.0`。JSON 导入的 `content` 使用文件全文，`code` 可取 frontmatter 中的 `name`，`scope_type` 选 `tenant` 或有权限的 `system`。记录响应的 `scope_type`、`code`、`content_version`、`content_hash`，用管理页或 `PUT /api/v1/admin/skills/{scope}/{code}/{version}/status` 启用。
+四份文件的 frontmatter 都没有 `version`，导入时须显式传入**新的不可变 `content_version`**：通用 UI `1.0.2`、三阶段登记 `2.0.0`、查看 `1.1.0`、通知 `1.1.0`。已有不同内容的版本绝不覆盖，按 `scope/code/content_version` 新建。JSON 导入的 `content` 使用文件全文，`code` 可取 frontmatter 中的 `name`，`scope_type` 选 `tenant` 或有权限的 `system`。记录响应的 `scope_type`、`code`、`content_version`、`content_hash`，用管理页或 `PUT /api/v1/admin/skills/{scope}/{code}/{version}/status` 启用。
+
+`examples/kindergarten/skills/kindergarten-enrollment/SKILL.md` 是历史单步登记 Skill，新预设不引用它；若旧版本仍处于启用状态，按 §7.3 的清理步骤**仅停用**，不删除业务数据。
 
 ## 6. 配置幼儿园测试 MCP
 
 先按[案例说明](../examples/kindergarten/README.md)启动服务。创建连接器用 `POST /api/v1/admin/mcp-connectors`，更新用 `PUT /api/v1/admin/mcp-connectors/{id}` 并携带 `expected_revision`。
 
+本案例**复用已有的 `kindergarten-mcp` 连接器**，不新建：先 `GET /api/v1/admin/mcp-connectors` 取回实际记录与当前 `expected_revision`，再以该 `revision` 完整 `PUT` 更新。更新时保留 `code`、`name`、`description`、`transport`、`endpoint_url`、`auth_mode`、`auth_config`、`is_inject_system_prompt`、`prompt_policy`、`system_prompt_name`、`timeout_seconds`、`status` 与同源地址，只改工具白名单；保留 `static_bearer`，**不传 secret**，令牌继续由凭据管理保管。
+
 | 字段 | 值 |
 |---|---|
-| `code`、`name` | 例如 `kindergarten-mcp`、幼儿园测试服务 |
+| `code`、`name` | 沿用已有值，例如 `kindergarten-mcp`、幼儿园测试服务 |
 | `transport` | `streamable_http` |
-| `endpoint_url` | 例如共享网络的 `http://kindergarten-mcp:8080/mcp`，不要把宿主机的 `127.0.0.1` 直接填给容器 |
+| `endpoint_url` | 沿用已有共享网络地址，例如 `http://kindergarten-mcp:8080/mcp`，不要把宿主机的 `127.0.0.1` 直接填给容器 |
 | `auth_mode` | `static_bearer` |
-| `secret.token` | 通过凭据管理界面设置 MCP 使用的令牌，不写入 Skill、预设、普通配置或日志 |
-| `tool_policy.allowlist` | 字符串数组 `["student_enroll", "request_status", "parent_notice_send"]` |
+| `secret.token` | 保持不变，不写入 Skill、预设、普通配置或日志；更新请求不传 secret |
+| `tool_policy.allowlist` | 精确改为 `["submit_stage", "request_status", "parent_notice_send"]` |
 
-部署优先使用 HTTPS。仅限隔离的本地 HTTP 环境，须显式允许 `security.egress.allow_insecure_http`，私网目的地址只为该服务配置最小的 `allowed_cidrs`。启用后执行 `POST /api/v1/admin/mcp-connectors/{id}/probe`，复核三个工具，记录连接器 `id` 与 `revision`。
+白名单只含这三个工具：登记走 `submit_stage`，查看走 `request_status`，通知走 `parent_notice_send`。**`student_enroll` 不进入新预设**——它属于历史单步登记，服务端仍保留该工具，但不在新预设的工具清单里。
+
+部署优先使用 HTTPS。仅限隔离的本地 HTTP 环境，须显式允许 `security.egress.allow_insecure_http`，私网目的地址只为该服务配置最小的 `allowed_cidrs`。启用后执行 `POST /api/v1/admin/mcp-connectors/{id}/probe`，复核服务发现的三项工具与工作台实际可用的三项一致，记录连接器 `id` 与 `revision`。
 
 ## 7. 装配同一个预设
 
-在预设管理页创建、发布并启用目标预设。可用 `POST /api/v1/admin/presets` 创建，使用 `PUT /api/v1/admin/presets/{scope}/{code}` 发布新版本。系统预设只引用系统资产；租户预设可引用其有权使用的资产。
+本案例**复用租户 `kindergarten_collector`，发布并启用一个新版本**，不新建第二个业务预设。发布用 `PUT /api/v1/admin/presets/{scope}/{code}`，启用用 `PUT /api/v1/admin/presets/{scope}/{code}/{version}/status`。系统预设只引用系统资产；租户预设可引用其有权使用的资产。
 
-- `required_skills`：通用 UI Skill + 三份幼儿园业务 Skill；
-- `default_mcp_ids`：上一步的幼儿园 MCP 连接器 ID；
+- `required_skills`：通用 UI Skill + 三份幼儿园业务 Skill（三阶段登记、查看、通知），逐个写 `scope_type` / `code` / `content_version`；
+- `default_mcp_ids`：沿用上一步的幼儿园 MCP 连接器 ID（不新建连接器）；
 - `tool_profile`：`mcp_and_readonly_skill`（默认）；
 - `system_prompt`：只写功能入口和工作约束，让模型按实际挂载的 Skill 处理，不要把业务流程写死成服务端路由。
 
 `system_prompt` 应说明三个功能：
 
-1. 幼儿入园登记：遵循 `kindergarten-enrollment`，首张卡覆盖全部 22 类组件，确认后才调用 `student_enroll`；
-2. 入园登记信息查看：遵循 `kindergarten-enrollment-view`，只调用 `request_status`，不重新登记、不发送通知；
-3. 家长通知：遵循 `kindergarten-parent-notice`，只有真实登记结果才能进入通知确认和 `parent_notice_send`。
+1. 三阶段入园登记：遵循 `kindergarten-staged-enrollment`，一次只展示当前阶段，用户确认该阶段后才调用 `submit_stage`；
+2. 入园登记信息查看：遵循 `kindergarten-enrollment-view`，只调用 `request_status`，用原登记请求键（阶段 3 的 `request_id`），不重新登记、不发送通知；
+3. 家长通知：遵循 `kindergarten-parent-notice`，只有真实登记结果才能进入通知确认和 `parent_notice_send`，通知用独立请求键。
+
+发布后确认租户下**只有一个业务预设**处于启用状态。
+
+### 7.1 准入名单保留通用助手
+
+`runtime.dsh.iui.preset_ids` **追加**新预设的实际 `id`，并**保留 `preset-general`**（通用助手）；`tenant_ids` 保持 `tenant-dev-1`。改完重启 `harness-api`。漏掉白名单会导致工具清单里没有 `ui_present` / `ui_update` / `ui_close`；误删 `preset-general` 会让通用助手失去卡片工具。
+
+### 7.2 保留系统通用助手与数据
+
+不动 system scope 的 preset / skill / connector；不删除任何会话、卡片、登记、通知或 `state.json`。
+
+### 7.3 清理仅停用
+
+按 `scope` / `code` / `content_version` 精确核对，确认未被 `preset-general` 及其他启用预设引用后，**仅停用** tenant 下 `dsh-interactive-ui@1.0.0`、`1.0.1`、`kindergarten-enrollment@1.0.0`、`1.1.0`、`kindergarten-enrollment-view@1.0.0`、`kindergarten-parent-notice@1.0.0`；已停用的 `kindergarten-staged-enrollment@1.0.0` 保持不变，新版本 `2.0.0` 保持启用。不按 code 批量处理。旧配置和镜像保留可回退。
 
 ## 8. 幼儿园案例验收
 
-只用合成数据，例如「测试小沐、2022-08-20、小班、测试家长」，出生日期为 `YYYY-MM-DD`。新建会话、选择幼儿园预设，在同一会话中依次发送：
+只用合成数据，例如「测试小沐、2022-08-20、小班、测试家长」，出生日期为 `YYYY-MM-DD`。新建会话、选择幼儿园预设 `kindergarten_collector`，在**同一会话**中按下面的顺序验收。
+
+### 8.1 三阶段登记
 
 ```text
 你好，我想登记一名新生入园小朋友的信息
 ```
 
-填写并确认全组件登记卡 → 检查真实登记回执；然后在同一会话发送：
+1. **阶段 1**：只出现阶段 1 卡，卡上只有阶段 1 的四个字段；确认前轨迹里**没有** `submit_stage`。
+2. 填写阶段 1 字段并确认 → 出现阶段 2 卡，其字段来自返回的 `next_stage.fields[]`。
+3. 确认阶段 2 → 出现阶段 3 卡，同样来自返回的 `next_stage`。
+4. 确认阶段 3 → 出现回执卡，含真实 `enrollment_id` / `recipient_id`。
+
+阶段 1/2/3 三次 `submit_stage` 的 `request_id` 分别等于对应动作消息的 `operationId`；全程**没有** `student_enroll` 调用。阶段 2、阶段 3 卡只在上一阶段返回 `next_stage` 之后创建，旧卡保留未关闭。
+
+### 8.2 只读查看
 
 ```text
 请查看刚才的入园登记信息
 ```
 
-检查只读「入园登记信息查看」卡，确认调用轨迹里是 `request_status`，没有第二次 `student_enroll`；再发送：
+出现只读「入园登记信息查看」卡；调用轨迹里是 `request_status`，用的是**阶段 3 的 `request_id`**；登记与通知记录数不变，没有第二次写入。
+
+### 8.3 家长通知
 
 ```text
 给刚登记孩子的家长发一条入园提醒，先生成通知确认卡片，不要直接发送。
 ```
 
-检查通知确认卡，确认后调用真实 `parent_notice_send`，并得到通知回执。
+检查通知确认卡，确认后调用真实 `parent_notice_send`，回执 `delivery=stored_in_local_inbox`；通知使用独立于登记和三个阶段的请求键。
 
-验收对照：
+### 8.4 验收对照
 
-- 登记卡：41 个组件、22 类组件、支持 inline + fullscreen；
-- 登记：真实 `student_enroll`，返回真实 `enrollment_id` / `recipient_id`；
-- 查看：原登记 `request_id` 只读查询；不增加登记或通知记录；
+- 三张阶段卡 + 回执卡的组件类型并集等于协议 22 类；每张阶段卡支持 inline + fullscreen，可 `expand` / `collapse`；
+- 登记：真实 `submit_stage` 三次，返回真实 `enrollment_id` / `recipient_id`；
+- 查看：原登记请求键只读查询；不增加登记或通知记录；
 - 通知：先生成确认卡，确认后真实 `parent_notice_send`，写入本地 inbox；
+- 按验收前后增量核对：`flows` +1、`enrollments` +1、`inbox` +1，既有数据不变；
+- 未知结果分支只用原请求键作只读核对，不重发；
 - 轨迹与数据库只保存合成测试数据，不包含真实凭据、token 或真实儿童信息。
 
-[0.1.1 双宿主实测结果](kindergarten-case-test-report.md)：Studio 使用 `MiniMax-M3.1-Flash` 完成三功能，登记卡含 41 个组件、22 类，查看只读，通知仅写本地收件箱；官方 DSH 使用同一 npm 包完成同样三功能。升级存量 Studio 前，按其 `docs/config-spec.md` 确认迁移齐备：即使不启用元景模型，缺少 `scene_code` 和 `app_id` 也会导致模型目录请求失败。
+[0.1.1 双宿主实测结果（历史）](kindergarten-case-test-report.md)：那是**旧单步登记**案例的历史结论——Studio 使用 `MiniMax-M3.1-Flash` 完成三功能，登记卡含 41 个组件、22 类，查看只读，通知仅写本地收件箱；官方 DSH 使用同一 npm 包完成同样三功能。它不代表当前三阶段流程的实测结果，本次三阶段流程在 5273 的真实结果另行记录。升级存量 Studio 前，按其 `docs/config-spec.md` 确认迁移齐备：即使不启用元景模型，缺少 `scene_code` 和 `app_id` 也会导致模型目录请求失败。
 
 ## 9. 使用效果（用户视角）
 
 用户不需要输入 JSON，也不需要在聊天框里粘贴机器格式；只需要用自然语言表达业务意图。预期看到的效果：
 
-1. **幼儿入园登记**
-   - 第一轮 Agent 生成「新生入园信息登记 · 全组件登记卡」；
-   - 卡片支持内联和全屏；四个顶层字段 `child_name`、`birth_date`、`class_name`、`guardian_name` 可直接编辑；
-   - 点击「确认提交」后先出现确认面板，列出将发回 Agent 的字段值与动作警告；
-   - 用户确认后 Agent 才调用真实 MCP 的 `student_enroll`，保留原卡并新增「新生入园登记回执」，回执含真实 `enrollment_id`、`recipient_id`。
+1. **三阶段幼儿入园登记**
+   - 第一轮 Agent 只生成「阶段 1/3 · 幼儿基本信息」卡，不提前展示后续阶段；
+   - 卡片支持内联和全屏；本阶段的四个字段可直接编辑，卡上另有实时预检与演示区块；
+   - 点击「确认提交阶段 1」后先出现确认面板，列出将发回 Agent 的四个字段值与动作警告；
+   - 用户确认后 Agent 才调用真实 MCP 的 `submit_stage`，随后出现阶段 2 卡；依此推进到阶段 3；
+   - 阶段 3 确认后保留全部旧卡，并新增「新生入园登记回执」，回执含真实 `enrollment_id`、`recipient_id` 与十二个业务字段。
 2. **入园登记信息查看**
-   - Agent 使用原登记 `request_id` 只读调用 `request_status`；
+   - Agent 使用原登记请求键（阶段 3 的 `request_id`）只读调用 `request_status`；
    - 生成「入园登记信息查看」卡，只提供全屏/返回本地动作，不产生新登记或通知；
-   - 若找不到原登记 `request_id`，Agent 应先向用户询问，不能猜测或换用通知请求键。
+   - 若找不到原登记请求键，Agent 应先向用户询问，不能猜测或换用阶段 1、阶段 2 或通知的请求键。
 3. **家长通知**
    - 必须先有同一 Agent 上下文中的真实登记结果；
    - 先生成通知确认卡（可编辑正文），用户点击发送并再次确认后，才调用 `parent_notice_send`；
@@ -259,7 +298,7 @@ Studio 前端对交互卡片的实现位于 `web/src/components/agent/UISurfaceE
 
 ## 12. API 怎样对上 MCP
 
-本案例的登记和通知两项写入走以下路径。只读查看由普通对话直接触发 `request_status`，不需要点击确认。`ui_receipt` 的 `succeeded` 只证明续接回合已受理；业务是否成功看 MCP 返回和业务记录。
+本案例的三阶段登记和通知两项写入走以下路径。只读查看由普通对话直接触发 `request_status`，不需要点击确认。`ui_receipt` 的 `succeeded` 只证明续接回合已受理；业务是否成功看 MCP 返回和业务记录。
 
 ```text
 卡片确认 → 后端受理动作 → 同一 Agent 续接回合 → 适用业务 Skill → Studio MCP connector / relay → 业务 MCP 工具 → ui_present/ui_update 回执
@@ -267,11 +306,11 @@ Studio 前端对交互卡片的实现位于 `web/src/components/agent/UISurfaceE
 
 对接步骤：
 
-1. **创建 MCP connector**：`transport=streamable_http`，`endpoint_url` 指向 MCP 的 `/mcp`，`auth_mode=static_bearer`，bearer 凭据放入 Studio 加密 secret；设置 `tool_policy.allowlist` 为实际业务工具集合（本案例为 `student_enroll`、`parent_notice_send`、`request_status`）。
+1. **复用 MCP connector**：`transport=streamable_http`，`endpoint_url` 指向 MCP 的 `/mcp`，`auth_mode=static_bearer`，bearer 凭据放在 Studio 加密 secret 里（更新时不回传 secret）；`tool_policy.allowlist` 精确为实际业务工具集合（本案例为 `submit_stage`、`request_status`、`parent_notice_send`）。
 2. **绑定到同一个 preset**：preset 的 `default_mcp_ids` 引用 connector ID，`required_skills` 同时引用 UI Skill 与业务 Skills。
 3. **打开 IUI bridge 放行**：服务端 YAML 配置 `runtime.dsh.iui.enabled=true`、`bridge_entry` 指向镜像中的 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`、`sha256` 与 manifest 一致，并把租户和 preset 加入 `tenant_ids`/`preset_ids` 放行列表。
-4. **运行时工具名**：例如 `mcp__<连接器别名>__student_enroll`。Skill 描述原始工具语义，不固定前缀。模型从本轮可见清单选取实际名称，开发者通过轨迹核对。
-5. **写操作幂等**：卡片 `operationId` 决定一次 UI 动作续接；业务 MCP 写操作另带业务 `request_id`（登记、通知各自独立）；超时/断连时使用同一 `request_id` 调用 `request_status` 只读核对，不自动重发、不换键。
+4. **运行时工具名**：例如 `mcp__<连接器别名>__submit_stage`。Skill 描述原始工具语义，不固定前缀。模型从本轮可见清单选取实际名称，开发者通过轨迹核对。
+5. **写操作幂等**：卡片 `operationId` 决定一次 UI 动作续接；业务 MCP 写操作另带业务 `request_id`（三个阶段各一个、通知另一个，彼此独立）；超时/断连时使用同一 `request_id` 调用 `request_status` 只读核对，不自动重发、不换键。每张阶段卡的 `request_id` 固定为该卡首次提交动作的 `operationId`，待核期间只查不写。
 
 ## 13. Skills 编排怎么组织
 
@@ -280,9 +319,9 @@ Studio 前端对交互卡片的实现位于 `web/src/components/agent/UISurfaceE
 | Skill | 负责 | 不负责 |
 |---|---|---|
 | `dsh-interactive-ui`（随插件发行） | 通用卡片工具 `ui_present`/`ui_update`/`ui_close` 使用约束、动态卡片结构、动作与本地动作语义、严格 JSON 与结果更新规则 | 具体业务字段、业务流程、业务 MCP 工具名 |
-| `kindergarten-enrollment`（业务） | 登记字段、全组件 22 类组件覆盖要求、登记确认动作、`student_enroll` 五个参数、成功/拒绝/未知处理与登记回执 | 发送通知、读取任意登记列表 |
-| `kindergarten-enrollment-view`（业务） | 只读 `request_status(request_id)` 查看原登记、只读查看卡、禁止重新登记/发送 | 任何写入 |
-| `kindergarten-parent-notice`（业务） | 基于真实登记结果的通知确认卡、可编辑正文、`parent_notice_send` 参数与通知回执 | 猜测登记 ID、外部投递 |
+| `kindergarten-staged-enrollment`（业务） | 三个阶段的字段与校验、`submit_stage` 参数与 `flow_id` 传递、阶段卡与 22 类分配、请求键固定规则、待核只查不写、`final_receipt` 两种来源 | 发送通知、读取任意登记列表 |
+| `kindergarten-enrollment-view`（业务） | 只读 `request_status(request_id)` 查看原登记、两种返回形状、只读查看卡、禁止重新登记/发送 | 任何写入 |
+| `kindergarten-parent-notice`（业务） | 基于真实登记结果的通知确认卡、可编辑正文、独立通知请求键、`parent_notice_send` 参数与通知回执 | 猜测登记 ID、外部投递 |
 
 编排原则：
 
@@ -290,7 +329,7 @@ Studio 前端对交互卡片的实现位于 `web/src/components/agent/UISurfaceE
 2. **System prompt 只做意图入口**：说明三个业务功能、何时先看 Skill、必须用户在确认卡上确认后才调用写工具、禁止猜测 ID/伪造回执；不要把大段固定卡片 JSON 复制进 system prompt，否则会与 Skills 冲突并让能力退化为固定模板。
 3. **Studio 侧导入与引用**：把四份 Skill 导入 tenant Skills catalog，各自使用不可变 `content_version`；目标 preset 的 `required_skills` 引用这四份的 `scope_type`/`code`/`content_version`。每轮 Studio 会把引用的 Skills 物化到本次 run 的 `.dsh/skills-run/<run_id>/`，模型通过 `skill` 工具读取。
 4. **DSH 原生侧放置**：通用 UI Skill 由插件 runtime 自动注册；三份业务 Skill 放到目标项目 `.dsh/skills/<name>/SKILL.md`；目标 preset 挂载同一个业务 MCP connector。
-5. **验收看实际轨迹**：不要只看 catalog 勾选成功；用 `trajectory` 或 DSH 会话日志确认模型实际读取了所需 Skill、看到了对应 MCP 工具别名并调用了正确工具。本次 Studio 会话读取了 `kindergarten-enrollment`、`dsh-interactive-ui`、`kindergarten-enrollment-view`、`kindergarten-parent-notice`；DSH 会话也读取了同样四份。
+5. **验收看实际轨迹**：不要只看 catalog 勾选成功；用 `trajectory` 或 DSH 会话日志确认模型实际读取了所需 Skill、看到了对应 MCP 工具别名并调用了正确工具。三阶段流程的会话应读取 `kindergarten-staged-enrollment`、`dsh-interactive-ui`、`kindergarten-enrollment-view`、`kindergarten-parent-notice` 四份，并按 `submit_stage` → `request_status` → `parent_notice_send` 的顺序调用。
 
 ## 14. 本地模式的验收边界
 

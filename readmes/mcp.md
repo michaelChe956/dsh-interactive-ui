@@ -7,7 +7,7 @@
 一个业务通常至少需要三个工具：
 
 ```text
-student_enroll        写入登记
+submit_stage          写入登记（分阶段时按阶段提交）
 request_status        用 request_id 查询登记/通知结果
 parent_notice_send    写入通知
 ```
@@ -16,26 +16,28 @@ parent_notice_send    写入通知
 
 ```json
 {
-  "name": "student_enroll",
-  "description": "登记一名合成幼儿的入园信息，返回真实 enrollment_id 和 recipient_id。",
+  "name": "submit_stage",
+  "description": "提交一个登记阶段，返回下一阶段字段或最终回执。",
   "inputSchema": {
     "type": "object",
-    "required": ["request_id", "child_name", "birth_date", "class_name", "guardian_name"],
+    "required": ["request_id", "stage", "fields"],
     "properties": {
       "request_id": { "type": "string" },
-      "child_name": { "type": "string" },
-      "birth_date": { "type": "string" },
-      "class_name": { "type": "string" },
-      "guardian_name": { "type": "string" }
+      "stage": { "type": "integer" },
+      "flow_id": { "type": "string" },
+      "fields": { "type": "object" }
     }
   }
 }
 ```
 
+`fields` 的键集合必须与当前阶段的规格完全一致，值保持 JSON 类型；`flow_id` 在阶段 2、3 必填，阶段 1 必须省略。
+
 ## 2. 幂等和凭据
 
 - 写入工具必须接收 `request_id`，并按「可信租户/主体 + 工具名 + request_id」做幂等；同一请求键收到相同参数返回原结果，收到不同参数或不同工具要拒绝。
 - 查询工具 `request_status` 必须只读，并返回原登记或通知记录。卡片超时或结果不确定时，Agent 应查询而不是重新创建请求键。
+- 分阶段流程里，每张阶段卡的 `request_id` 固定为该卡第一次提交动作的 `operationId`；待核期间只查不写，不重发、不换键。
 - 凭据通过宿主凭据或 0600 权限凭据文件传给 DSH；不要把 bearer token、API key 放进 Skill、Prompt、日志、URL 查询串或 Git。
 - MCP 服务端仍要验证租户、操作者和收件人范围，不要相信模型自报身份或卡片字段。
 
@@ -67,7 +69,7 @@ parent_notice_send    写入通知
 - `transport`: `streamable_http`
 - `endpoint_url`: 例如 `http://kindergarten-mcp:8080/mcp`，要使用 Studio 运行时能访问的地址；
 - `auth_mode`: `static_bearer`，令牌通过凭据管理配置；
-- `tool_policy.allowlist`: 只列允许模型使用的三个工具。
+- `tool_policy.allowlist`: 只列允许模型使用的三个工具。分阶段案例为 `submit_stage`、`request_status`、`parent_notice_send`。
 
 然后创建/发布预设，引用连接器并放行租户。只放行真正需要这些工具的主体，不要暴露部署、凭据或其他租户的工具。
 
