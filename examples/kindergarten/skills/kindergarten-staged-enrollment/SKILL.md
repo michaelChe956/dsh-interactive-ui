@@ -45,15 +45,16 @@ description: Use when the user asks to register a synthetic kindergarten enrollm
 
 收到 `IUI_AGENT_ACTION/1` 消息（恰好含 `actionId`、`baseRevision`、`operationId`、`projection`、`surfaceId`）后：
 
-1. **只有** `actionId=submit_stage_N`（N=1/2/3）才进入本步骤。`actionId=upload` 只表示用户在阶段 3 卡上传了文件：不调用任何业务工具、不新建卡片，只回复用户已收到文件。
+1. **只有** `actionId=submit_stage_N`（N=1/2/3）才进入本步骤。其他动作（例如 `upload`）一律不调用任何业务工具、不新建卡片、不改业务状态，只如实回复用户。
 2. 消息里缺 `operationId` 时不调用 `submit_stage`，先向用户说明缺少动作标识。
 3. 调用**本轮实际可见**的 `submit_stage`（Studio 可能加连接器前缀，以本轮工具清单为准，不猜别名、不用 catalog code 代替）。
+4. **每张阶段卡的 `request_id` 固定为该卡第一次提交动作的 `operationId`。** 同一张卡在待核期间只认这一个键：用户再次点击同一张卡的提交按钮时，新消息里的 `operationId` 不作为新的 `request_id`——不重发、不换键、不另建流程（阶段 1 换键会新建一条流程与一条登记）。此时只能按原 `request_id` 查证，或请用户等待，不得用新键再提交一次。
 
 参数映射：
 
 | 参数 | 值来源 |
 |---|---|
-| `request_id` | 该消息的 `operationId`，原样使用 |
+| `request_id` | 该卡**第一次**提交动作的 `operationId`，原样使用；同一张卡待核期间只认这一个键，再次点击得到的 `operationId` 不换键 |
 | `stage` | 动作里的 N（1、2 或 3） |
 | `flow_id` | 上一阶段返回的 `flow_id`；阶段 1 不传该字段 |
 | `fields` | `projection` 中 `/stageN/<field>` 去掉 `/stageN/` 前缀后的键值，**保持 JSON 类型**（`siblings_count` 传数字，不加引号） |
@@ -79,11 +80,17 @@ description: Use when the user asks to register a synthetic kindergarten enrollm
 
 - 返回 `isError`（例如 `stage is out of order; expected stage N`、`fields must contain exactly ... for stage N`、`field <name> must be a number`）时，**如实报告错误并停止当前阶段**：不伪造成功、不跳阶段、不自造下一阶段字段、不立刻重发。
 - 超时、断连或没有可核验结果时，状态是未知：不得宣称成功或失败。只用**同一个 `request_id`** 调用本轮实际可见的 `request_status` 作只读核对；只有它返回真实结果后才继续。查无结果或无权访问时，保留待核状态并告知用户不确定，**不自动重发、不换新 `request_id`**。
+- **待核期间只查不写**：不再调用 `submit_stage`（用户再次点击同一张卡的提交按钮也不算新的一次提交），只用原 `request_id` 查证；阶段 1 待核时尤其不得用新的 `operationId` 再提交，那会新建流程与第二条登记。
 - 阶段已被受理（已拿到该阶段的 `next_stage`）后**不得重复提交**同一阶段；重复提交同一 `request_id` 只会命中幂等冲突或顺序错误。
 
 ## 成功与回执
 
-只有 `submit_stage` 阶段 3 返回的真实 `final_receipt` 才可作为登记成功依据：`enrollment_id`、`recipient_id`、`receipt_id`、完成计数与 12 个业务字段都用返回值，不构造、不猜测、不用示例值冒充。
+登记成功的唯一依据是真实的 `final_receipt`，有两种来源：
+
+- `submit_stage` 阶段 3 直接返回的 `final_receipt`；
+- 用**同一 `request_id`** 调用 `request_status` 查到的、含 `final_receipt` 的真实结果（此前结果未知的分支）。
+
+两种来源同样处理：都要生成回执卡并宣告成功。`enrollment_id`、`recipient_id`、`receipt_id`、完成计数与 12 个业务字段都用返回值，不构造、不猜测、不用示例值冒充。
 
 呈现回执卡时：
 
@@ -182,6 +189,8 @@ description: Use when the user asks to register a synthetic kindergarten enrollm
 
 `data.stage3` 的四个初值逐字换成 `next_stage.defaults` 的返回值；`read` 逐字使用 `next_stage.read_paths`。骨架里的 `{{next_stage.title}}`、`{{next_stage.summary}}`、`{{next_stage.submit_label}}` 必须替换成 MCP 返回的对应原值（逐字，不改写、不润色）；字段标题与选项若与返回值不同，也一律以返回值为准。`/draft` 与 `/uploads` 是演示数据，不进入 `read`，也不进入 `submit_stage` 的 `fields`。
 
+阶段 3 卡的 `FileUpload` **不声明 `actionId`**：它只是一块附件展示区，没有选择入口，所以本卡没有 `upload` 动作。附件只能通过宿主授权的会话材料入口上传，卡片本身不接收文件、不搬运字节；宿主把用户已在会话里上传的文件引用写回 `/uploads` 后，卡片才显示新条目。不要用 `agent` 动作冒充文件上传：宿主会拒绝携带文件选择载荷的 `agent` 动作（普通 `agent` 动作不接受额外输入），因此这里不声明任何上传动作。
+
 ```json
 {
   "title": "{{next_stage.title}}",
@@ -204,8 +213,8 @@ description: Use when the user asks to register a synthetic kindergarten enrollm
       {"id": "demoAlert", "type": "Alert", "tone": "info", "label": "演示数据", "text": "以上为演示统计，不参与登记写入。"},
       {"id": "tabPickup", "type": "Stack", "gap": 12, "children": ["draftForm", "uploadGroup"]},
       {"id": "draftForm", "type": "Form", "bind": "/draft", "writable": "user", "label": "补充接送信息", "badge": "已人工修改 {edited} 项", "schema": {"type": "object", "required": ["phone"], "properties": {"phone": {"type": "string", "title": "联系电话"}, "pickupPerson": {"type": "string", "title": "日常接送人"}, "allergy": {"type": "string", "title": "过敏史"}, "needBus": {"type": "boolean", "title": "需要校车接送"}}}, "fieldMeta": [{"path": "/draft/phone", "label": "联系电话", "group": "补充信息", "writable": "user"}, {"path": "/draft/pickupPerson", "label": "日常接送人", "group": "补充信息", "writable": "user"}, {"path": "/draft/allergy", "label": "过敏史", "group": "补充信息", "writable": "user"}, {"path": "/draft/needBus", "label": "需要校车接送", "group": "补充信息", "writable": "user"}]},
-      {"id": "uploadGroup", "type": "Group", "label": "📎 补充材料上传", "children": ["uploader"]},
-      {"id": "uploader", "type": "FileUpload", "label": "补充材料", "bind": "/uploads", "actionId": "upload", "accept": ["application/pdf", "image/*"], "multiple": true, "buttonText": "选择补充材料", "description": "合成测试文件入口"},
+      {"id": "uploadGroup", "type": "Group", "label": "📎 补充材料", "children": ["uploader"]},
+      {"id": "uploader", "type": "FileUpload", "label": "补充材料", "bind": "/uploads", "accept": ["application/pdf", "image/*"], "multiple": true, "description": "附件展示区：文件经会话材料入口上传，宿主写回 /uploads 后此处显示"},
       {"id": "open", "type": "Button", "label": "⤢ 打开全屏核对", "actionId": "expand", "variant": "primary", "showIn": ["inline"]},
       {"id": "confirm", "type": "ActionBar", "label": "提交将调用真实 submit_stage（阶段 3），请人工确认", "children": ["submitBtn", "editBtn"]},
       {"id": "submitBtn", "type": "Button", "label": "{{next_stage.submit_label}}", "actionId": "submit_stage_3", "variant": "primary"},
@@ -216,8 +225,7 @@ description: Use when the user asks to register a synthetic kindergarten enrollm
     "actions": [
       {"id": "expand", "kind": "local"},
       {"id": "collapse", "kind": "local"},
-      {"id": "submit_stage_3", "kind": "agent", "read": ["/stage3/allergy_note", "/stage3/health_note", "/stage3/pickup_person", "/stage3/meal_preference"]},
-      {"id": "upload", "kind": "agent"}
+      {"id": "submit_stage_3", "kind": "agent", "read": ["/stage3/allergy_note", "/stage3/health_note", "/stage3/pickup_person", "/stage3/meal_preference"]}
     ]
   },
   "data": {
@@ -254,5 +262,6 @@ description: Use when the user asks to register a synthetic kindergarten enrollm
 
 - 每张阶段卡的 `read` 恰好四条，且只包含本阶段 `/stageN/<field>` 四条路径。
 - `/draft`、`/uploads` 只能出现在演示组件（`Form`、`FileUpload`）上，**不得**进入任何动作的 `read`，也不得进入 `submit_stage` 的 `fields`。
+- 阶段 3 卡不声明任何上传动作：附件只经宿主授权的会话材料入口进入，卡片不接收文件；收到任何 `upload` 或其他非 `submit_stage_N` 动作，都不调用业务工具、不新建卡片。
 - 演示组件的展示文字、统计数值、案例附件是演示数据，永不进入业务投影。
 - 每张阶段卡的 `expand`/`collapse` 是 `local` 动作，只切换全屏与行内视图，不触发任何业务工具。
