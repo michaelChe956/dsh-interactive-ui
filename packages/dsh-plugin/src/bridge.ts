@@ -12,7 +12,7 @@
 import { createReadStream, createWriteStream } from 'node:fs';
 import type { Readable, Writable } from 'node:stream';
 import { TextDecoder } from 'node:util';
-import { parseStrictJSON } from '@iui/protocol';
+import { parseStrictJSON, validatePresentFormTypes } from '@iui/protocol';
 import type { IUIError, IUIErrorCode, Result } from '@iui/protocol';
 
 export const IUI_CHANNEL_VERSION = 'iui/1.0';
@@ -788,6 +788,12 @@ export function createStudioCommandSender(
     const payload = exec.arguments === undefined ? args : exec.arguments;
     if (!isPlainObject(payload)) {
       throw failure('MALFORMED_FRAME', '请求帧的 payload 必须是完整参数对象，未写出');
+    }
+    if (command === 'present') {
+      const formTypeError = validatePresentFormTypes(payload.view, payload.data);
+      if (formTypeError) {
+        throw formTypeError;
+      }
     }
     const frame: RequestFrame = {
       version: IUI_CHANNEL_VERSION,

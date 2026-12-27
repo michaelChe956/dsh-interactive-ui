@@ -71,6 +71,7 @@ function failureOf(cause: unknown): CommandFailure {
   return {
     code: error !== null ? protocolCodeOf(error.code) : 'CHANNEL_UNAVAILABLE',
     message: error?.message ?? 'Studio 通道失败',
+    ...(error?.path !== undefined ? { path: error.path } : {}),
   };
 }
 

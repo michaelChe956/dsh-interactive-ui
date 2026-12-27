@@ -148,6 +148,83 @@ describe('bridgeSink', () => {
     channel.close();
   });
 
+  it('Form 初值类型冲突在发帧前拒绝，错误含实际路径且不发送帧', async () => {
+    const send = vi.fn();
+    const channel = { generation: GENERATION, send } as unknown as StudioChannel;
+    const sink = bridgeSink(channel);
+    const cases = [
+      {
+        schema: { type: 'object', properties: { bank_account: { type: 'string' } } },
+        form: { bank_account: 6222000000000000 },
+        path: '/form/bank_account',
+        expected: '应为 string',
+      },
+      {
+        schema: { type: 'object', properties: { count: { type: 'number' } } },
+        form: { count: '5' },
+        path: '/form/count',
+        expected: '应为 number',
+      },
+    ];
+    for (const testCase of cases) {
+      const args = {
+        title: '初值类型校验',
+        summary: '测试',
+        view: {
+          modes: ['inline'],
+          root: 'main',
+          components: [
+            { id: 'main', type: 'Stack', children: ['form'] },
+            { id: 'form', type: 'Form', bind: '/form', writable: 'both', schema: testCase.schema },
+          ],
+          actions: [],
+        },
+        data: { form: testCase.form },
+      };
+      const rejected = await caught(() => sink.accept({ tool: 'ui_present', args }, CONTEXT));
+      expect(rejected).toBeInstanceOf(CommandRejectedError);
+      expect(rejected).toMatchObject({ code: 'INVALID_FIELD', path: testCase.path });
+      expect((rejected as Error).message).toContain('表单初值类型不符');
+      expect((rejected as Error).message).toContain(testCase.expected);
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('Form 初值类型匹配时 payload 原样发送，保留前导零和数字类型', async () => {
+    const p = pipes();
+    const channel = new StudioChannel({ read: p.toPlugin, write: p.toHost, generation: GENERATION });
+    const sink = bridgeSink(channel);
+    const args = {
+      title: '初值类型校验',
+      summary: '测试',
+      view: {
+        modes: ['inline'],
+        root: 'main',
+        components: [
+          { id: 'main', type: 'Stack', children: ['form'] },
+          {
+            id: 'form',
+            type: 'Form',
+            bind: '/form',
+            writable: 'both',
+            schema: {
+              type: 'object',
+              properties: { note: { type: 'string' }, count: { type: 'number' } },
+            },
+          },
+        ],
+        actions: [],
+      },
+      data: { form: { note: '000123', count: 5 } },
+    };
+    const sending = sink.accept({ tool: 'ui_present', args }, CONTEXT);
+    const frame = JSON.parse(await p.host.next()) as RequestFrame;
+    expect(frame.payload).toEqual(args);
+    p.toPlugin.write(ackLine({ requestId: frame.requestId, surfaceId: 'sf_10', revision: 1 }));
+    expect(await sending).toEqual({ surfaceId: 'sf_10', revision: 1, anchorCallId: 'call_1' });
+    channel.close();
+  });
+
   it('更新与关闭分别映射成 update 与 close', async () => {
     const p = pipes();
     const channel = new StudioChannel({ read: p.toPlugin, write: p.toHost, generation: GENERATION });
