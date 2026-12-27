@@ -36,7 +36,7 @@
 
 ## 卡片规则
 - 组件：用 `Group` 设置 `label`、`description` 和 `children`，把同一类字段或说明放进一个组；一个子组件只能属于一个父节点。本场景的结构是固定的：`Group` 的 `id` 为 `"group"`、`label` 为 `"材料清单"`、`description` 为 `"以下内容仅供老师核对。"`、`children` 为 `["tip","status"]`；建卡时把这些值原样写进 `ui_present`。
-- 数据与权限：`Group` 不绑定 `data`、不接受 `writable`，也不会自动校验；输入字段由子组件绑定路径，需要校验时用 `Form` 或在字段上声明 `required`、`issues`。
+- 数据与权限：`Group` 不绑定 `data`、不接受 `writable`，也不会自动校验；输入字段由子组件绑定路径，需要输入反馈时用 `Form` 或在字段上声明 `required`、`issues`；这些只提供输入提示，不会自动阻断动作——是否阻断由宿主预检问题决定（内联卡没有模板预检规则），写入前仍需业务 Skill 复核。
 - 数据来源：分组里的内容来自只读业务 MCP：先调用只读工具 `get_material_checklist`（工具名以当前会话实际可见的 MCP 工具清单为准），读取返回的待核对材料列表和核对状态，再映射到两个子组件——把返回数组里的 `material_name` 逐条拼成 `tip` 的文字（例如「入园登记表、出生证明和监护人联系方式。」），把返回的 `status` 映射成 `status` 的 `Badge`：状态为 `pending` 时用 `text: "待核对"`、`tone: "warning"`，状态为 `verified` 时用 `text: "已核对"`、`tone: "success"`。示例里的「入园登记表、出生证明和监护人联系方式。」和「待核对」是合成数据，实际业务一律用 MCP 返回值替换；MCP 没返回的材料或状态不要编造，也不要凭空写「已核对」。
 - 动作与确认：`Group` 本身不触发动作；需要继续、提交或取消时，把 `Button` 或 `ActionBar` 放进组内，并在 `view.actions` 声明动作。
 
@@ -62,7 +62,7 @@
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要把申请信息、材料清单或核对项分成带标题的独立区域；说明只在对应业务意图下使用这个 Skill。
 3. 卡片规范：用 `Group` 设置 `label`、`description` 和 `children`，把同一类字段或说明放进一个组；一个子组件只能属于一个父节点。本场景要写死 `Group` 的 `id`、`label`、`description` 与 `children` 取值，让 Agent 原样放进 `ui_present`。
-4. 数据与权限：`Group` 不绑定 `data`、不接受 `writable`，也不会自动校验；输入字段由子组件绑定路径，需要校验时用 `Form` 或在字段上声明 `required`、`issues`。
+4. 数据与权限：`Group` 不绑定 `data`、不接受 `writable`，也不会自动校验；输入字段由子组件绑定路径，需要输入反馈时用 `Form` 或在字段上声明 `required`、`issues`；这些只提供输入提示，不会自动阻断动作——是否阻断由宿主预检问题决定（内联卡没有模板预检规则），写入前仍需业务 Skill 复核。
 5. 数据来源：必须写明分组内容的真实来源——调用哪个只读业务 MCP 工具（工具名以当前会话实际可见的 MCP 工具清单为准）、它返回哪些材料字段和状态字段、这些字段分别映射到哪个子组件的哪个属性（材料名 → `Text` 文字，状态 → `Badge` 的 `text` 与 `tone`，例如 `pending` → `text: "待核对"`、`tone: "warning"`，`verified` → `text: "已核对"`、`tone: "success"`）；不许让 Agent 硬编码示例里的材料清单或状态，也不许编造“已核对”这类状态。
 6. 动作与确认：`Group` 本身不触发动作；需要继续、提交或取消时，把 `Button` 或 `ActionBar` 放进组内，并在 `view.actions` 声明动作。
 7. 结果处理：用户填写或查看分组内容后，按组内按钮的动作进入确认；不要把 Group 当成表单校验器，也不要在没有用户确认时调用写入工具。

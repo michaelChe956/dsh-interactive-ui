@@ -47,11 +47,11 @@ Agent 调用登记工具成功后，把真实返回的登记编号、孩子姓�
 ## 卡片规则
 - 组件：用 `Receipt` 设置 `status`（`pending`/`succeeded`/`partial`/`failed`/`unknown`）、`label`、`summary`、`meta` 和 `items`；`items` 中可把关键编号设 `highlight: true`，可选 `actionId` 作为后续查看动作。
 - 数据来源（本页示例）：回执里的每一个值都来自写入工具的真实返回，不来自 Agent 的记忆或示例。
-  - 登记写入工具 `student_enroll`（工具名以当前会话实际可见的 MCP 工具清单为准）返回形如 `{"enrollment_id": "enr_2024_0001", "child_name": "林小满", "class_name": "小班", "guardian_name": "测试家长", "created_at": "2026-03-01T09:12:00Z"}`。
-  - 映射规则：`items[0]` 的 `label` 为“登记编号”、`value` 取返回的 `enrollment_id`、并设 `highlight: true`；`items[1]` 的 `label` 为“班级”、`value` 取 `class_name`；`items[2]` 的 `label` 为“监护人”、`value` 取 `guardian_name`；`summary` 由返回的 `child_name` 拼成“{child_name} 的入园登记已保存。”；`meta` 写实际调用的 MCP 来源与返回的 `created_at`。
+  - 登记写入工具 `student_enroll`（工具名以当前会话实际可见的 MCP 工具清单为准）返回形如 `{"enrollment_id": "enr_2024_0001", "request_id": "op_0123456789abcdef01234567", "child_name": "林小满", "birth_date": "2022-08-20", "class_name": "小班", "guardian_name": "测试家长", "recipient_id": "guardian_enr_2024_0001"}`。
+  - 映射规则：`items[0]` 的 `label` 为“登记编号”、`value` 取返回的 `enrollment_id`、并设 `highlight: true`；`items[1]` 的 `label` 为“班级”、`value` 取 `class_name`；`items[2]` 的 `label` 为“监护人”、`value` 取 `guardian_name`；`summary` 由返回的 `child_name` 拼成“{child_name} 的入园登记已保存。”；`meta` 只写实际调用的 MCP 来源；仓库示例 `student_enroll` 不返回创建时间，不要填 `created_at`。
   - 本页基础示例里的 `enr_demo_001`、`小班`、`测试家长` 是演示值，实际业务必须换成 `student_enroll` 真实返回的 `enrollment_id`、`class_name`、`guardian_name`；禁止伪造编号、套用示例 ID 或默认姓名。
 - 数据与权限：`items` 的编号、收件人、时间等必须取自业务 MCP 的真实返回值或真实查询结果；不要使用示例 ID、默认姓名或本地演示值。结果不确定时用 `unknown`，不要写 `succeeded`。
-- 状态规则：只有工具明确返回成功并给出 `enrollment_id` 时才写 `status: "succeeded"`；部分写入写 `partial` 并在 `items` 里标出缺哪一项；工具返回错误写 `failed` 并把真实原因写进 `summary`；超时或没收到返回写 `unknown` 并提示用原请求键（`request_id`，即 `IUI_AGENT_ACTION/1` 的 `operationId`）查询，不要自动重发写入。
+- 状态规则：只有工具明确返回成功并给出 `enrollment_id` 时才写 `status: "succeeded"`；部分写入写 `partial` 并在 `items` 里标出缺哪一项；工具返回错误写 `failed` 并把真实原因写进 `summary`；超时或没收到返回写 `unknown` 并提示用原写入实际使用的 `request_id` 查询（如果当初用当时的 `operationId` 作 `request_id`，就复用那个值；不要用后续「查看详情」动作新生成的 `operationId`），不要自动重发写入。
 - 动作与确认：回执默认只读，不声明动作；如要提供“查看详情”，必须先在 `view.actions` 中声明对应动作，并确保它只是查询或允许的后续操作，不是重复写入。
 
 ## 之后怎么做
@@ -78,8 +78,8 @@ Agent 调用登记工具成功后，把真实返回的登记编号、孩子姓�
 2. 何时使用：业务工具已经返回一次操作的真实结果，需要向用户展示回执；说明只在对应业务意图下使用这个 Skill。
 3. 卡片规范：用 `Receipt` 设置 `status`（`pending`/`succeeded`/`partial`/`failed`/`unknown`）、`label`、`summary`、`meta` 和 `items`；`items` 中可把关键编号设 `highlight: true`，可选 `actionId` 作为后续查看动作。业务 Skill 必须写出回执数据来自哪个写入工具（例如 `student_enroll`）的哪些返回字段，并给出返回字段 → `items` 每一项的对应关系（如 `enrollment_id` → 登记编号、`class_name` → 班级、`guardian_name` → 监护人）。不能让 Agent 编造编号、姓名或班级。
 4. 数据与权限：`items` 的编号、收件人、时间等必须取自业务 MCP 的真实返回值或真实查询结果；不要使用示例 ID、默认姓名或本地演示值。结果不确定时用 `unknown`，不要写 `succeeded`。只有工具真实返回成功并给出持久化编号时才允许写 `succeeded`。
-5. 动作与确认：回执默认只读，不声明动作；如要提供“查看详情”，必须先在 `view.actions` 中声明对应动作，并确保它只是查询或允许的后续操作，不是重复写入。该动作在用户确认并收到 `IUI_AGENT_ACTION/1` 之后才触发，`request_id` 使用该动作的 `operationId`；不要用回执上的按钮触发第二次写入。
-6. 结果处理：成功时展示工具返回的持久化编号（`enrollment_id`）并说明来源；失败时显示失败原因；未知时告知用户保留原请求键查询（用 `operationId` 作为查询键）。不要因为 `ui_receipt` 操作消息已受理就宣称业务成功，也不要因为没收到回执就自动重发写入。
+5. 动作与确认：回执默认只读，不声明动作；如要提供“查看详情”，必须先在 `view.actions` 中声明对应动作，并确保它只是查询或允许的后续操作，不是重复写入。该动作在用户确认、Agent 收到 `IUI_AGENT_ACTION/1` 之后才触发；它只是查询，查询时必须复用原写入的 `request_id`，不要用这次详情动作新生成的 `operationId`，也不要用回执上的按钮触发第二次写入。
+6. 结果处理：成功时展示工具返回的持久化编号（`enrollment_id`）并说明来源；失败时显示失败原因；未知时告知用户保留原请求键查询（用原写入实际使用的 `request_id` 作查询键，不是这次动作的 `operationId`）。不要因为 `ui_receipt` 操作消息已受理就宣称业务成功，也不要因为没收到回执就自动重发写入。
 7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Receipt`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 8. 自检：不要用静态文案假装写入成功，不要在失败或超时时补全猜测的 ID；不要把成功回执用于掩盖 MCP 错误。 没有真实工具返回时不得写任何编号、姓名或“已保存”文案，`summary` 必须与 `status` 一致。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。

@@ -88,7 +88,7 @@ node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8").replace(/^--
   "$DSH_HOME/profiles/kindergarten-demo/node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md"
 ```
 
-第 1 项应输出 `0.1.1`；第 3 项应为 `cc8af14ae7400255c6e51638e67985696ba676322d1e848092dbb011b4f0e09b`；第 4 项应为 `685eeff9e1c1cc20488b46a9633467f1999557ac770e127ff35c51888b645057 3172`。第 2 项的 `interactive-ui` 行必须位于 `# == @cadence-aria/dsh-iu-plugin` 这一层，不在层内说明插件的 bundle 补丁没有生效。
+第 1 项应输出 `0.1.1`；第 3 项应为 `cc8af14ae7400255c6e51638e67985696ba676322d1e848092dbb011b4f0e09b`；第 4 项应为 `685eeff9e1c1cc20488b46a9633467f1999557ac770e127ff35c51888b645057 3172`。第 2 项的 `interactive-ui` 行必须位于 `# == @cadence-aria/dsh-iu-plugin` 这一层，不在层内说明插件的 bundle 补丁没有生效。（这两个摘要对应 npm `0.1.1`；按仓库 `main` 自建插件时摘要不同。）
 
 同时看启动 stderr：出现 `skipping profile bundle` 或 `incompatible with dsh` 就是没装成功，不要只看安装日志。
 
@@ -194,7 +194,7 @@ test -s "$DSH_HOME/preset-standard.yml"
 
 ```yaml
 - id: preset-standard
-  name: '@deepseek-aria/dsh-agent-preset'
+  name: '@deepseek-ai/dsh-agent-preset'
   config:
     id: standard
     order: 1
@@ -231,7 +231,7 @@ export KGMCP_TOKEN_FILE="$HOME/.local/share/diu-kindergarten/token"
 test -s "$KGMCP_TOKEN_FILE"
 ```
 
-补丁里 `Authorization` 用的 `!!js` 模板在加载时求值，从这个文件读出令牌拼成 `Bearer <token>`；配合 `expandTemplates: false`，令牌不会进入展开后的配置文本。
+补丁里 `Authorization` 用的 `!!js` 模板在加载时求值，从这个文件读出令牌拼成 `Bearer <token>`；`expandTemplates: false` 只保证宿主不再展开 `${credential:...}`，令牌此时已经是配置值本身——`--dump-config` 会打印它，核对时只 `grep` `id`，不要整份 dump 配置。
 
 另一种写法是 `${credential:MCP_BIZ_TOKEN}` 配合 `expandTemplates: true`，由宿主凭据服务在运行时解析。但它要求目标预设的作用域里可见凭据服务，缺少时会报 `MCP credential templates require a credentials provider`，连接直接失败。本仓库的实测组合用的是上面那种从 0600 文件读取的写法。
 

@@ -20,8 +20,8 @@
 ## 卡片一直显示“无法显示”
 
 - 检查组件 `type` 是否属于 22 类目录，`id` 是否重复，`children` 是否引用不存在的组件。
-- 检查 `bind` 是否是受限 JSON Pointer，`data` 是否包含该路径；不合法字段会被安全回退为文本提示。
-- 日期时间格式应为 `YYYY-MM-DDTHH:mm:ss+08:00`，不是普通日期。
+- `bind` 不是受限 JSON Pointer、或 `data` 缺该路径时，`ui_present` 会整体被拒（`INVALID_FIELD`），卡片不会创建；只有渲染器属性不合法时才会回退为「无法显示」文本。
+- `date-time` 的取值形状由业务侧保证：协议只校验 `Form` 的 schema 格式，`DateInput` 的 `date-time` 原样写回文本，写错不会导致「无法显示」（见 [DateInput](components/DateInput.md)）。
 
 ## MCP 工具没有出现在当前会话
 

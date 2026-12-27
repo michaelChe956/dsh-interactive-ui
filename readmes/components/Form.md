@@ -53,12 +53,12 @@
 当用户需要用一份结构化表单一次收集多个相关字段，例如姓名、出生日期和监护人时，调用 `ui_present` 用 `Form` 创建卡片。不要只用文字追问，也不要先声称业务已经写入。
 
 ## 卡片规则
-- 组件：用 `Form` 绑定一个对象路径（本场景固定为 `/student`），`label` 固定为 `"幼儿信息"`，在 `schema` 中用 JSON Schema 声明 `properties` 与 `required`；必要时用 `uiSchema` 调整顺序或控件、用 `fieldMeta` 加说明和问题。
+- 组件：用 `Form` 绑定一个对象路径（本场景固定为 `/student`），`label` 固定为 `"幼儿信息"`，在 `schema` 中用 JSON Schema 声明 `properties` 与 `required`；必要时用 `uiSchema` 调整顺序或控件、用 `fieldMeta` 标注标签、分组、来源与写权限（`fieldMeta` 只接受 `path`/`label`/`group`/`origin`/`writable`/`materialized`，不要往里放说明或问题）；字段说明写进 `schema` 的 `description`，字段问题写进 `Form` 的 `issues` 并用 `path` 指向字段。
 - 具体字段：本场景固定三个字段，建卡时原样写进 `ui_present`：`name`（`"type": "string"`、`"title": "孩子姓名"`、`"minLength": 2`）、`birth_date`（`"type": "string"`、`"title": "出生日期"`、`"format": "date"`）、`guardian`（`"type": "string"`、`"title": "监护人"`），`required` 为 `["name"]`。字段名与类型不要改名或改类型；初始 `data.student` 必须提供这三个字段的初值（示例初值 `"林小满"`、`"2022-08-20"`、`"测试家长"` 可直接沿用，实际业务替换为本会话读到的值）。
 - 字段类型：三个字段的初值都必须是 JSON 字符串（`"2022-08-20"` 是日期字符串，不是数值）；未填写的字段省略或设为 `null`，不要用空字符串代替数字或布尔的未填。初值类型与 `schema.properties` 的 `type` 不一致时，建卡会被协议拒绝并返回 `INVALID_FIELD`，不会自动转换类型。
 - 数据与权限：`bind` 指向 `data` 中的对象，表单字段的相对路径从该对象读取；不要把多个不相关业务硬塞进一个 Form。`writable` 控制用户能否修改，Agent 若要回写需使用 `ai` 或 `both` 的预留值。
 - 动作与确认：把提交按钮放在 `Form` 外部的 `Stack` 中（本场景 `Button` 的 `id` 为 `"submit"`、`label` 为 `"确认提交"`、`actionId` 为 `"submit"`），并在 `view.actions` 声明 `kind: "agent"`，`read` 只列 `["/student/name","/student/birth_date","/student/guardian"]`。确认后收到 `IUI_AGENT_ACTION/1`，再调用业务 MCP；不要把整个表单对象不加筛选地发给所有工具。
-- 投影到业务参数：逐字段映射到业务工具参数——`projection["/student/name"]` → `student_enroll` 的 `child_name`，`projection["/student/birth_date"]` → `birth_date`，`projection["/student/guardian"]` → `guardian_name`；`request_id` 使用这次 `IUI_AGENT_ACTION/1` 的 `operationId`。如果业务工具还要求表单没有的必填参数（例如 `class_name`），先调用只读 MCP（例如 `get_class_list`）获取并在 Skill 里写明来源，不要让 Agent 猜班级，也不要把 `label` 之类的展示文案当业务值。
+- 投影到业务参数：逐字段映射到业务工具参数——`projection["/student/name"]` → `student_enroll` 的 `child_name`，`projection["/student/birth_date"]` → `birth_date`，`projection["/student/guardian"]` → `guardian_name`；`request_id` 使用这次 `IUI_AGENT_ACTION/1` 的 `operationId`。本页只演示字段投影映射，不构成完整登记请求：仓库示例 `student_enroll` 还要求 `birth_date`、`class_name`、`guardian_name`（`request_id` 必填），缺任一项时先补录并让用户确认，再调用工具；工具名与参数以当前会话实际可见的 MCP 工具清单为准。如果业务工具还要求表单没有的必填参数（例如 `class_name`），先调用只读 MCP（仓库示例 MCP 没有班级查询工具，只有 `student_enroll`、`parent_notice_send`、`request_status`；缺项时先补录并让用户确认）获取并在 Skill 里写明来源，不要让 Agent 猜班级，也不要把 `label` 之类的展示文案当业务值。
 
 ## 之后怎么做
 工具返回后才展示真实回执；字段校验失败或工具失败时说明具体原因，未知结果用原请求键查询。
@@ -81,11 +81,11 @@
 必须写清以下内容：
 1. frontmatter：写 `name` 和 `description`，description 中写明这个 Skill 的触发场景。
 2. 何时使用：需要用一份结构化表单一次收集多个相关字段，例如姓名、出生日期和监护人；说明只在对应业务意图下使用这个 Skill。
-3. 卡片规范：用 `Form` 绑定一个对象路径（本场景固定为 `/student`），`label` 固定为 `"幼儿信息"`，在 `schema` 中用 JSON Schema 声明 `properties` 与 `required`；必要时用 `uiSchema` 调整顺序或控件、用 `fieldMeta` 加说明和问题。初始 `data.student` 必须提供字段初值。
+3. 卡片规范：用 `Form` 绑定一个对象路径（本场景固定为 `/student`），`label` 固定为 `"幼儿信息"`，在 `schema` 中用 JSON Schema 声明 `properties` 与 `required`；必要时用 `uiSchema` 调整顺序或控件、用 `fieldMeta` 标注标签、分组、来源与写权限（`fieldMeta` 只接受 `path`/`label`/`group`/`origin`/`writable`/`materialized`，不要往里放说明或问题）；字段说明写进 `schema` 的 `description`，字段问题写进 `Form` 的 `issues` 并用 `path` 指向字段。初始 `data.student` 必须提供字段初值。
 4. 具体字段与类型：必须列出本场景表单的每个字段名、`schema` 里的 `type`/`title`/校验规则和 `required` 列表（本场景是 `name`（string，minLength 2）、`birth_date`（string，format date）、`guardian`（string），`required` 为 `["name"]`），并写清初值必须与 `type` 一致（文本用字符串、日期用 `"2022-08-20"` 这样的字符串、未填写省略或 `null`）；不能让 Agent 猜字段名或改类型。
 5. 数据与权限：`bind` 指向 `data` 中的对象，表单字段的相对路径从该对象读取；不要把多个不相关业务硬塞进一个 Form。`writable` 控制用户能否修改，Agent 若要回写需使用 `ai` 或 `both` 的预留值。
 6. 动作与确认：把提交按钮放在 `Form` 外部的 `Stack` 中，并在 `view.actions` 声明 `kind: "agent"`，`read` 只列 `/student/name` 等必要字段。确认后收到 `IUI_AGENT_ACTION/1`，再调用业务 MCP；不要把整个表单对象不加筛选地发给所有工具。
-7. 投影映射：必须写出 `projection["/student/name"]` → `student_enroll` 的 `child_name`、`projection["/student/birth_date"]` → `birth_date`、`projection["/student/guardian"]` → `guardian_name`，并写明 `request_id` 使用 `IUI_AGENT_ACTION/1` 的 `operationId`；不把 `label` 等展示文案当业务值；表单没有的必填参数（如 `class_name`）先调用只读 MCP 获取并写明来源，不猜；用户确认前不得调用写入工具。
+7. 投影映射：必须写出 `projection["/student/name"]` → `student_enroll` 的 `child_name`、`projection["/student/birth_date"]` → `birth_date`、`projection["/student/guardian"]` → `guardian_name`，并写明 `request_id` 使用 `IUI_AGENT_ACTION/1` 的 `operationId`；不把 `label` 等展示文案当业务值；表单没有的必填参数（如 `class_name`）先调用只读 MCP 获取并写明来源，不猜；用户确认前不得调用写入工具。本页只演示字段投影映射，不构成完整登记请求：仓库示例 `student_enroll` 还要求 `birth_date`、`class_name`、`guardian_name`（`request_id` 必填），缺任一项时先补录并让用户确认，再调用工具；工具名与参数以当前会话实际可见的 MCP 工具清单为准。
 8. 结果处理：工具返回后才展示真实回执；字段校验失败或工具失败时说明具体原因，未知结果用原请求键查询。
 9. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Form`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 10. 自检：不要让 `schema.required` 与 `data` 初值、`read` 路径互相矛盾；不要用 Form 代替真实业务鉴权，也不要把确认表单当成用户已经同意全部后台操作。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
@@ -98,7 +98,7 @@
 | 属性 | 类型/可选值 | 必填或默认 | 含义 |
 | --- | --- | --- | --- |
 | `schema` | JSON Schema 子集 | 必填 | 定义字段类型、标题、必填和校验规则；支持对象与对象数组 |
-| `bind` | 受限 JSON Pointer 或空字符串 | 可选 | 表单绑定的数据子树；空字符串表示整个 `data` |
+| `bind` | 受限 JSON Pointer | 可选 | 表单绑定的数据子树；省略表示整份 `data`（不能传空字符串，建卡会被 `INVALID_FIELD` 拒绝） |
 | `uiSchema` | UI Schema 对象 | 可选 | 排列字段、分组和自定义展示 |
 | `fieldMeta` | 字段元数据数组 | 可选 | 每项的 `path`、`label`、`writable` 等；路径必须在表单绑定子树内 |
 | `writable` | `user` / `ai` / `both` / `none` | 可选，默认 `user` | 整张表单的写入权限 |
@@ -110,10 +110,12 @@
 ## 交互与数据
 
 - 字符串字段失焦后写回；数字、布尔、枚举、日期和对象数组使用对应控件。
-- 校验问题来自 Schema、预检结果和用户修改；错误会阻止顶部的提交操作，修正后再重新预检。
+- 字段级校验（Schema 的 `required`/`format`、声明的 `issues`）只提供输入反馈。是否阻断动作由宿主的预检问题决定：内联卡没有模板预检规则，宿主只带来源问题，所以在卡片上声明 `issues` 或 Schema 并不能挡住写入——写入前必须由业务 Skill 复核，或由宿主登记的模板预检规则产生 `error` 级问题。`ActionBar` 默认在卡片不可提交时禁用按钮（`requireSubmittable`），普通 `Button` 不会自动禁用。
 - 字段路径用受限 JSON Pointer。表单内不支持名称含点的属性，遇到时请改用独立输入组件。
 
 ## 高级功能：初值类型与常见错误
+
+版本说明：该校验（`validatePresentFormTypes`）在仓库 `main` 中存在，随下一个 npm 版本发布；npm `0.1.1` 不包含它——用 `0.1.1` 时类型错误的 Form 初值不会被建卡拒绝，需要按仓库 `main` 自建插件。
 
 该规则属于[高级功能](../advanced.md)中的建卡前严格校验，对所有 Form 建卡生效，无需额外开关。Form 的字段初值必须使用与 `schema.properties` 中显式 `type` 一致的 JSON 类型：
 

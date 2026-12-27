@@ -43,7 +43,7 @@ Alert 是一块带色调的整条提示，用来在卡片里播报"当前处于�
 - 状态 → `tone` 的固定映射（按工具返回的 `status` 值判断，不要凭感觉写）：`resolved`/`closed` → `success`；`pending`/`waiting_customer` → `warning`；`failed`/`overdue` → `danger`；其余状态（含 `in_progress`、`dispatching`）→ `info`。
 - 本页示例的工单号与结论是合成的：示例中的「工单 A-1024」「A-1031」「A-1042」以及「需要先联系现场确认灯线路径」只是演示文案，底部那句「以上为本次操作的合成结果」也只属于文档示例。实际业务必须替换为工具返回的真实工单号和真实原因，禁止硬编码合成结论。
 - 数据与权限：`Alert` 不接受 `writable`，也不读取 `bind`；提示内容由 Agent 根据真实状态写在 `text` 中。
-- 动作与确认：`Alert` 不触发动作；本页示例的 `view.actions` 是空数组，不要凭空补一个写入动作。需要用户确认后续写入时，另建一张卡用 `Button` 或在 `ActionBar` 中声明 `kind: "agent"` 的动作，并在用户收到 `IUI_AGENT_ACTION/1` 后才调用写入工具。
+- 动作与确认：`Alert` 不触发动作；本页示例的 `view.actions` 是空数组，不要凭空补一个写入动作。需要用户确认后续写入时，另建一张卡用 `Button` 或在 `ActionBar` 中声明 `kind: "agent"` 的动作，并在 Agent 收到 `IUI_AGENT_ACTION/1` 续接后才调用写入工具。
 
 ## 之后怎么做
 把“已完成”“待处理”“有风险”如实展示；不要在没有工具结果时使用成功提示，也不要靠提示条阻止提交；不要伪造工单号、状态或成功文案。

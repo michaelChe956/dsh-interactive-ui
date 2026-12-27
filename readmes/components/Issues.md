@@ -51,11 +51,11 @@
   - 映射规则：把返回的 `issues[]` 逐条放进 `items`：`severity` 原样透传（`error`/`warning`/`info`）；`message` 用返回的 `message` 原文；`path` 由返回的 `field` 映射到本页示例的卡片绑定路径（`child_name` → `/name`；本页的 warning 没有对应的同卡输入字段，因此不写 `path`）。`field` 缺失或映射不到同卡可交互字段时不要写 `path`，也不要为它启用定位。
   - 本页基础示例固定的两条问题是 `{"severity":"error","message":"请填写孩子姓名","path":"/name"}` 与 `{"severity":"warning","message":"班级将在提交时再次确认"}`；这是演示数据，实际业务必须用 `check_enrollment` 真实返回的 `issues` 替换，不能把示例文案当作真实校验结果。
 - 数据与权限：`Issues` 只读，不修改字段、不接受 `writable`；问题清单本身也不会替用户确认或提交。提交是否可点由宿主预检和按钮状态控制。
-- 动作与确认：`Issues` 没有 `actionId`；把提交按钮放在它下方（本页示例是 `Button` 的 `actionId: "submit"`，`view.actions` 声明 `{"id":"submit","kind":"agent","read":["/name"]}`）。用户修正问题并点击按钮后才走预检、确认与业务 MCP；确认后收到 `IUI_AGENT_ACTION/1` 时，用 `projection["/name"]` 作为写入工具 `student_enroll` 的 `child_name` 参数，`request_id` 使用该动作的 `operationId`。
+- 动作与确认：`Issues` 没有 `actionId`；把提交按钮放在它下方（本页示例是 `Button` 的 `actionId: "submit"`，`view.actions` 声明 `{"id":"submit","kind":"agent","read":["/name"]}`）。用户修正问题并点击按钮后才走预检、确认与业务 MCP；确认后收到 `IUI_AGENT_ACTION/1` 时，用 `projection["/name"]` 作为写入工具 `student_enroll` 的 `child_name` 参数，`request_id` 使用该动作的 `operationId`。本页只演示字段投影映射，不构成完整登记请求：仓库示例 `student_enroll` 还要求 `birth_date`、`class_name`、`guardian_name`（`request_id` 必填），缺任一项时先补录并让用户确认，再调用工具；工具名与参数以当前会话实际可见的 MCP 工具清单为准。
 - 阻断规则：预检返回里只要存在 `severity == "error"` 的问题，就不得调用写入工具 `student_enroll`，也不得把卡片描述成“已提交”；应让用户修正后重新调用 `check_enrollment`。`warning` 不阻断，但要在卡片上原样显示。
 
 ## 之后怎么做
-展示问题后引导用户修正或重试；用户改完再调用一次 `check_enrollment` 拿新的 `issues` 刷新展示。静态 `items` 不能靠 `ui_update` 改声明，需用 `ui_present` 重建卡片；若使用 `bind`，则更新 `data` 后重新渲染。不要把“问题清单为空”或静态文案当成真实写入成功。
+展示问题后引导用户修正或重试；用户改完再调用一次 `check_enrollment` 拿新的 `issues` 刷新展示。静态 `items` 不能靠 `ui_update` 改声明，需用 `ui_present` 重建卡片。`Issues` 的 `bind` 只是路径声明，不赋予写权限：只有当同一路径由可写组件声明为 `ai` 或 `both`、且未被用户修改保护时，Agent 才能用 `ui_update` 刷新该路径；否则只能用 `ui_present` 重建。不要把“问题清单为空”或静态文案当成真实写入成功。
 
 ## 渲染自检
 - 不要只写“不能提交”却不把问题交给宿主/按钮禁用来处理；不要在 `locate` 没有对应字段时硬写 `path`；不要用 Issues 充当写入回执。
@@ -78,8 +78,8 @@
 2. 何时使用：需要在卡片上集中展示校验错误、警告或待确认提示，并允许用户定位到字段；说明只在对应业务意图下使用这个 Skill。
 3. 卡片规范：用 `Issues` 的 `items` 列出 `{severity,message,path}`（`severity` 取 `error`/`warning`/`info`），或用 `bind`/`rules` 根据数据生成；需要定位时设置 `locate: true`，确保 `path` 对应同卡可交互字段。业务 Skill 必须写明问题来自哪个只读预检 MCP 工具的哪个返回字段（例如 `check_enrollment` 返回的 `issues[]`），并给出 `issues[]` → `items[]` 的逐字段映射：`severity` 原样透传、`message` 取返回的 `message`、`path` 由返回的 `field` 映射到具体卡片绑定路径（`child_name` → `/name`）。不能让 Agent 猜问题文案，也不能让它在没有真实预检返回时编造 `issues`。
 4. 数据与权限：`Issues` 只读，不修改字段、不接受 `writable`；问题清单本身也不会替用户确认或提交。提交是否可点由宿主预检和按钮状态控制。
-5. 动作与确认：`Issues` 没有 `actionId`；把提交按钮放在它下方，并在 `view.actions` 中声明 `agent` 动作和所需 `read` 字段。用户修正问题并点击按钮后才走预检、确认与业务 MCP；收到 `IUI_AGENT_ACTION/1` 后，才用 `projection["/name"]` 作为写入工具 `student_enroll` 的 `child_name` 参数，`request_id` 使用该动作的 `operationId`，不要把展示用的 `message` 当业务值。预检返回中只要有 `severity == "error"` 的问题就禁止调用写入工具；`warning` 不阻断但必须原样展示。
-6. 结果处理：展示问题后引导用户修正或重试；用户修正后重新调用同一个只读预检工具刷新 `issues`。静态 `items` 不能靠 `ui_update` 改声明，需用 `ui_present` 重建卡片；若使用 `bind`，则更新 `data` 后重新渲染。不要把“问题清单为空”或静态文案当成真实写入成功。
+5. 动作与确认：`Issues` 没有 `actionId`；把提交按钮放在它下方，并在 `view.actions` 中声明 `agent` 动作和所需 `read` 字段。用户修正问题并点击按钮后才走预检、确认与业务 MCP；收到 `IUI_AGENT_ACTION/1` 后，才用 `projection["/name"]` 作为写入工具 `student_enroll` 的 `child_name` 参数，`request_id` 使用该动作的 `operationId`，不要把展示用的 `message` 当业务值。本页只演示字段投影映射，不构成完整登记请求：仓库示例 `student_enroll` 还要求 `birth_date`、`class_name`、`guardian_name`（`request_id` 必填），缺任一项时先补录并让用户确认，再调用工具；工具名与参数以当前会话实际可见的 MCP 工具清单为准。预检返回中只要有 `severity == "error"` 的问题就禁止调用写入工具；`warning` 不阻断但必须原样展示。
+6. 结果处理：展示问题后引导用户修正或重试；用户修正后重新调用同一个只读预检工具刷新 `issues`。静态 `items` 不能靠 `ui_update` 改声明，需用 `ui_present` 重建卡片。`Issues` 的 `bind` 只是路径声明，不赋予写权限：只有当同一路径由可写组件声明为 `ai` 或 `both`、且未被用户修改保护时，Agent 才能用 `ui_update` 刷新该路径；否则只能用 `ui_present` 重建。不要把“问题清单为空”或静态文案当成真实写入成功。
 7. 完整示例：在 Skill 中保留一个合法的 `ui_present` 参数 JSON 示例（供人阅读的代码块不等于工具参数）；调用 `ui_present` 时直接传 JSON 对象，不要把对象字符串化，也不要在对象外包 Markdown 代码围栏。示例必须包含 `Issues`；本页基础示例中出现的字段路径、权限和动作必须一并保留，没有的不要为了凑项而编造。
 8. 自检：不要只写“不能提交”却不把问题交给宿主/按钮禁用来处理；不要在 `locate` 没有对应字段时硬写 `path`；不要用 Issues 充当写入回执。 不要在没有真实预检返回时编造 `issues`、`message`、`path` 或错误码。 检查所有 `bind` 路径都在 `data` 中有初值，所有 `actionId` 都在 `view.actions` 中声明，所有 `read` 路径只包含需要投影的字段。
 9. 工具与边界：业务 MCP 工具名使用当前会话实际可见清单，不要硬编码宿主前缀；用户确认前不得调用写入工具；结果不确定时用原请求键查询，不要重复写入；不要伪造回执、业务 ID 或成功状态。

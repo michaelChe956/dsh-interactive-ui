@@ -53,4 +53,4 @@
 | 展示问题、执行操作、反馈结果 | [Issues](components/Issues.md)、[ActionBar](components/ActionBar.md)、[Button](components/Button.md)、[Receipt](components/Receipt.md) |
 | 编排多阶段确认与动态字段 | [高级功能：分阶段动态表单](advanced.md) |
 
-这份手册对应 [npm 0.1.1](https://www.npmjs.com/package/@cadence-aria/dsh-iu-plugin/v/0.1.1) 和官方 DSH `0.2.2-rc.3`。示例使用合成数据。请勿在示例中填写真实个人信息、密码或令牌。
+这份手册对应 [npm 0.1.1](https://www.npmjs.com/package/@cadence-aria/dsh-iu-plugin/v/0.1.1) 和官方 DSH `0.2.2-rc.3`。手册中的「Form 初值类型建卡前校验」对应仓库 `main`，npm `0.1.1` 尚未包含。示例使用合成数据。请勿在示例中填写真实个人信息、密码或令牌。

@@ -2,7 +2,7 @@
 
 > 高级功能不是新的内置组件，也不是可切换的开关。它是在 [Form 表单](components/Form.md)、[动作、确认与回执](actions.md)、[编排业务 Skills](skills.md) 和 [业务 MCP](mcp.md) 之上组合出的进阶用法：每个阶段只收集当前需要的字段，用户确认后再调用业务 MCP，由 MCP 返回下一阶段的字段。
 
-本页同时定义 Form 初值类型的建卡前严格校验。该规则对所有 Form 建卡生效，不是高级功能以外的可选配置。
+本页同时定义 Form 初值类型的建卡前严格校验。该规则自包含该校验的版本起对所有 Form 建卡生效（版本说明见下文「Form 初值类型的建卡前严格校验」），不是高级功能以外的可选配置。
 
 ## 适用场景与边界
 
@@ -148,7 +148,7 @@
         "id": "form",
         "type": "Form",
         "bind": "/stage2",
-        "label": "阶段 2 监护人信息",
+        "label": "阶段 2/3 · 监护人信息",
         "schema": {
           "type": "object",
           "required": ["guardian_name", "guardian_relation", "guardian_phone", "siblings_count"],
@@ -233,7 +233,7 @@
         "id": "form",
         "type": "Form",
         "bind": "/stage3",
-        "label": "阶段 3 健康与接送信息",
+        "label": "阶段 3/3 · 健康与接送信息",
         "schema": {
           "type": "object",
           "required": ["allergy_note", "health_note", "pickup_person", "meal_preference"],
@@ -463,12 +463,14 @@ Harness Studio 中让分阶段卡片真正出现，除了配置 Skills、MCP 和
 
 - `tool_profile` 使用 `mcp_and_readonly_skill`（或允许 UI 工具的策略）；
 - 预设的 `required_skills` 同时引用 `dsh-interactive-ui` 与业务 Skill；
-- 预设的 `default_mcp_ids` 引用业务 MCP 连接器，并在 `tool_policy.allowlist` 放行阶段工具；
+- 预设的 `default_mcp_ids` 引用业务 MCP 连接器，并在该连接器的 `tool_policy.allowlist` 里放行阶段工具；
 - 预设 ID 在 `runtime.dsh.iui.preset_ids` 内。
 
 如果漏掉白名单，模型能看到 Skills 和业务 MCP，但工具清单里没有 `ui_present` / `ui_update` / `ui_close`，通常会退化成 `ask_user_question` 或普通文字提问。官方 DSH 原生 Web 没有这个 Studio 白名单配置，但同样要确认目标 Agent 能看到 UI 插件工具和业务 MCP 工具。
 
 ## Form 初值类型的建卡前严格校验
+
+版本说明：该校验（`validatePresentFormTypes`）在仓库 `main` 中存在，随下一个 npm 版本发布；npm `0.1.1` 不包含它——用 `0.1.1` 时类型错误的 Form 初值不会被建卡拒绝，需要按仓库 `main` 自建插件。
 
 在分阶段流程里，后续阶段的 `defaults` 会被模型复制进下一张卡的 `ui_present`。为避免类型被模型改写后把卡片卡死，Form 在**建卡前**做一次显式标量类型检查：
 
@@ -482,7 +484,7 @@ Harness Studio 中让分阶段卡片真正出现，除了配置 Skills、MCP 和
 - 本规则只检查显式声明的标量类型；`enum`、范围、长度、对象和数组等其他规则仍按原有机制校验。
 - 不匹配时 `ui_present` 在建卡前返回 `INVALID_FIELD`，错误路径指向数据中的实际字段，例如 `表单初值类型不符：/form/bank_account，应为 string，实际为 number。请核对原始数据后重新调用 ui_present。`
 - 插件不会自动把数字转成字符串，也不会把字符串转成数字；请修正原始数据后重新调用 `ui_present`。已经创建的旧卡片读取与编辑规则不变，不能依赖本校验自动恢复历史错误卡片。
-- 官方 DSH 和 Harness Studio 两条建卡入口都会执行同一校验。
+- （在包含该校验的版本上）官方 DSH 和 Harness Studio 两条建卡入口都会执行同一校验。
 
 ## 验收清单
 

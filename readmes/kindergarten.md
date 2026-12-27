@@ -10,12 +10,17 @@
 启动[本地幼儿园 MCP](mcp.md)：
 
 ```sh
-dir="$HOME/.local/share/diu-kindergarten"
-mkdir -p "$dir"
-test -s "$dir/token" || openssl rand -hex 32 > "$dir/token"
-cd examples/kindergarten/mcp
-KGMCP_TOKEN_FILE="$dir/token" KGMCP_STORE_PATH="$dir/state.json" \
-KGMCP_LISTEN_ADDR=127.0.0.1:18080 go run .
+(
+  set -eu
+  umask 077
+  dir="$HOME/.local/share/diu-kindergarten"
+  mkdir -p "$dir"
+  if [ ! -e "$dir/token" ]; then openssl rand -hex 32 > "$dir/token"; fi
+  test -s "$dir/token"
+  cd examples/kindergarten/mcp
+  KGMCP_TOKEN_FILE="$dir/token" KGMCP_STORE_PATH="$dir/state.json" \
+    KGMCP_LISTEN_ADDR=127.0.0.1:18080 go run .
+)
 ```
 
 如果你的 DSH 运行在容器里，请使用共享网络中的 MCP 地址，例如 `http://kindergarten-mcp:8080/mcp`，并把 token 文件只读挂载到容器内；不要在浏览器卡片中填写 token。
