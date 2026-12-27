@@ -464,7 +464,6 @@ const (
 )
 
 const (
-	maxStageCountDigits   = 18
 	maxStageCountExponent = 18
 	maxStageNumberText    = 64
 )
@@ -582,13 +581,19 @@ func normalizeStageFields(fields map[string]any, numberFields map[string]bool) m
 }
 
 // stageIntegerValue reports the canonical decimal text of a non-negative
-// integer number; 1, 1.0 and 1e0 are the same count, 1.5 and -1 are not. The
-// raw text is bounded before anything is computed, so a short exponent or a
-// long literal is rejected instead of being expanded into a huge value.
+// integer number; 1, 1.0 and 1e0 are the same count, 1.5 and -1 are not, and
+// -0 is the same count as 0. The raw text is bounded before anything is
+// computed, so a short exponent or a long literal is rejected instead of
+// being expanded into a huge value.
 func stageIntegerValue(number json.Number) (string, bool) {
 	text := number.String()
 	if text == "" || len(text) > maxStageNumberText {
 		return "", false
+	}
+	negative := false
+	if strings.HasPrefix(text, "-") {
+		negative = true
+		text = text[1:]
 	}
 	mantissa := text
 	exponent := 0
@@ -618,8 +623,11 @@ func stageIntegerValue(number json.Number) (string, bool) {
 	if trimmed == "" {
 		return "0", true
 	}
+	if negative {
+		return "", false
+	}
 	if exponent >= 0 {
-		if len(trimmed)+exponent > maxStageCountDigits {
+		if len(trimmed)+exponent > maxStageNumberText {
 			return "", false
 		}
 		return trimmed + strings.Repeat("0", exponent), true
@@ -634,9 +642,6 @@ func stageIntegerValue(number json.Number) (string, bool) {
 		}
 	}
 	canonical := trimmed[:len(trimmed)-scale]
-	if len(canonical) > maxStageCountDigits {
-		return "", false
-	}
 	return canonical, true
 }
 

@@ -1436,14 +1436,55 @@ func TestSubmitStageRejectsOutOfRangeCountsWithoutExpandingThem(t *testing.T) {
 	_, body := callStage(t, client, h.URL+"/mcp", session, 3, shortExponent)
 	assertStageError(t, body, 3, "field siblings_count must be a number")
 
-	longDigits := stageArgs("kg-range-long-digits", 2, stage2Fields())
-	longDigits["fields"].(map[string]any)["siblings_count"] = json.RawMessage("1234567890123456789012345678901234567890")
-	longDigits["flow_id"] = flowID
-	_, body = callStage(t, client, h.URL+"/mcp", session, 4, longDigits)
+	longText := stageArgs("kg-range-long-text", 2, stage2Fields())
+	longText["fields"].(map[string]any)["siblings_count"] = json.RawMessage("1234567890123456789012345678901234567890123456789012345678901234567890123456789")
+	longText["flow_id"] = flowID
+	_, body = callStage(t, client, h.URL+"/mcp", session, 4, longText)
 	assertStageError(t, body, 4, "field siblings_count must be a number")
+
+	negative := stageArgs("kg-range-negative", 2, stage2Fields())
+	negative["fields"].(map[string]any)["siblings_count"] = json.RawMessage("-1")
+	negative["flow_id"] = flowID
+	_, body = callStage(t, client, h.URL+"/mcp", session, 5, negative)
+	assertStageError(t, body, 5, "field siblings_count must be a number")
 
 	if s.store.requestCount() != 1 || s.store.flowCount() != 1 {
 		t.Fatalf("rejected counts changed stored records: requests=%d flows=%d", s.store.requestCount(), s.store.flowCount())
+	}
+}
+
+func TestSubmitStageAcceptsCountsWithinBounds(t *testing.T) {
+	s := newTestServer(t)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := h.Client()
+	session := initialize(t, client, h.URL+"/mcp")
+
+	cases := []struct {
+		name    string
+		literal string
+		want    string
+	}{
+		{"negative zero", "-0", "0"},
+		{"nineteen digits", "1234567890123456789", "1234567890123456789"},
+		{"forty digits", "1234567890123456789012345678901234567890", "1234567890123456789012345678901234567890"},
+		{"exponent", "1e18", "1000000000000000000"},
+	}
+	for index, tc := range cases {
+		first, _ := callStage(t, client, h.URL+"/mcp", session, 10+index*4, stageArgs(fmt.Sprintf("kg-bounds-%d-1", index), 1, stage1Fields()))
+		flowID, _ := first["flow_id"].(string)
+		secondArgs := stageArgs(fmt.Sprintf("kg-bounds-%d-2", index), 2, stage2Fields())
+		secondArgs["fields"].(map[string]any)["siblings_count"] = json.RawMessage(tc.literal)
+		secondArgs["flow_id"] = flowID
+		if second, _ := callStage(t, client, h.URL+"/mcp", session, 11+index*4, secondArgs); second["status"] != "in_progress" {
+			t.Fatalf("count %s was rejected: %#v", tc.literal, second)
+		}
+		thirdArgs := stageArgs(fmt.Sprintf("kg-bounds-%d-3", index), 3, stage3Fields())
+		thirdArgs["flow_id"] = flowID
+		_, body := callStage(t, client, h.URL+"/mcp", session, 12+index*4, thirdArgs)
+		if !strings.Contains(string(body), `"siblings_count":`+tc.want) {
+			t.Fatalf("count %s was not stored as %s: %s", tc.literal, tc.want, body)
+		}
 	}
 }
 
