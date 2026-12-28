@@ -8,8 +8,8 @@ import type { Context } from '@deepseek-ai/cordis';
 import themeCss from '@iui/react/theme.css';
 import type { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { SlotRegistry } from '@deepseek-ai/dsh-client-ui-slots';
-import { NODE_KIND, surfaceDefinition } from './model.js';
-import { SurfaceNodeView, SurfaceToolRow } from './node.js';
+import { NODE_KIND, createHostPortFactory, surfaceDefinition } from './model.js';
+import { SurfaceToolRow, createSurfaceNodeView } from './node.js';
 import { SURFACE_TOOLS } from '../tools.js';
 
 export const name = 'interactive-ui-client';
@@ -35,7 +35,16 @@ export function apply(ctx: Context): void {
   ctx.effect(() => injectTheme(themeCss), '注入交互卡片样式');
   ctx.effect(() => uiConversation.events.register(surfaceDefinition), '登记会话正文节点');
   ctx.effect(
-    () => slots.register({ name: 'conversation.chat.node', key: NODE_KIND }, SurfaceNodeView),
+    () => {
+      // 一个插件实例一个端口工厂：同会话的卡片共用一条事件流，实例卸载时全部关掉。
+      // 工厂不在模块作用域，不同实例即使会话与地址相同也不共流。
+      const ports = createHostPortFactory();
+      const unregister = slots.register({ name: 'conversation.chat.node', key: NODE_KIND }, createSurfaceNodeView(ports));
+      return () => {
+        unregister();
+        ports.dispose();
+      };
+    },
     '登记卡片视图',
   );
   for (const tool of SURFACE_TOOLS) {

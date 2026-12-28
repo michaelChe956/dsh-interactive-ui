@@ -6,18 +6,17 @@
  * 普通对话与业务动作统一交给外壳的动作出口——这里只提供已经鉴权的 ActionClient，
  * 预览、确认、执行、回执与重试都由外壳完成。
  */
-import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useState, type ComponentType, type CSSProperties, type ReactNode } from 'react';
 import { ActionClient, SurfaceController, type ResetAllRequest } from '@iui/core';
 import { SurfaceView } from '@iui/react';
 import type { ViewMode } from '@iui/protocol';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client';
-import { PortError, createHttpHostPort } from './model.js';
+import { PortError, type HostPortFactory, type HttpHostPort } from './model.js';
 import { IUI_META_MARK } from '../tools.js';
 
 type NodeProps = PropsRuntime<'conversation.chat.node', 'iui-surface'>;
 type ToolRowProps = PropsRuntime<'tool.call.toolview'>;
-type HostPort = ReturnType<typeof createHttpHostPort>;
 
 const TOOL_LABELS: Readonly<Record<string, string>> = {
   ui_present: '创建交互卡片',
@@ -71,7 +70,7 @@ export function SurfaceToolRow(props: ToolRowProps): ReactNode {
 interface Ready {
   readonly controller: SurfaceController;
   readonly client: ActionClient;
-  readonly port: HostPort;
+  readonly port: HttpHostPort;
 }
 
 type LoadState = { readonly status: 'loading' } | { readonly status: 'ready' } | { readonly status: 'failed'; readonly error: PortError };
@@ -79,8 +78,14 @@ type LoadState = { readonly status: 'loading' } | { readonly status: 'ready' } |
 const OVERLAY_STYLE: CSSProperties = { position: 'fixed', inset: 0, zIndex: 50, overflow: 'auto', background: 'rgba(20,28,48,.55)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 };
 const PANEL_STYLE: CSSProperties = { maxWidth: 960, width: '100%', maxHeight: '90vh', overflow: 'auto', background: '#fff', borderRadius: 12, padding: 16 };
 
+/** 卡片节点的 props：外加同一个插件实例的端口工厂。 */
+interface SurfaceNodeViewProps extends NodeProps {
+  /** 同一插件实例的端口工厂：同会话的卡片共用一条事件流。 */
+  readonly ports: HostPortFactory;
+}
+
 /** 会话正文里的卡片节点。 */
-export function SurfaceNodeView({ node, sessionId }: NodeProps): ReactNode {
+export function SurfaceNodeView({ node, sessionId, ports }: SurfaceNodeViewProps): ReactNode {
   const { surfaceId, anchorCallId, refresh } = node.data;
   const [state, setState] = useState<LoadState>({ status: 'loading' });
   const [ready, setReady] = useState<Ready | null>(null);
@@ -91,7 +96,7 @@ export function SurfaceNodeView({ node, sessionId }: NodeProps): ReactNode {
     let disposed = false;
     let created: SurfaceController | null = null;
     // 先按会话与创建调用号取回信封，再用同卡的不可变初值构造控制器
-    const port = createHttpHostPort({ sessionId });
+    const port = ports.port(sessionId);
     setState({ status: 'loading' });
     setReady(null);
     port
@@ -110,7 +115,7 @@ export function SurfaceNodeView({ node, sessionId }: NodeProps): ReactNode {
       disposed = true;
       created?.dispose();
     };
-  }, [sessionId, surfaceId, anchorCallId]);
+  }, [ports, sessionId, surfaceId, anchorCallId]);
 
   useEffect(() => {
     // 更新结果到达或窗口重新获得焦点时回源：事件只是通知，不是权威状态
@@ -175,4 +180,14 @@ export function SurfaceNodeView({ node, sessionId }: NodeProps): ReactNode {
       {body}
     </div>
   );
+}
+
+/**
+ * 绑定端口工厂的卡片视图：组件身份稳定，卡片不会因为工厂换了而重挂。
+ * 工厂在插件实例内唯一，因此同会话的卡片共用一条事件流。
+ */
+export function createSurfaceNodeView(ports: HostPortFactory): ComponentType<NodeProps> {
+  return function SurfaceNodeViewWithPorts(props: NodeProps): ReactNode {
+    return <SurfaceNodeView {...props} ports={ports} />;
+  };
 }

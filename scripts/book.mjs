@@ -143,7 +143,7 @@ const homeHero = () => {
   const marquee = Array.from({ length: 2 }, () => COMPONENT_TYPES.map((type) => `<span>${esc(type.toUpperCase())}</span><i></i>`).join('')).join('');
   return `<section class="book-hero">
   <div class="book-hero-copy">
-    <div class="book-eyebrow"><span class="book-pulse"></span>DIU <span class="book-eyebrow-sep">/</span> 0.1.3 <span class="book-eyebrow-sep">/</span> INTERACTIVE SURFACE</div>
+    <div class="book-eyebrow"><span class="book-pulse"></span>DIU <span class="book-eyebrow-sep">/</span> 0.1.4 <span class="book-eyebrow-sep">/</span> INTERACTIVE SURFACE</div>
     <h1>让 Agent 的回答<br><span class="book-gradient-text">可以操作。</span></h1>
     <p class="book-hero-lead">让用户选择、填写、核对再提交。Agent 只把确认过的值交给业务 Skill 和 MCP，卡片与回执在官方 DSH 和 Harness Studio 两端无缝呈现。</p>
     <div class="book-hero-actions">
@@ -389,7 +389,7 @@ for (const [index, page] of pages.entries()) {
       <a class="book-brand" href="${rootPrefix}${rootHref('README.md')}" aria-label="DIU 手册首页">
         <span class="book-brand-mark" aria-hidden="true"></span>
         <span class="book-brand-copy"><span class="book-brand-name">DIU</span><span class="book-brand-sub">Interactive UI</span></span>
-        <span class="book-version">v0.1.3</span>
+        <span class="book-version">v0.1.4</span>
       </a>
       <nav class="book-topnav" aria-label="快捷导航">
         <a href="${rootPrefix}${rootHref('README.md')}"${ariaCurrent(isHome)}>手册</a>
@@ -410,7 +410,7 @@ for (const [index, page] of pages.entries()) {
     <aside class="book-sidebar" id="book-sidebar">
       <div class="book-sidebar-head"><span class="book-sidebar-title">Manual</span><span class="book-sidebar-count">${pages.length} pages</span></div>
       <nav aria-label="手册目录">${sidebarFor(page.rel)}</nav>
-      <div class="book-sidebar-foot"><strong>DIU · v0.1.3</strong>Declarative surface for agents.<br>Build once, render everywhere.</div>
+      <div class="book-sidebar-foot"><strong>DIU · v0.1.4</strong>Declarative surface for agents.<br>Build once, render everywhere.</div>
     </aside>
     <main class="book-main" id="main">
       <div class="book-main-inner${tocHtml ? '' : ' book-main-inner--solo'}">
