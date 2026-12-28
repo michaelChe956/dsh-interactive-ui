@@ -221,7 +221,7 @@ DSH 原生模式不使用 Harness Studio 的 REST API，而是由插件包内的
 - 登记卡包含 41 个组件、22 类组件。全屏按 Esc 返回仍可编辑；超限后缩短内容能重新预检。查看不增加记录，通知只写入本地收件箱。
 - 模型在通知后额外尝试改写用户字段 `/body`，插件按权限拒绝；随后正常建回执卡，未重复发通知。刷新页面和重启 DSH 后，5 张卡片仍在。
 
-当前三阶段流程（`submit_stage` 三次调用、阶段卡逐张创建、阶段 3 的 `final_receipt`）在原生 DSH 上的真实实测结果另行记录，本节不改写为新结论。完整环境、卡片结构、工具轨迹与 Studio 对照见 [`kindergarten-case-test-report.md`](kindergarten-case-test-report.md)。
+当前三阶段流程已于 2026-12-28 在原生 DSH 复跑：三阶段登记、只读查看与家长通知通过，确认前无写入，动作键与登记编号来自真实 MCP。同时发现一处限制：同一会话卡片达到 5 张后，浏览器连接被每卡一条事件流占满，无法继续对话（详见报告「卡片事件流占满浏览器连接上限」）。完整环境、卡片结构、工具轨迹与 Studio 对照见 [`kindergarten-case-test-report.md`](kindergarten-case-test-report.md)。
 
 ## 9. 注意事项与排障
 
@@ -231,3 +231,4 @@ DSH 原生模式不使用 Harness Studio 的 REST API，而是由插件包内的
 4. **凭据**：token/API key 只能由 0600 凭据文件、credentials provider 或受控环境注入；禁止进入 `cordis.patch.yml`、Prompt、日志、报告和仓库。
 5. **MCP 工具名**：模型实际看到的是 `mcp__<serverName>__<原始工具名>`；如果启动后看不到 MCP 工具，检查 preset 的 `dsh-mcp-client` 行是否在正确的目标 preset 内、MCP 是否可达以及 `failOnStartupError` 的启动日志。
 6. **DSH 原生与 Studio 的接口差异**：Studio 使用 `/api/v1/conversations/.../ui/surfaces/...` REST API 与 SSE；DSH 原生依赖插件客户端与 DSH Host 内部协议，不要把 Studio 的服务端 API 或 `.dsh/skills-run` 物化机制套到 DSH 原生 profile。
+7. **卡片数量上限**：原生 Web 中每张卡片各开一条事件流，浏览器对同一主机最多 6 条连接，DSH 自身已占 1 条；会话内卡片达到 5 张后，新的请求会在浏览器内排队，界面表现为一直「发送中」而服务端没有请求。排查时先看浏览器是否有排队请求，不要先怀疑 MCP 或模型。规避方式是让模型用 `ui_close` 关闭旧卡片，或把卡片数控制在 4 张以内。

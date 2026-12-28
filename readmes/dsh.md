@@ -334,6 +334,7 @@ mcp__kindergarten__parent_notice_send
 | 看到 `native_started` 但 Skill 目录是空的 | Skill 登记是异步的，晚了就绪信号 | 稍候重试；确认不是项目里同名 Skill 遮蔽（`source` 变成 `project-dsh`） |
 | 业务 Skill 始终不出现 | frontmatter 不合法被静默跳过；或项目根未被识别 | 检查 `name` / `description`；在项目目录 `git init` |
 | 卡片创建被拒、stderr 提示字段层级或写权限错误 | 模型生成了非法 JSON，或在不可绑定组件上声明写权限 | 让模型按错误反馈重试；不要在客户端截断修补 JSON、放宽解析 |
+| 会话里卡片到 5 张后一直「发送中」，服务端没有对应请求 | 每张卡片各开一条事件流，浏览器对同一主机最多 6 条连接，DSH 自身已占 1 条 | 先看浏览器是否有排队请求；让模型用 `ui_close` 关闭旧卡片，或把卡片数控制在 4 张以内 |
 | 端口 5273 被占用 | 本机已有一个宿主在跑 | 先停掉旧进程；同一台机器不要同时起 Studio 与原生 DSH |
 | 模型调用失败但安装正常 | 默认路由缺少凭据 | 按上文配置 provider 与密钥后重开会话 |
 
@@ -345,6 +346,7 @@ mcp__kindergarten__parent_notice_send
 4. 模型看到的是 `mcp__<serverName>__<原始工具名>`。不要把卡片动作的 `actionId` 当成工具名，也不要从卡片动作直接跳到连接器。
 5. 续接没有消息级幂等：同一消息重复投递会产生第二个完整回合并再次调用业务 MCP。业务写必须由 MCP 服务端按 `request_id` 幂等。
 6. 原生 DSH 与 Studio 的接口形态不同：Studio 走 REST API 与 SSE，原生依赖插件客户端与 DSH Host 的内部协议，不要把 Studio 的服务端 API 或 `.dsh/skills-run` 物化机制套到原生 profile 上。
+7. 原生 Web 会话里卡片达到 5 张后无法继续对话：每张卡片一条事件流会占满浏览器连接上限。排查时先看浏览器排队请求，不要先怀疑 MCP 或模型。
 
 ## 相关页面
 
