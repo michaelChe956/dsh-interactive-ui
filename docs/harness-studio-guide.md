@@ -20,7 +20,7 @@
 **使用者**可直接进入 §3。若要在本地提取通用 UI Skill 并核对 Studio 入口，可在一个空目录执行：
 
 ```sh
-npm install --omit=dev --ignore-scripts --no-save @cadence-aria/dsh-iu-plugin@0.1.3
+npm install --omit=dev --ignore-scripts --no-save @cadence-aria/dsh-iu-plugin@0.1.4
 node -p "require.resolve('@cadence-aria/dsh-iu-plugin/studio-entry')"
 node -p "require('@cadence-aria/dsh-iu-plugin/studio-entry.manifest').sha256"
 ```
@@ -44,7 +44,7 @@ pnpm --filter @cadence-aria/dsh-iu-plugin test
 
 `harness-studio/server/Dockerfile.all-in-one` 和 `Dockerfile.runtime` 已提供 `iui-plugin` 构建阶段：
 
-- 默认执行 `npm install @cadence-aria/dsh-iu-plugin@0.1.3`；
+- 默认执行 `npm install @cadence-aria/dsh-iu-plugin@0.1.4`；
 - 把包内 `dist/studio-entry.mjs` 复制为镜像中的 `/opt/harness-studio/dsh-bridge/iui/bridge.mjs`；
 - 把 `dist/studio-entry.manifest.json` 复制到同目录；
 - 构建参数可指定同包的其他版本。Dockerfile 仍按 `@cadence-aria/dsh-iu-plugin` 解析导出，不会自动读取开发机的 `.npmrc`。私服认证须在构建阶段单独配置，勿把 token 写入镜像、仓库或构建参数。在包含 `harness-studio/` 的目录执行：
@@ -53,7 +53,7 @@ pnpm --filter @cadence-aria/dsh-iu-plugin test
 # 正式/测试环境：从 npm registry 拉取固定版本
 make -C harness-studio build-images \
   IMAGE_REGISTRY=registry.example.com/harness-studio \
-  IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.3
+  IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.4
 
 # 使用私有 scoped registry 时，通过 npm/pnpm 的认证配置提供凭据（不要把 token 写进 Dockerfile）
 ```
@@ -64,7 +64,7 @@ make -C harness-studio build-images \
 
 标准部署使用 Harness Studio 仓库的 Dockerfile、Makefile 和 `deploy/compose`。下面的 `.podman-dev` 脚本、Compose 覆盖文件与 5273 代理是本次验收工作区的本地工具，**两个 Git 仓库都不包含这些文件**，普通使用者可跳到 §4。
 
-如需在自己的本机复现开发模式，在 DIU 工作区完成构建后，将 `packages/dsh-plugin/dist/studio` 只读挂载到运行时容器的 `/opt/harness-studio/dsh-bridge/iui`。将同目录下 `bridge.manifest.json` 的 `version`、`sha256` 同步到服务配置并重建运行时容器。恢复 npm 模式时撤销挂载并换回镜像对应清单。该开关**不提供 Node 插件源码热替换**；修改后要重新构建并加载。Studio Web 渲染器是独立的 `web/vendor/iui` 依赖，更新它需要同步 tarball、锁文件并重建前端。
+如需在自己的本机复现开发模式，在 DIU 工作区完成构建后，将 `packages/dsh-plugin/dist/studio` 只读挂载到运行时容器的 `/opt/harness-studio/dsh-bridge/iui`。将同目录下 `bridge.manifest.json` 的 `version`、`sha256` 同步到服务配置并重建运行时容器。恢复 npm 模式时撤销挂载并换回镜像对应清单。该开关**不提供 Node 插件源码热替换**；修改后要重新构建并加载。Studio Web 渲染器是独立的 `web/vendor/iui` 依赖，仅在更新前端渲染器时才需要同步 tarball、锁文件并重建前端。
 
 仅在带有上述本地工具的工作区根目录执行（`up` 使用已构建的镜像，不负责下载新版本）：
 
@@ -87,7 +87,7 @@ bash .podman-dev/bin/stack.sh up dev
 
 ## 4. 配置 Harness Studio 的 IUI bridge
 
-先完成 §5–7。用 `GET /api/v1/presets` 或 `GET /api/v1/presets/{scope}/{code}/{version}` 取回启用版本的实际 `id`，不要填名称、编码或版本号。以下片段在含运行时的服务实例上生效：将两个占位符替换成实际 ID；示例摘要来自 npm `0.1.3`，升级后按新清单更新并重启。
+首次装配先完成 §5–7；从 0.1.3 升到 0.1.4 时，先换装包含 0.1.4 的运行时镜像，按新镜像清单同步桥接 `version` 和 `sha256`，再用新镜像重建运行时容器。此次无需更新前端供应包，也无需重新导入 Skill 或重配 MCP 和预设。用 `GET /api/v1/presets` 或 `GET /api/v1/presets/{scope}/{code}/{version}` 取回启用版本的实际 `id`，不要填名称、编码或版本号。以下片段在含运行时的服务实例上生效：将两个占位符替换成实际 ID；示例摘要来自 npm `0.1.4`。
 
 ```yaml
 runtime:
@@ -96,7 +96,7 @@ runtime:
     iui:
       enabled: true
       bridge_entry: /opt/harness-studio/dsh-bridge/iui/bridge.mjs
-      version: "0.1.3"
+      version: "0.1.4"
       sha256: "d7e2356cbd061c4d1ef7f9ae755395a583c822dc1e66982899bb02132f923eb9"
       tenant_ids: ["tenant-dev-1"]
       preset_ids: ["<幼儿园预设ID>", "preset-general"]
@@ -114,11 +114,11 @@ runtime:
 
 进入 Studio 的 Skills 管理页（或 `POST /api/v1/admin/skills/import`），分别导入并启用四份 Skill：
 
-1. **通用 UI Skill**：从已安装 npm 包 `0.1.3` 读取 `node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md`；**导入前先按文件摘要核对内容**，确认拿到的是该 npm 实包里的那一份：
+1. **通用 UI Skill**：从已安装 npm 包 `0.1.4` 读取 `node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md`；**导入前先按文件摘要核对内容**，确认拿到的是该 npm 实包里的那一份：
    ```sh
    sha256sum node_modules/@cadence-aria/dsh-iu-plugin/skills/dsh-interactive-ui/SKILL.md
    ```
-   npm `0.1.3` 实包的这个文件摘要为 `158cd35d859199caed8c24ac2afaa0e17a376e41b0df8cc2f89c1c07e21c8f2e`（仓库 `main` 自建插件时摘要不同）。摘要不符时不要导入，先确认包版本与来源；
+   npm `0.1.4` 实包的这个文件摘要为 `158cd35d859199caed8c24ac2afaa0e17a376e41b0df8cc2f89c1c07e21c8f2e`（仓库 `main` 自建插件时摘要不同）。摘要不符时不要导入，先确认包版本与来源；
 2. `examples/kindergarten/skills/kindergarten-staged-enrollment/SKILL.md`（三阶段登记）；
 3. `examples/kindergarten/skills/kindergarten-enrollment-view/SKILL.md`（只读查看）；
 4. `examples/kindergarten/skills/kindergarten-parent-notice/SKILL.md`（家长通知）。

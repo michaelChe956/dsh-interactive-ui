@@ -310,15 +310,151 @@ function envelopeOf(value: unknown): SurfaceEnvelope {
   return value as unknown as SurfaceEnvelope;
 }
 
-/** 创建经 HTTP 的宿主端口；路径与宿主 `mountWeb` 的路由一一对应。 */
-export function createHttpHostPort(options: HttpPortOptions): HttpHostPort {
-  const transport: Transport = {
-    // 浏览器原生 fetch 需要全局对象作为 receiver；裸保存后由 transport.fetch 调用会拒绝请求。
-    fetch: options.fetch ?? globalThis.fetch.bind(globalThis),
-    prefix: `${options.prefix ?? API_PREFIX}/sessions/${encodeURIComponent(options.sessionId)}/surfaces`,
-    timeoutMs: options.timeoutMs ?? 15_000,
+/** 事件流池：同一路径的订阅者共用一条同源事件流。 */
+interface EventStreamPool {
+  /** 订阅一条事件流；同一路径的订阅共用一条连接。返回的解除函数可重复调用。 */
+  subscribe(url: string, listener: (event: HostEvent) => void): () => void;
+  /** 关掉池里的全部连接。 */
+  dispose(): void;
+}
+
+/** 池里的一条连接；断开后靠身份核对认出它已经过期。 */
+interface PoolConnection {
+  readonly controller: AbortController;
+}
+
+/** 一次订阅：独立记录，解除只作废自己那一条。 */
+interface PoolSubscription {
+  readonly listener: (event: HostEvent) => void;
+  /** 作废后不再收事件。 */
+  alive: boolean;
+}
+
+/** 池项：同一路径的全部订阅与它们共用的连接。 */
+interface PoolEntry {
+  readonly url: string;
+  /** 订阅记录；作废的记录事后压缩掉。 */
+  readonly subscriptions: PoolSubscription[];
+  /** 还活着的订阅数；归零时摘掉池项。 */
+  alive: number;
+  /** 正在派发：派发中解除的订阅只作废，事后压缩。 */
+  dispatching: boolean;
+  /** 有作废的记录待压缩。 */
+  dirty: boolean;
+  /** 当前连接；断开后为空，等下一个订阅者重新开流。 */
+  connection: PoolConnection | null;
+}
+
+/**
+ * 建一个事件流池：同一路径只开一条流，订阅者各自解绑。
+ * 流断开只清理这一条连接，不自动重连；下一个订阅者会另开一条流，已挂载的订阅者照常收事件。
+ */
+function createEventStreamPool(resolveFetch: () => typeof fetch): EventStreamPool {
+  const entries = new Map<string, PoolEntry>();
+  let disposed = false;
+
+  /** 压缩掉作废的订阅记录：原地整理，不再分配。 */
+  const compact = (entry: PoolEntry): void => {
+    const subscriptions = entry.subscriptions;
+    let kept = 0;
+    for (let index = 0; index < subscriptions.length; index += 1) {
+      const subscription = subscriptions[index];
+      if (subscription === undefined || !subscription.alive) continue;
+      subscriptions[kept] = subscription;
+      kept += 1;
+    }
+    subscriptions.length = kept;
+    entry.dirty = false;
   };
-  const eventsUrl = `${options.prefix ?? API_PREFIX}/sessions/${encodeURIComponent(options.sessionId)}/events`;
+
+  const open = (entry: PoolEntry): void => {
+    const controller = new AbortController();
+    const connection: PoolConnection = { controller };
+    entry.connection = connection;
+    void subscribeEvents(
+      resolveFetch,
+      entry.url,
+      controller.signal,
+      (event) => {
+        // 只有当前连接派发：旧连接迟到的帧不干扰刚开的新流
+        if (entry.connection !== connection) return;
+        const subscriptions = entry.subscriptions;
+        // 入帧时固定长度：这一帧里新增的订阅从下一帧开始收
+        const limit = subscriptions.length;
+        entry.dispatching = true;
+        for (let index = 0; index < limit; index += 1) {
+          const subscription = subscriptions[index];
+          // 逐个复核：前面回调里解除的订阅不再收这一帧
+          if (subscription === undefined || !subscription.alive) continue;
+          try {
+            subscription.listener(event);
+          } catch {
+            // 单个订阅者出错：不影响其他订阅者，也不中断这条流
+          }
+        }
+        entry.dispatching = false;
+        if (entry.dirty) compact(entry);
+      },
+      () => {
+        // 流结束或出错：只收尾这一条连接，不自动重连
+        if (entry.connection !== connection) return;
+        entry.connection = null;
+        controller.abort();
+      },
+    );
+  };
+
+  return {
+    subscribe(url, listener) {
+      if (disposed) return () => undefined;
+      let entry = entries.get(url);
+      if (entry === undefined) {
+        entry = { url, subscriptions: [], alive: 0, dispatching: false, dirty: false, connection: null };
+        entries.set(url, entry);
+      }
+      // 每次订阅一条独立记录：同一个回调订阅多次也互不相干
+      const subscription: PoolSubscription = { listener, alive: true };
+      entry.subscriptions.push(subscription);
+      entry.alive += 1;
+      if (entry.connection === null) open(entry);
+      let released = false;
+      return () => {
+        // 解除幂等：重复调用不重复中止，也不影响其他订阅
+        if (released) return;
+        released = true;
+        if (!subscription.alive) return;
+        subscription.alive = false;
+        entry.alive -= 1;
+        entry.dirty = true;
+        if (entry.alive > 0) {
+          // 还有别的订阅：派发中只作废，事后压缩
+          if (!entry.dispatching) compact(entry);
+          return;
+        }
+        // 最后一位订阅者离开：先摘池项再中止连接，不留残留。
+        // 顺序要紧：中止回调里若同步重订阅，池项已摘走，重订阅会另开一条流，不会丢流。
+        const connection = entry.connection;
+        entry.connection = null;
+        entries.delete(url);
+        connection?.controller.abort();
+      };
+    },
+    dispose() {
+      disposed = true;
+      for (const entry of entries.values()) {
+        for (const subscription of entry.subscriptions) subscription.alive = false;
+        entry.subscriptions.length = 0;
+        entry.alive = 0;
+        entry.connection?.controller.abort();
+        entry.connection = null;
+      }
+      entries.clear();
+    },
+  };
+}
+
+/** 建一个宿主端口：读写各走自己的路径，事件流走池里这条路径的连接。 */
+function createPort(transport: Transport, eventsUrl: string, pool: EventStreamPool): HttpHostPort {
   const locate = (surfaceId: string, suffix = ''): string => `/${encodeURIComponent(surfaceId)}${suffix}`;
   return {
     async envelope(surfaceId, createCallId) {
@@ -347,15 +483,68 @@ export function createHttpHostPort(options: HttpPortOptions): HttpHostPort {
       return (await callJson(transport, 'GET', locate(surfaceId, `/operations/${encodeURIComponent(operationId)}`))) as Receipt;
     },
     subscribe(listener): () => void {
-      const controller = new AbortController();
-      void subscribeEvents(transport.fetch, eventsUrl, controller.signal, listener);
-      return () => controller.abort();
+      return pool.subscribe(eventsUrl, listener);
     },
     async pickFile(): Promise<never> {
       throw new PortError({ code: 'ACTION_UNAVAILABLE', message: '当前宿主不提供附件选择' });
     },
     async openFile(): Promise<never> {
       throw new PortError({ code: 'ACTION_UNAVAILABLE', message: '当前宿主不提供附件打开' });
+    },
+  };
+}
+
+/** 创建经 HTTP 的宿主端口；路径与宿主 `mountWeb` 的路由一一对应。 */
+export function createHttpHostPort(options: HttpPortOptions): HttpHostPort {
+  const transport: Transport = {
+    // 浏览器原生 fetch 需要全局对象作为 receiver；裸保存后由 transport.fetch 调用会拒绝请求。
+    fetch: options.fetch ?? globalThis.fetch.bind(globalThis),
+    prefix: `${options.prefix ?? API_PREFIX}/sessions/${encodeURIComponent(options.sessionId)}/surfaces`,
+    timeoutMs: options.timeoutMs ?? 15_000,
+  };
+  const eventsUrl = `${options.prefix ?? API_PREFIX}/sessions/${encodeURIComponent(options.sessionId)}/events`;
+  return createPort(transport, eventsUrl, createEventStreamPool(() => transport.fetch));
+}
+
+/** 宿主端口工厂的选项。 */
+export interface HostPortFactoryOptions {
+  /** 相对于宿主挂载点的前缀，默认取宿主的接口前缀。 */
+  prefix?: string;
+  /** 可替换的 fetch；默认用宿主的全局 fetch。 */
+  fetch?: typeof fetch;
+}
+
+/**
+ * 一个插件实例内的宿主端口工厂：同一会话的卡片共用一条同源事件流，
+ * 不同会话各开各的流；不同实例即使会话与地址相同也不共流。工厂释放后全部关掉。
+ */
+export interface HostPortFactory {
+  /** 当前会话的宿主端口；同一会话的多个端口共用一条事件流。 */
+  port(sessionId: string): HttpHostPort;
+  /** 关掉本实例的全部事件流。 */
+  dispose(): void;
+}
+
+/**
+ * 创建宿主端口工厂：一个实例一个池，池里按完整的 `/events` 路径隔开会话。
+ * 浏览器对同一主机的长连接有上限，卡片多时每张卡各开一条流会占满；同会话共用一条即可。
+ */
+export function createHostPortFactory(options: HostPortFactoryOptions = {}): HostPortFactory {
+  const prefix = options.prefix ?? API_PREFIX;
+  // fetch 在真正开流时才取：工厂可以先在没有 fetch 的环境里建起来
+  const pool = createEventStreamPool(() => options.fetch ?? globalThis.fetch.bind(globalThis));
+  return {
+    port(sessionId) {
+      const transport: Transport = {
+        fetch: options.fetch ?? globalThis.fetch.bind(globalThis),
+        prefix: `${prefix}/sessions/${encodeURIComponent(sessionId)}/surfaces`,
+        timeoutMs: 15_000,
+      };
+      const eventsUrl = `${prefix}/sessions/${encodeURIComponent(sessionId)}/events`;
+      return createPort(transport, eventsUrl, pool);
+    },
+    dispose() {
+      pool.dispose();
     },
   };
 }
@@ -389,13 +578,14 @@ export function parseEventFrames(text: string): { events: HostEvent[]; rest: str
 
 /** 读取同源事件流并把帧交给监听器；连接出错不重试，客户端靠窗口重新聚焦时回源。 */
 async function subscribeEvents(
-  fetcher: typeof fetch,
+  resolveFetch: () => typeof fetch,
   url: string,
   signal: AbortSignal,
   listener: (event: HostEvent) => void,
+  onClose: () => void,
 ): Promise<void> {
   try {
-    const response = await fetcher(url, { signal, credentials: 'same-origin', headers: { accept: 'text/event-stream' } });
+    const response = await resolveFetch()(url, { signal, credentials: 'same-origin', headers: { accept: 'text/event-stream' } });
     if (!response.ok || response.body === null) return;
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -410,5 +600,7 @@ async function subscribeEvents(
     }
   } catch {
     // 中止或断流：不重试
+  } finally {
+    onClose();
   }
 }

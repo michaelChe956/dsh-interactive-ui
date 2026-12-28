@@ -28,7 +28,7 @@ dsh --profile kindergarten-demo --from-default-profile web --dump-config > "$DSH
 插件包名是 `@cadence-aria/dsh-iu-plugin`。**正式/测试环境从 npm registry 安装固定版本：**
 
 ```sh
-dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.3
+dsh plugin --profile kindergarten-demo add @cadence-aria/dsh-iu-plugin@0.1.4
 ```
 
 只做本地开发时，可**改用**原生专用打包命令。在 DIU 仓库根目录执行以下命令；这是安装快照，不是热更新。每次改动后都要重建、重装并重启该 profile。
@@ -39,7 +39,7 @@ pnpm -r build
 (
   cd packages/dsh-plugin
   pnpm run pack:plugin
-  dsh plugin --profile kindergarten-demo add "$PWD/dist/cadence-aria-dsh-iu-plugin-0.1.3.tgz"
+  dsh plugin --profile kindergarten-demo add "$PWD/dist/cadence-aria-dsh-iu-plugin-0.1.4.tgz"
 )
 ```
 
@@ -221,7 +221,7 @@ DSH 原生模式不使用 Harness Studio 的 REST API，而是由插件包内的
 - 登记卡包含 41 个组件、22 类组件。全屏按 Esc 返回仍可编辑；超限后缩短内容能重新预检。查看不增加记录，通知只写入本地收件箱。
 - 模型在通知后额外尝试改写用户字段 `/body`，插件按权限拒绝；随后正常建回执卡，未重复发通知。刷新页面和重启 DSH 后，5 张卡片仍在。
 
-当前三阶段流程已于 2026-12-28 在原生 DSH 复跑：三阶段登记、只读查看与家长通知通过，确认前无写入，动作键与登记编号来自真实 MCP。同时发现一处限制：同一会话卡片达到 5 张后，浏览器连接被每卡一条事件流占满，无法继续对话（详见报告「卡片事件流占满浏览器连接上限」）。完整环境、卡片结构、工具轨迹与 Studio 对照见 [`kindergarten-case-test-report.md`](kindergarten-case-test-report.md)。
+当前三阶段流程已于 2026-12-28 在原生 DSH 复跑：三阶段登记、只读查看与家长通知通过，确认前无写入，动作键与登记编号来自真实 MCP。该次复跑用的是 `0.1.3`，当时记录的「原生 Web 会话里卡片达到 5 张后无法继续对话」是 `0.1.3` 的实测旧问题：每张卡片各开一条事件流，占满了浏览器对同一主机的连接。「五卡」是旧版的复现条件，不是产品上限；`0.1.4` 不引入新的卡数限制，也不自动关闭旧卡。`0.1.4` 的契约是：同一个插件实例内，同一会话的卡片共用一条 `/events` 流，正常取消时最后一个订阅解除后释放，切换会话互不影响。升级到 `0.1.4` 后请刷新页面，在同一页保留至少五张卡片再发送，确认仍可继续对话；核对连接时看的是同会话插件的 events 流数量，不要把宿主自己那条流一起数进去。旧版试验结果与该发现的原文见报告「卡片事件流占满浏览器连接上限」（[`kindergarten-case-test-report.md`](kindergarten-case-test-report.md)）。
 
 ## 9. 注意事项与排障
 
@@ -231,4 +231,4 @@ DSH 原生模式不使用 Harness Studio 的 REST API，而是由插件包内的
 4. **凭据**：token/API key 只能由 0600 凭据文件、credentials provider 或受控环境注入；禁止进入 `cordis.patch.yml`、Prompt、日志、报告和仓库。
 5. **MCP 工具名**：模型实际看到的是 `mcp__<serverName>__<原始工具名>`；如果启动后看不到 MCP 工具，检查 preset 的 `dsh-mcp-client` 行是否在正确的目标 preset 内、MCP 是否可达以及 `failOnStartupError` 的启动日志。
 6. **DSH 原生与 Studio 的接口差异**：Studio 使用 `/api/v1/conversations/.../ui/surfaces/...` REST API 与 SSE；DSH 原生依赖插件客户端与 DSH Host 内部协议，不要把 Studio 的服务端 API 或 `.dsh/skills-run` 物化机制套到 DSH 原生 profile。
-7. **卡片数量上限**：原生 Web 中每张卡片各开一条事件流，浏览器对同一主机最多 6 条连接，DSH 自身已占 1 条；会话内卡片达到 5 张后，新的请求会在浏览器内排队，界面表现为一直「发送中」而服务端没有请求。排查时先看浏览器是否有排队请求，不要先怀疑 MCP 或模型。规避方式是让模型用 `ui_close` 关闭旧卡片，或把卡片数控制在 4 张以内。
+7. **卡片数量与事件流**：「原生 Web 会话里卡片达到 5 张后无法继续对话」是 `0.1.3` 的实测旧问题：原生 Web 中每张卡片各开一条事件流，浏览器对同一主机最多 6 条连接，DSH 自身已占 1 条，于是会话内卡片达到 5 张后新的请求在浏览器内排队，界面表现为一直「发送中」而服务端没有请求。「五卡」是旧版的复现条件，不是产品上限；`0.1.4` 不引入新的卡数限制，也不自动关闭旧卡。`0.1.4` 在同一个插件实例内让同会话的卡片共用一条 `/events` 流，正常取消时最后一个订阅解除后释放，切换会话互不影响。排查时看同会话插件的 events 流数量，不要统计宿主自己那条流，也不要先怀疑 MCP 或模型。

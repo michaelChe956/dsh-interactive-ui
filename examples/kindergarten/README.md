@@ -214,7 +214,7 @@ docker build -t kindergarten-mcp:example examples/kindergarten/mcp
 1. 启动本例 MCP 服务，确认健康检查返回 `{"status":"ok"}`；
 2. **复用已有的 `kindergarten-mcp` 连接器**：先 `GET /api/v1/admin/mcp-connectors` 取实际记录，再以当前 `expected_revision` 完整 `PUT` 更新，把 `tool_policy.allowlist` 精确改为 `["submit_stage", "request_status", "parent_notice_send"]`（不含 `student_enroll`），保留同源、`static_bearer` 与凭据管理里的令牌，不在文档或请求体里回传 secret；更新后探活复核这三个工具；
 3. 在 Skills 目录导入并启用四份 Skill，每份使用**独立的不可变 `content_version`**：
-   - 通用 UI Skill：随 npm 包 `@cadence-aria/dsh-iu-plugin@0.1.3` 的 `skills/dsh-interactive-ui/SKILL.md`，导入前用文件摘要核对内容；
+   - 通用 UI Skill：随 npm 包 `@cadence-aria/dsh-iu-plugin@0.1.4` 的 `skills/dsh-interactive-ui/SKILL.md`，导入前用文件摘要核对内容；
    - `kindergarten-staged-enrollment`（三阶段登记）；
    - `kindergarten-enrollment-view`（只读查看）；
    - `kindergarten-parent-notice`（家长通知）；

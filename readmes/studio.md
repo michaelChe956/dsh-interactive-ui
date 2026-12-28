@@ -9,7 +9,7 @@ Harness Studio 是受管工作台：插件、技能、业务 MCP、租户预设�
 
 | 组件 | 作用 |
 | --- | --- |
-| 服务端镜像 | 安装 `@cadence-aria/dsh-iu-plugin@0.1.3`，提供 DSH 运行时桥接 |
+| 服务端镜像 | 安装 `@cadence-aria/dsh-iu-plugin@0.1.4`，提供 DSH 运行时桥接；0.1.4 修的是原生 Web 宿主按会话共用一条卡片事件流，Studio 用自己的会话 SSE，不受原生连接上限影响，也不需要为此更新前端供应包 |
 | Web 前端 | 使用 `@iui/react` 渲染交互卡片、确认面板和全屏核对 |
 | Skills 目录 | 通用 UI Skill 和三份幼儿园业务 Skill |
 | MCP 连接器 | 通过受管凭据访问 `submit_stage`、`request_status`、`parent_notice_send` |
@@ -20,7 +20,7 @@ Harness Studio 是受管工作台：插件、技能、业务 MCP、租户预设�
 使用 Harness Studio 仓库的 `server/Dockerfile.all-in-one`，构建时传入固定 npm 规格：
 
 ```sh
-docker build --build-arg IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.3 \
+docker build --build-arg IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.4 \
   -f server/Dockerfile.all-in-one -t harness-studio:iui .
 ```
 
@@ -62,6 +62,6 @@ docker build --build-arg IUI_PLUGIN_PACKAGE=@cadence-aria/dsh-iu-plugin@0.1.3 \
 ## 5. 常见问题
 
 - **模型目录 500**：先确认数据库迁移已完成，模型提供方记录存在，且提供方被启用。
-- **卡片不出现**：检查当前预设是否加载了通用 UI Skill，前端渲染包是否与服务端插件版本一致，以及会话轨迹是否成功调用 `ui_present`。
+- **卡片不出现**：检查当前预设是否加载了通用 UI Skill，前端渲染包是否与服务端插件兼容（版本号可不同），以及会话轨迹是否成功调用 `ui_present`。
 - **点击后没有续接**：检查 Studio 的 UI 动作派发开关、API 与运行时是否共享 MySQL/Redis，以及预设是否被正确放行。
 - **MCP 连接失败**：从 Studio 运行时容器测试 MCP 地址和凭据；不要在工作台前端配置文件里写真实 token。

@@ -53,4 +53,4 @@
 | 展示问题、执行操作、反馈结果 | [Issues](components/Issues.md)、[ActionBar](components/ActionBar.md)、[Button](components/Button.md)、[Receipt](components/Receipt.md) |
 | 编排多阶段确认与动态字段 | [高级功能：分阶段动态表单](advanced.md) |
 
-这份手册对应 [npm 0.1.3](https://www.npmjs.com/package/@cadence-aria/dsh-iu-plugin/v/0.1.3) 和官方 DSH `0.2.2-rc.3`。「Form 初值类型建卡前校验」自 npm `0.1.2` 起随包提供。示例使用合成数据。请勿在示例中填写真实个人信息、密码或令牌。
+这份手册对应 [npm 0.1.4](https://www.npmjs.com/package/@cadence-aria/dsh-iu-plugin/v/0.1.4) 和官方 DSH `0.2.2-rc.3`。本版变更：原生 DSH Web 同一会话的卡片共享一条事件流；不再为每张卡单独占用连接，最后一张正常退订时释放。「Form 初值类型建卡前校验」自 npm `0.1.2` 起随包提供。示例使用合成数据。请勿在示例中填写真实个人信息、密码或令牌。

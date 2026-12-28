@@ -106,7 +106,7 @@ console.log("流程", Object.keys(s.flows || {}).length,
 | `request_id is already owned by a different request` | 同一个键换了载荷或换了工具；核对每张卡的 `request_id` 是否固定为该卡首次提交动作的 `operationId` |
 | `field siblings_count must be a number` | 传了字符串或负数；字段类型必须保持 JSON number |
 | 结果未知时模型反复提交 | 待核期间只查不写：只用原 `request_id` 调 `request_status`，不重发、不换键 |
-| 改短字段后按钮仍禁用 | 确认 Studio 已同步 Web 渲染器或原生插件使用 `0.1.3`（超限重试自 `0.1.1` 起已修复）；预检错误应能重新触发 |
+| 改短字段后按钮仍禁用 | 确认 Studio 已同步 Web 渲染器或原生插件使用 `0.1.4`（超限重试自 `0.1.1` 起已修复）；预检错误应能重新触发 |
 | 调用工具时没有 MCP 工具 | 检查 MCP 地址、token 文件、预设的 `plugins` 配置和连接器白名单（应为 `submit_stage`、`request_status`、`parent_notice_send`） |
 | 查看时新增记录 | 查看 Skill 必须明确只读并复用原登记请求键，不应调用写入工具 |
 | 通知正文被拒绝 | 通知正文只能由用户在可编辑字段提供，Agent 不应尝试 `ui_update` 改写只读正文 |
